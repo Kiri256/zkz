@@ -39,7 +39,7 @@ test('library matcher snapshot avoids file I/O and refreshes per operation', () 
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'zkz-lib-cache-'));
   try {
     fs.mkdirSync(path.join(root, '.zkz'));
-    const file = path.join(root, '.zkz', 'settings.json');
+    const file = path.join(root, '.zkz', 'settings.jsonc');
     fs.writeFileSync(file, JSON.stringify({ lists: { libraryDirNames: ['Old'] } }));
     const first = createLibMatcher(root);
     fs.writeFileSync(file, JSON.stringify({ lists: { libraryDirNames: ['NewLibrary'] } }));
@@ -238,14 +238,14 @@ test('sync invalidates configuration and version changes and keeps project suppo
     fs.unlinkSync(path.join(root, support[0]));
     syncKeilTree(root);
     assert.ok(!fs.existsSync(path.join(kn, support[0])));
-    fs.writeFileSync(path.join(root, '.zkz', 'settings.json'), JSON.stringify({ lists: { libraryDirNames: ['User'] } }));
+    fs.writeFileSync(path.join(root, '.zkz', 'settings.jsonc'), JSON.stringify({ lists: { libraryDirNames: ['User'] } }));
     assert.notStrictEqual(syncKeilTree(root).cacheHit, true);
     assert.ok(fs.lstatSync(path.join(kn, 'User')).isSymbolicLink());
-    fs.writeFileSync(path.join(root, '.zkz', 'settings.json'), JSON.stringify({ lists: { libraryDirNames: [] } }));
+    fs.writeFileSync(path.join(root, '.zkz', 'settings.jsonc'), JSON.stringify({ lists: { libraryDirNames: [] } }));
     syncKeilTree(root);
     assert.ok(!fs.lstatSync(path.join(kn, 'User')).isSymbolicLink());
     // A configured library created later must be linked on the next operation.
-    fs.writeFileSync(path.join(root, '.zkz', 'settings.json'), JSON.stringify({ lists: { libraryDirNames: ['Later'] } }));
+    fs.writeFileSync(path.join(root, '.zkz', 'settings.jsonc'), JSON.stringify({ lists: { libraryDirNames: ['Later'] } }));
     syncKeilTree(root);
     fs.mkdirSync(path.join(root, 'Later'));
     syncKeilTree(root);
@@ -461,6 +461,12 @@ test('new file gbk is stored as gbk', () => {
   const out = clean('User/bad.c', wt, {});
   assert.ok(out.equals(encodeCp936(text)));
   assert.strictEqual(kindForNewFile(wt), 'Gbk');
+});
+
+test('filter leaves non-source files unchanged', () => {
+  const bytes = Buffer.from('int a;\n', 'utf8');
+  assert.ok(clean('Project/b_01.uvproj', bytes, { 'Project/b_01.uvproj': 'Gbk' }).equals(bytes));
+  assert.ok(smudge('Project/b_01.uvproj', bytes, { 'Project/b_01.uvproj': 'Gbk' }).equals(bytes));
 });
 
 test('new file preserves text cp936 cannot store', () => {
@@ -1816,7 +1822,7 @@ async function runAsync() {
     const wide = git(['rev-parse', 'HEAD']);
     const rebuilt = await buildTable(dir, { from: base, to: wide });
     assert.strictEqual(rebuilt.incremental, false);
-    assert.strictEqual(rebuilt.files['keep.c'], 'Gbk+crlf');
+    assert.strictEqual(rebuilt.files['keep.c'], 'Ascii');
     assert.strictEqual(rebuilt.files['f0.c'], 'Ascii');
     ok('distant trees rebuild the encoding table instead of diffing');
     fs.rmSync(dir, { recursive: true, force: true });
@@ -1904,7 +1910,7 @@ async function runAsync() {
   finish(extra);
 }
 
-test('lib tops read libraryDirNames from settings.json', () => {
+test('lib tops read libraryDirNames from settings.jsonc', () => {
   const os = require('os');
   const fs = require('fs');
   const path = require('path');
@@ -1912,7 +1918,7 @@ test('lib tops read libraryDirNames from settings.json', () => {
   fs.mkdirSync(path.join(dir, '.zkz'), { recursive: true });
   fs.mkdirSync(path.join(dir, 'VendorLib'));
   fs.mkdirSync(path.join(dir, 'Libraries'));
-  fs.writeFileSync(path.join(dir, '.zkz', 'settings.json'), JSON.stringify({
+  fs.writeFileSync(path.join(dir, '.zkz', 'settings.jsonc'), JSON.stringify({
     lists: { libraryDirNames: ['VendorLib', 'Libraries'] }
   }), 'utf8');
   const { libTopNames, libTops, isLibRel } = require('../src/paths');
@@ -1920,7 +1926,7 @@ test('lib tops read libraryDirNames from settings.json', () => {
   assert.deepStrictEqual(libTops(dir), ['VendorLib', 'Libraries']);
   assert.strictEqual(isLibRel(dir, 'VendorLib/src/a.c'), true);
   assert.strictEqual(isLibRel(dir, 'FreeRTOS/include/task.h'), false);
-  fs.writeFileSync(path.join(dir, '.zkz', 'settings.json'), JSON.stringify({
+  fs.writeFileSync(path.join(dir, '.zkz', 'settings.jsonc'), JSON.stringify({
     lists: { libraryDirNames: ['Libraries'] }
   }), 'utf8');
   assert.deepStrictEqual(libTopNames(dir), ['Libraries']);
@@ -1933,12 +1939,13 @@ test('library attributes cancel -text so autocrlf still applies', () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'zkz-attr-'));
   fs.mkdirSync(path.join(dir, '.zkz'), { recursive: true });
   fs.mkdirSync(path.join(dir, 'Libraries'));
-  fs.writeFileSync(path.join(dir, '.zkz', 'settings.json'), JSON.stringify({
+  fs.writeFileSync(path.join(dir, '.zkz', 'settings.jsonc'), JSON.stringify({
     lists: { libraryDirNames: ['Libraries', 'output.hex'] }
   }), 'utf8');
   const { attributesBody } = require('../src/git_config');
   const body = attributesBody(dir);
   assert.ok(body.indexOf('*.c filter=zkznative diff=zkznative -text') >= 0);
+  assert.ok(body.indexOf('*.uvproj') < 0);
   assert.ok(body.indexOf('Libraries/** -filter -diff !text') >= 0);
   assert.ok(body.indexOf('Libraries/** -filter -diff\n') < 0);
   assert.ok(body.indexOf('output.hex') < 0);
@@ -1963,7 +1970,7 @@ test('skip-worktree hides a longer local edit and pre-commit keeps the HEAD blob
     git(['config', 'user.name', 't']);
     git(['config', 'core.autocrlf', 'true']);
     fs.mkdirSync(path.join(root, '.zkz'), { recursive: true });
-    fs.writeFileSync(path.join(root, '.zkz', 'settings.json'), JSON.stringify({
+    fs.writeFileSync(path.join(root, '.zkz', 'settings.jsonc'), JSON.stringify({
       native: { paths: ['keep.txt', 'fresh.txt'] }
     }));
     const file = path.join(root, 'keep.txt');
@@ -2001,7 +2008,7 @@ test('native.local adopts the current switch and a later false turns it off', ()
   const { stopLocalWatch } = require('../src/local_filter');
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'zkz-local-switch-'));
   const git = (args) => spawnSync('git', args, { cwd: root, windowsHide: true, encoding: 'utf8' });
-  const settingsFile = path.join(root, '.zkz', 'settings.json');
+  const settingsFile = path.join(root, '.zkz', 'settings.jsonc');
   try {
     assert.strictEqual(git(['init', '-q']).status, 0);
     fs.mkdirSync(path.join(root, '.zkz'), { recursive: true });
@@ -2041,7 +2048,7 @@ test('local config switch reads native.paths and leaves the encoding block', () 
     fs.writeFileSync(path.join(root, 'AGENTS.md'), 'tracked\n');
     assert.strictEqual(git(['add', '--', 'AGENTS.md']).status, 0);
     assert.strictEqual(git(['commit', '-q', '-m', 'add']).status, 0);
-    fs.writeFileSync(path.join(root, '.zkz', 'settings.json'), JSON.stringify({
+    fs.writeFileSync(path.join(root, '.zkz', 'settings.jsonc'), JSON.stringify({
       native: { paths: ['.vscode', 'AGENTS.md'] }
     }));
     const info = path.join(root, '.git', 'info');
@@ -2099,7 +2106,7 @@ test('shim writes back a listed file the other commit deletes', () => {
     git(['config', 'user.name', 't']);
     git(['config', 'core.autocrlf', 'false']);
     fs.mkdirSync(path.join(root, '.zkz'), { recursive: true });
-    fs.writeFileSync(path.join(root, '.zkz', 'settings.json'), JSON.stringify({
+    fs.writeFileSync(path.join(root, '.zkz', 'settings.jsonc'), JSON.stringify({
       native: { paths: ['keep.txt'] }
     }));
     const file = path.join(root, 'keep.txt');
@@ -2158,7 +2165,7 @@ test('shim drops listed files that only exist on the other branch', () => {
     git(['config', 'user.name', 't']);
     git(['config', 'core.autocrlf', 'false']);
     fs.mkdirSync(path.join(root, '.zkz'), { recursive: true });
-    fs.writeFileSync(path.join(root, '.zkz', 'settings.json'), JSON.stringify({
+    fs.writeFileSync(path.join(root, '.zkz', 'settings.jsonc'), JSON.stringify({
       native: { paths: ['keep'] }
     }));
     fs.mkdirSync(path.join(root, 'keep'), { recursive: true });
@@ -2224,7 +2231,7 @@ test('busy local directory is not treated as empty and is not deleted', () => {
     git(['config', 'core.autocrlf', 'false']);
     git(['config', 'zkz.localconfig', 'true']);
     fs.mkdirSync(path.join(root, '.zkz'), { recursive: true });
-    fs.writeFileSync(path.join(root, '.zkz', 'settings.json'), JSON.stringify({
+    fs.writeFileSync(path.join(root, '.zkz', 'settings.jsonc'), JSON.stringify({
       native: { paths: ['keep'] }
     }));
     fs.mkdirSync(path.join(root, 'keep', 'locked'), { recursive: true });
@@ -2304,7 +2311,7 @@ test('reapplying skip-worktree does not write the sidecar over a checkout', () =
     git(['config', 'user.name', 't']);
     git(['config', 'core.autocrlf', 'false']);
     fs.mkdirSync(path.join(root, '.zkz'), { recursive: true });
-    fs.writeFileSync(path.join(root, '.zkz', 'settings.json'), JSON.stringify({
+    fs.writeFileSync(path.join(root, '.zkz', 'settings.jsonc'), JSON.stringify({
       native: { paths: ['keep.txt'] }
     }));
     const file = path.join(root, 'keep.txt');
@@ -2486,7 +2493,7 @@ test('git shim reset --hard keeps a listed file and resets the others', () => {
     git(['config', 'user.name', 't']);
     git(['config', 'core.autocrlf', 'false']);
     fs.mkdirSync(path.join(root, '.zkz'), { recursive: true });
-    fs.writeFileSync(path.join(root, '.zkz', 'settings.json'), JSON.stringify({ native: { paths: ['keep.txt'] } }));
+    fs.writeFileSync(path.join(root, '.zkz', 'settings.jsonc'), JSON.stringify({ native: { paths: ['keep.txt'] } }));
     fs.writeFileSync(keep, 'base\n');
     fs.writeFileSync(other, 'a\n');
     git(['add', '--', 'keep.txt', 'other.txt']);
@@ -2551,7 +2558,7 @@ test('git shim switches a longer local edit and writes it back', () => {
     git(['config', 'user.name', 't']);
     git(['config', 'core.autocrlf', 'false']);
     fs.mkdirSync(path.join(root, '.zkz'), { recursive: true });
-    fs.writeFileSync(path.join(root, '.zkz', 'settings.json'), JSON.stringify({
+    fs.writeFileSync(path.join(root, '.zkz', 'settings.jsonc'), JSON.stringify({
       native: { paths: ['keep.txt'] }
     }));
     const file = path.join(root, 'keep.txt');

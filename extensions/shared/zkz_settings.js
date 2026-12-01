@@ -2,8 +2,10 @@
 
 const fs = require('fs');
 const path = require('path');
+const jsonc = require('./jsonc');
 
 const DEFAULTS = {
+  flavor: 'f429',
   native: {
     enabled: true,
     local: false,
@@ -18,7 +20,6 @@ const DEFAULTS = {
     uv4Path: 'D:/ruanjian/keil/UV4/UV4.exe',
     gdbPath: 'D:/ruanjian/arm-gnu-toolchain-15.2.rel1-mingw-w64-i686-arm-none-eabi/bin/arm-none-eabi-gdb.exe',
     packRoot: 'D:/ruanjian/Keil/Packs/Keil',
-    flavor: 'f429',
     speedKHz: 6000,
     debugSpeedKHz: 4000,
     patchGlobalJLinkDevices: true,
@@ -49,7 +50,7 @@ const DEFAULTS = {
 };
 
 function settingsFile(root) {
-  return path.join(root, '.zkz', 'settings.json');
+  return path.join(root, '.zkz', 'settings.jsonc');
 }
 
 function clone(obj) {
@@ -59,24 +60,136 @@ function clone(obj) {
 const settingsCache = new Map();
 const SETTINGS_CACHE_LIMIT = 8;
 
-function readSettings(root) {
-  if (!root) return {};
+// 按 JSONC 读设置。注释和尾逗号保留在值里，不参与结果。解析失败返回 null。扩展宿主调用。
+function parseSettingsText(text) {
+  const errors = [];
+  let obj;
+  try {
+    obj = jsonc.parse(String(text || ''), errors, { allowTrailingComma: true });
+  } catch (_) {
+    return null;
+  }
+  if (errors.length) return null;
+  if (!obj || typeof obj !== 'object' || Array.isArray(obj)) return null;
+  return obj;
+}
+
+function jsonEqual(a, b) {
+  return stableJson(a) === stableJson(b);
+}
+
+function stableJson(v) {
+  if (Array.isArray(v)) return '[' + v.map(stableJson).join(',') + ']';
+  if (v && typeof v === 'object') {
+    const keys = Object.keys(v).sort();
+    return '{' + keys.map((k) => JSON.stringify(k) + ':' + stableJson(v[k])).join(',') + '}';
+  }
+  return JSON.stringify(v);
+}
+
+// 同名键取最后一个，和解析结果一致。返回值节点；没有则 null。扩展宿主调用。
+function findLastNode(root, parts) {
+  let node = root;
+  for (let s = 0; s < parts.length; s++) {
+    const segment = parts[s];
+    if (!node || node.type !== 'object' || !Array.isArray(node.children)) return null;
+    let found = null;
+    for (let i = 0; i < node.children.length; i++) {
+      const prop = node.children[i];
+      if (!prop || !Array.isArray(prop.children) || prop.children.length < 2) continue;
+      if (prop.children[0] && prop.children[0].value === segment) found = prop.children[1];
+    }
+    if (!found) return null;
+    node = found;
+  }
+  return node;
+}
+
+function valueAt(obj, parts) {
+  let cur = obj;
+  for (let i = 0; i < parts.length; i++) {
+    if (!cur || typeof cur !== 'object') return undefined;
+    cur = cur[parts[i]];
+  }
+  return cur;
+}
+
+// 只改这一项。已有同名键时改最后一个，这样读到的值和写进去的一致。返回新文本。扩展宿主调用。
+function setPath(text, parts, value) {
+  const options = {
+    formattingOptions: {
+      insertSpaces: true,
+      tabSize: 2,
+      eol: text.indexOf('\r\n') >= 0 ? '\r\n' : '\n'
+    }
+  };
+  let out = jsonc.applyEdits(text, jsonc.modify(text, parts, value, options));
+  const errors = [];
+  const parsed = jsonc.parse(out, errors, { allowTrailingComma: true });
+  if (!errors.length && jsonEqual(valueAt(parsed, parts), value)) return out;
+  const node = findLastNode(jsonc.parseTree(out, []), parts);
+  if (!node) return out;
+  return jsonc.applyEdits(out, [{
+    offset: node.offset,
+    length: node.length,
+    content: JSON.stringify(value)
+  }]);
+}
+
+// 缺的键补上，变了的值改掉。文件里多出来的键不动。返回新文本。扩展宿主调用。
+function applyChanges(text, prev, next) {
+  const changes = [];
+  collectChanges(prev, next, [], changes);
+  let out = text;
+  for (let i = 0; i < changes.length; i++) out = setPath(out, changes[i].path, changes[i].value);
+  return out;
+}
+
+function collectChanges(prev, next, parts, changes) {
+  const nextObj = next && typeof next === 'object' && !Array.isArray(next);
+  const prevObj = prev && typeof prev === 'object' && !Array.isArray(prev);
+  if (nextObj) {
+    if (!prevObj) {
+      changes.push({ path: parts, value: next });
+      return;
+    }
+    const keys = Object.keys(next);
+    for (let i = 0; i < keys.length; i++) {
+      collectChanges(prev[keys[i]], next[keys[i]], parts.concat(keys[i]), changes);
+    }
+    return;
+  }
+  if (!jsonEqual(prev, next)) changes.push({ path: parts, value: next });
+}
+
+function readState(root) {
+  if (!root) return { obj: {}, broken: false };
   const file = settingsFile(root);
   try {
     const st = fs.statSync(file);
     const stamp = st.mtimeMs + '|' + st.ctimeMs + '|' + st.size;
     const hit = settingsCache.get(file);
-    if (hit && hit.stamp === stamp) return hit.obj;
-    const obj = JSON.parse(fs.readFileSync(file, 'utf8'));
-    const value = obj && typeof obj === 'object' && !Array.isArray(obj) ? obj : {};
+    if (hit && hit.stamp === stamp) return hit;
+    const raw = fs.readFileSync(file, 'utf8');
+    const parsed = parseSettingsText(raw);
+    const state = {
+      stamp: stamp,
+      obj: parsed || {},
+      broken: !parsed,
+      raw: raw
+    };
     settingsCache.delete(file);
-    settingsCache.set(file, { stamp, obj: value });
+    settingsCache.set(file, state);
     if (settingsCache.size > SETTINGS_CACHE_LIMIT) settingsCache.delete(settingsCache.keys().next().value);
-    return value;
+    return state;
   } catch (_) {
     settingsCache.delete(file);
-    return {};
+    return { obj: {}, broken: false, raw: '' };
   }
+}
+
+function readSettings(root) {
+  return readState(root).obj;
 }
 
 function load(root) {
@@ -86,9 +199,13 @@ function load(root) {
 
 function write(root, obj) {
   const file = settingsFile(root);
+  const prev = readState(root);
   settingsCache.delete(file);
   fs.mkdirSync(path.dirname(file), { recursive: true });
-  const text = JSON.stringify(obj, null, 2) + '\n';
+  if (prev.broken) return;
+  if (prev.raw && jsonEqual(prev.obj, obj)) return;
+  const text = prev.raw ? applyChanges(prev.raw, prev.obj, obj) : JSON.stringify(obj, null, 2) + '\n';
+  if (text === prev.raw) return;
   const tmp = file + '.tmp';
   fs.writeFileSync(tmp, text, 'utf8');
   try {
@@ -124,7 +241,10 @@ function mergeMissing(dst, src) {
 
 function ensure(root) {
   if (!root) return null;
-  const cur = load(root);
+  const state = readState(root);
+  // 解析失败不覆盖原文件，避免把注释或手写内容写成默认 f429。
+  if (state.broken) return clone(state.obj);
+  const cur = clone(state.obj);
   const next = clone(cur);
   const changed = mergeMissing(next, DEFAULTS) || !fs.existsSync(settingsFile(root));
   if (changed) write(root, next);
@@ -158,7 +278,8 @@ function missing(v) {
 }
 
 function get(root, section, key, fallback) {
-  const sec = readSettings(root)[section];
+  const all = readSettings(root);
+  const sec = section ? all[section] : all;
   const v = dig(sec, key);
   return missing(v) ? fallback : (typeof v === 'object' ? clone(v) : v);
 }
@@ -171,9 +292,14 @@ function getNumber(root, section, key, fallback) {
 
 function set(root, section, key, value) {
   if (!root) throw new Error('no repo root');
+  if (readState(root).broken) throw new Error('settings.jsonc 无法解析，没有改写');
   const obj = ensure(root) || {};
-  if (!obj[section] || typeof obj[section] !== 'object' || Array.isArray(obj[section])) obj[section] = {};
-  put(obj[section], key, value);
+  if (section) {
+    if (!obj[section] || typeof obj[section] !== 'object' || Array.isArray(obj[section])) obj[section] = {};
+    put(obj[section], key, value);
+  } else {
+    put(obj, key, value);
+  }
   write(root, obj);
   return value;
 }

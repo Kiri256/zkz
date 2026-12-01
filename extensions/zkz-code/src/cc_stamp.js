@@ -79,6 +79,7 @@ function currentKeilLayout(root) {
   const { resolveKeilLayout, layoutOptionsFromGet } = loadShared('keil_layout');
   const { get } = loadShared('zkz_settings');
   return resolveKeilLayout(root, layoutOptionsFromGet(function (key, fallback) {
+    if (key === 'flavor') return get(root, '', 'flavor', fallback);
     return get(root, 'keil', key, fallback);
   }));
 }

@@ -52,7 +52,7 @@ function workspaceListsRoot() {
   }
 }
 
-/** 读 settings.json 的 lists。没有这项返回 null。扩展宿主调用。 */
+/** 读 settings.jsonc 的 lists。没有这项返回 null。扩展宿主调用。 */
 function settingsLists(root) {
   if (!root) return null;
   try {
@@ -65,10 +65,10 @@ function settingsLists(root) {
   }
 }
 
-/** 合并内置名单和 settings.json 的 lists。返回合并后的对象。扩展宿主调用。 */
+/** 合并内置名单和 settings.jsonc 的 lists。返回合并后的对象。扩展宿主调用。 */
 function loadWorkspaceLists() {
   const root = workspaceListsRoot();
-  const settingsPath = root ? path.join(root, '.zkz', 'settings.json') : '';
+  const settingsPath = root ? path.join(root, '.zkz', 'settings.jsonc') : '';
   const key = fileStamp(settingsPath) + '|' + fileStamp(BUNDLED_PATH);
   if (cached.data && cached.key === key) return cached.data;
   const overlay = settingsLists(root) || {};

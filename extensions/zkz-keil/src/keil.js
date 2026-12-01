@@ -30,7 +30,7 @@ function getUv4Path(root) {
   const cfg = require('./keil_config');
   const p = String(cfg.get(root, 'uv4Path', '') || '').trim().replace(/^["']|["']$/g, '');
   if (p && fs.existsSync(p)) return path.resolve(p);
-  throw new Error('找不到 Keil UV4.exe，请在 .zkz/settings.json 设置 keil.uv4Path。');
+  throw new Error('找不到 Keil UV4.exe，请在 .zkz/settings.jsonc 设置 keil.uv4Path。');
 }
 
 function resolveTarget(layout) {

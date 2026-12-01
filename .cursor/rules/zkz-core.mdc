@@ -7,7 +7,7 @@ alwaysApply: true
 
 本仓库是 b_01 系列的本地工具箱，不是固件工程。源码在 `extensions/`，说明在 `docs/` 和各包 `README.md`。运行时不调用 `scripts/`。
 
-文档、脚本和扩展源码用 UTF-8（无 BOM）和 LF。`.zkz/settings.json`、`.zkz/run/` 是工作区运行时文件，不提交。
+文档、脚本和扩展源码用 UTF-8（无 BOM）和 LF。`.zkz/settings.jsonc`、`.zkz/run/` 是工作区运行时文件，不提交。
 
 ## 真源
 

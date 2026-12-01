@@ -77,25 +77,25 @@ test('settings cache reuses reads and invalidates without leaking mutations', ()
   const original = fs.readFileSync;
   let reads = 0;
   try {
-    settings.set(root, 'keil', 'flavor', 'f429');
+    settings.set(root, '', 'flavor', 'f429');
     const file = settings.settingsFile(root);
     fs.readFileSync = function (p, ...args) {
       if (p === file) reads++;
       return original.call(this, p, ...args);
     };
-    assert.strictEqual(settings.get(root, 'keil', 'flavor'), 'f429');
-    assert.strictEqual(settings.get(root, 'keil', 'flavor'), 'f429');
+    assert.strictEqual(settings.get(root, '', 'flavor'), 'f429');
+    assert.strictEqual(settings.get(root, '', 'flavor'), 'f429');
     assert.strictEqual(reads, 1);
-    settings.load(root).keil.flavor = 'bad';
+    settings.load(root).flavor = 'bad';
     settings.get(root, 'native', 'paths').push('bad');
-    assert.strictEqual(settings.get(root, 'keil', 'flavor'), 'f429');
+    assert.strictEqual(settings.get(root, '', 'flavor'), 'f429');
     assert.ok(!settings.get(root, 'native', 'paths').includes('bad'));
-    fs.writeFileSync(file, JSON.stringify({ keil: { flavor: 'h750', extra: 1 } }));
-    assert.strictEqual(settings.get(root, 'keil', 'flavor'), 'h750');
-    settings.set(root, 'keil', 'flavor', 'f429');
-    assert.strictEqual(settings.get(root, 'keil', 'flavor'), 'f429');
+    fs.writeFileSync(file, JSON.stringify({ flavor: 'h750', extra: 1 }));
+    assert.strictEqual(settings.get(root, '', 'flavor'), 'h750');
+    settings.set(root, '', 'flavor', 'f429');
+    assert.strictEqual(settings.get(root, '', 'flavor'), 'f429');
     fs.unlinkSync(file);
-    assert.strictEqual(settings.get(root, 'keil', 'flavor', 'missing'), 'missing');
+    assert.strictEqual(settings.get(root, '', 'flavor', 'missing'), 'missing');
     fs.writeFileSync(file, 'invalid');
     assert.deepStrictEqual(settings.load(root), {});
   } finally {
@@ -147,11 +147,11 @@ test('resolveKeilLayout defaults to f429 unless flavor is h750', () => {
     assert.strictEqual(f.projectFile, f429);
     assert.strictEqual(f.defaultTarget, 'Flash');
 
-    set(root, 'keil', 'flavor', 'auto');
+    set(root, '', 'flavor', 'auto');
     assert.strictEqual(discoverFlavor(root), 'f429');
-    set(root, 'keil', 'flavor', 'f429');
+    set(root, '', 'flavor', 'f429');
     assert.strictEqual(resolveKeilLayout(root).flavor, 'f429');
-    set(root, 'keil', 'flavor', 'h750');
+    set(root, '', 'flavor', 'h750');
     assert.strictEqual(discoverFlavor(root), 'h750');
     const h = resolveKeilLayout(root);
     assert.strictEqual(h.flavor, 'h750');
@@ -162,12 +162,13 @@ test('resolveKeilLayout defaults to f429 unless flavor is h750', () => {
   }
 });
 
-test('settings.json keeps false and blank falls back', () => {
+test('settings.jsonc keeps false and blank falls back', () => {
   const { get, getNumber, set, ensure, settingsFile } = require('../../shared/zkz_settings');
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'zkz-settings-'));
   try {
     const seeded = ensure(root);
-    assert.strictEqual(seeded.keil.flavor, 'f429');
+    assert.strictEqual(seeded.flavor, 'f429');
+    assert.strictEqual(seeded.keil.flavor, undefined);
     assert.strictEqual(seeded.keil.uv4Path, 'D:/ruanjian/keil/UV4/UV4.exe');
     assert.strictEqual(seeded.keil.packRoot, 'D:/ruanjian/Keil/Packs/Keil');
     const written = JSON.parse(fs.readFileSync(settingsFile(root), 'utf8'));
@@ -190,7 +191,56 @@ test('settings.json keeps false and blank falls back', () => {
     ensure(root);
     assert.strictEqual(get(root, 'keil', 'h750.target', ''), 'Custom');
     assert.strictEqual(get(root, 'code', 'ifdefFold.enabled', true), false);
-    assert.strictEqual(get(root, 'keil', 'flavor', ''), 'f429');
+    assert.strictEqual(get(root, '', 'flavor', ''), 'f429');
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('commented flavor stays and a broken settings file is not overwritten', () => {
+  const { get, set, ensure, settingsFile } = require('../../shared/zkz_settings');
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'zkz-settings-comment-'));
+  const file = settingsFile(root);
+  try {
+    ensure(root);
+    const text = fs.readFileSync(file, 'utf8').replace(
+      '"flavor": "f429"',
+      '"flavor": "h750", // active\n    // "flavor": "f429"'
+    );
+    fs.writeFileSync(file, text, 'utf8');
+    ensure(root);
+    assert.strictEqual(fs.readFileSync(file, 'utf8'), text);
+    assert.strictEqual(get(root, '', 'flavor', ''), 'h750');
+    set(root, 'native', 'local', true);
+    set(root, '', 'flavor', 'f429');
+    const after = fs.readFileSync(file, 'utf8');
+    assert.strictEqual(get(root, '', 'flavor', ''), 'f429');
+    assert.strictEqual(get(root, 'native', 'local', false), true);
+    assert.ok(after.indexOf('// active') >= 0);
+    assert.ok(after.indexOf('// "flavor": "f429"') >= 0);
+    fs.writeFileSync(file, '{', 'utf8');
+    ensure(root);
+    assert.strictEqual(fs.readFileSync(file, 'utf8'), '{');
+    assert.throws(function () { set(root, 'native', 'local', true); });
+    assert.strictEqual(fs.readFileSync(file, 'utf8'), '{');
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('ensure leaves an old keil.flavor in place', () => {
+  const { get, ensure, settingsFile } = require('../../shared/zkz_settings');
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'zkz-settings-old-flavor-'));
+  const file = settingsFile(root);
+  try {
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, '{\n  // keep\n  "keil": { "flavor": "h750" }\n}\n', 'utf8');
+    ensure(root);
+    const after = fs.readFileSync(file, 'utf8');
+    assert.ok(after.indexOf('// keep') >= 0);
+    assert.ok(after.indexOf('"flavor": "h750"') >= 0);
+    assert.strictEqual(get(root, '', 'flavor', ''), 'f429');
+    assert.strictEqual(get(root, 'keil', 'flavor', ''), 'h750');
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }
@@ -266,7 +316,7 @@ test('configureLaunch writes flavor device and keeps other configs', () => {
     assert.strictEqual(doc.configurations[1].name, '调试');
     assert.strictEqual(doc.configurations[1].preLaunchTask, 'zkz-keil: Prepare Cortex Debug');
     assert.strictEqual(doc.configurations[2].name, '其它');
-    set(root, 'keil', 'flavor', 'h750');
+    set(root, '', 'flavor', 'h750');
     set(root, 'keil', 'h750.device', 'STM32H750IB');
     const h750 = writeLaunchJson(root);
     const again = JSON.parse(stripJsonComments(fs.readFileSync(h750.file, 'utf8')));

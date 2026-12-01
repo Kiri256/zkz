@@ -81,7 +81,7 @@ function activate(context) {
     settingsWatch = [];
     if (!repo) return;
     try {
-      const w = vscode.workspace.createFileSystemWatcher(new vscode.RelativePattern(path.join(repo, '.zkz'), 'settings.json'));
+      const w = vscode.workspace.createFileSystemWatcher(new vscode.RelativePattern(path.join(repo, '.zkz'), 'settings.jsonc'));
       const kick = () => {
         try { applyLocalSwitch(repo, extensionRoot); }
         catch (e) { warnActivate('本地配置', e); }

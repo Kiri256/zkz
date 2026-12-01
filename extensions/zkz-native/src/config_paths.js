@@ -41,7 +41,7 @@ function settingsPaths(repoRoot) {
   return listsFromRaw(native.paths);
 }
 
-/** 读 settings.json 的 native.paths。空名单用内置默认。返回 skip-worktree 用的路径。扩展宿主或过滤进程调用。 */
+/** 读 settings.jsonc 的 native.paths。空名单用内置默认。返回 skip-worktree 用的路径。扩展宿主或过滤进程调用。 */
 function loadConfigPaths(repoRoot) {
   let paths = settingsPaths(repoRoot);
   if (!paths.length) paths = DEFAULT_PATHS.paths.slice();
@@ -62,7 +62,7 @@ function matchesPrefix(rel, prefixes) {
   return false;
 }
 
-/** 把本地配置名单写回 settings.json 的 native.paths。空名单写成内置默认。扩展宿主调用。 */
+/** 把本地配置名单写回 settings.jsonc 的 native.paths。空名单写成内置默认。扩展宿主调用。 */
 function saveConfigPaths(repoRoot, obj) {
   const paths = listsFromRaw(obj);
   settings.set(repoRoot, 'native', 'paths', paths.length ? paths : DEFAULT_PATHS.paths.slice());

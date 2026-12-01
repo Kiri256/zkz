@@ -518,7 +518,7 @@ test('keil layout defaults to f429 when both projects exist', () => {
     assert.strictEqual(layout.projectFile, f429);
     assert.strictEqual(layout.defaultTarget, 'Flash');
     const { set } = require('../../shared/zkz_settings');
-    set(root, 'keil', 'flavor', 'h750');
+    set(root, '', 'flavor', 'h750');
     const h = resolveKeilLayout(root);
     assert.strictEqual(h.flavor, 'h750');
     assert.strictEqual(h.projectFile, h750);
@@ -565,7 +565,7 @@ test('compile_commands stamp follows the branch, not the commit', () => {
     const { isCompileCommandsLayoutStale } = require('../src/cc_stamp');
     writeCompileCommandsStamp(dir, { flavor: 'f429', target: 'Flash' });
     assert.ok(!isCompileCommandsLayoutStale(dir));
-    set(dir, 'keil', 'flavor', 'h750');
+    set(dir, '', 'flavor', 'h750');
     assert.ok(isCompileCommandsLayoutStale(dir));
     writeCompileCommandsStamp(dir, { flavor: 'h750', target: 'H750_N' });
     assert.ok(!isCompileCommandsLayoutStale(dir));

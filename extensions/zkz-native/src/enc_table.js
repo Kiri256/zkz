@@ -17,8 +17,6 @@ function emptyTable() {
 const gTableCache = { root: '', mtime: 0, map: null, meta: null };
 // blob → 编码。本进程的工作副本；文件只在出现新 blob 时写。
 const gBlobCache = { root: '', mtime: '', blobs: null, dirty: false };
-// 路径上手工指定的编码，不跟 blob 混在一起。
-const gOverrideCache = { root: '', mtime: '', paths: null, dirty: false };
 
 function tableStamp(file) {
   try {
@@ -208,25 +206,11 @@ function blobCachePath(repoRoot) {
   return path.join(path.dirname(tablePath(repoRoot)), 'encoding-blob.json');
 }
 
-function overridePath(repoRoot) {
-  return path.join(path.dirname(tablePath(repoRoot)), 'encoding-pin.json');
-}
-
 function readBlobFile(repoRoot) {
   try {
     const obj = JSON.parse(fs.readFileSync(blobCachePath(repoRoot), 'utf8'));
     if (!obj || obj.version !== 1 || !obj.blobs) return emptyTable();
     return obj.blobs;
-  } catch (_) {
-    return emptyTable();
-  }
-}
-
-function readOverrideFile(repoRoot) {
-  try {
-    const obj = JSON.parse(fs.readFileSync(overridePath(repoRoot), 'utf8'));
-    if (!obj || obj.version !== 1 || !obj.paths) return emptyTable();
-    return obj.paths;
   } catch (_) {
     return emptyTable();
   }
@@ -279,49 +263,6 @@ function flushBlobCache(repoRoot) {
   return true;
 }
 
-// 装入路径手工指定。返回路径表。过滤进程或扩展宿主调用。
-function loadPathOverrides(repoRoot) {
-  const file = overridePath(repoRoot);
-  const mtime = tableStamp(file);
-  if (gOverrideCache.paths && gOverrideCache.root === repoRoot && (gOverrideCache.dirty || gOverrideCache.mtime === mtime)) {
-    return gOverrideCache.paths;
-  }
-  const paths = readOverrideFile(repoRoot);
-  gOverrideCache.root = repoRoot;
-  gOverrideCache.mtime = mtime;
-  gOverrideCache.paths = paths;
-  gOverrideCache.dirty = false;
-  return paths;
-}
-
-// 路径编码和 blob 判定不一致时记下手工指定，一致时去掉。过滤进程或扩展宿主调用。
-function syncPathOverrides(repoRoot, files) {
-  const overrides = loadPathOverrides(repoRoot);
-  const blobs = loadBlobCache(repoRoot);
-  let changed = false;
-  Object.keys(files || {}).forEach((rel) => {
-    const oid = indexBlobOid(repoRoot, rel);
-    const known = oid && blobs[commitOid(oid)];
-    if (!known) return;
-    if (known === files[rel]) {
-      if (overrides[rel]) {
-        delete overrides[rel];
-        changed = true;
-      }
-    } else if (overrides[rel] !== files[rel]) {
-      overrides[rel] = files[rel];
-      changed = true;
-    }
-  });
-  if (!changed) return;
-  gOverrideCache.dirty = true;
-  ensureZkz(repoRoot);
-  const file = overridePath(repoRoot);
-  atomicWriteJson(file, { version: 1, paths: overrides });
-  gOverrideCache.mtime = tableStamp(file);
-  gOverrideCache.dirty = false;
-}
-
 function saveTableUnlocked(repoRoot, files, extra) {
   ensureZkz(repoRoot);
   const ordered = {};
@@ -336,7 +277,6 @@ function saveTableUnlocked(repoRoot, files, extra) {
   }, extra || {});
   obj.indexBlobs = indexBlobFingerprint(repoRoot) || '';
   atomicWriteJson(tablePath(repoRoot), obj);
-  syncPathOverrides(repoRoot, ordered);
   if (gTableCache.root === repoRoot) {
     gTableCache.map = null;
     gTableCache.meta = null;
@@ -439,7 +379,7 @@ async function buildTableIncremental(repoRoot, from, to, skipLib, parsed) {
   return { files: files, meta: meta, counts: countByKind(files), incremental: true };
 }
 
-// 小范围切换时，改过的路径沿用当前表里的编码。见过的 blob 不能盖掉还没写成手工指定的那一项。返回是否改过。过滤进程或扩展宿主调用。
+// 小范围切换时，改过的路径沿用当前表里的编码。返回是否改过。过滤进程或扩展宿主调用。
 function keepEditedEncodings(repoRoot, from, to, files, parsed) {
   const existing = loadTable(repoRoot);
   let records = parsed && parsed.records;
@@ -462,20 +402,15 @@ function keepEditedEncodings(repoRoot, from, to, files, parsed) {
   return changed;
 }
 
-// 按当前索引把 blob 缓存和路径手工指定拼成编码表。knownOnly 时只要有没见过的 blob 就返回 null。过滤进程或扩展宿主调用。
+// 按当前索引把 blob 缓存拼成编码表。knownOnly 时只要有没见过的 blob 就返回 null。过滤进程或扩展宿主调用。
 async function projectTable(repoRoot, skipLib, knownOnly) {
   const indexed = indexSourcePaths(repoRoot);
   const paths = (indexed || listSourceFiles(repoRoot)).map(slashRel).filter((rel) => !(skipLib && isLibRel(repoRoot, rel)));
-  const overrides = loadPathOverrides(repoRoot);
   const blobs = loadBlobCache(repoRoot);
   const files = emptyTable();
   const detect = [];
   for (let i = 0; i < paths.length; i++) {
     const rel = paths[i];
-    if (overrides[rel]) {
-      files[rel] = overrides[rel];
-      continue;
-    }
     const oid = commitOid(indexBlobOid(repoRoot, rel));
     if (oid && blobs[oid]) {
       files[rel] = blobs[oid];

@@ -641,7 +641,7 @@ function watchSettingsFile(context) {
   if (!root) return;
   try { loadShared('zkz_settings').ensure(root); } catch (_) { /* ignore */ }
   const watcher = vscode.workspace.createFileSystemWatcher(
-    new vscode.RelativePattern(path.join(root, '.zkz'), 'settings.json')
+    new vscode.RelativePattern(path.join(root, '.zkz'), 'settings.jsonc')
   );
   const onChange = () => {
     clearFoldCache();

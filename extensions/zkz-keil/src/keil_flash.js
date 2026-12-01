@@ -34,7 +34,7 @@ function jlinkExeCandidates(root, flavor) {
 
 function jlinkMissingMessage(flavor) {
   const prefix = String(flavor || '').toLowerCase() === 'h750' ? 'h750' : 'f429';
-  return '找不到 J-Link.exe，请在 .zkz/settings.json 设置 keil.' + prefix + '.jlinkPath。';
+  return '找不到 J-Link.exe，请在 .zkz/settings.jsonc 设置 keil.' + prefix + '.jlinkPath。';
 }
 
 function isGdbServerName(file) {
@@ -75,7 +75,7 @@ function getJLinkFlashTool(root, flavor) {
   if (kind === 'h750') {
     const exe = jlinkExe(root, 'h750');
     const flm = firstExisting([cfg.get(root, 'h750.flmPath', '')]);
-    if (!flm) throw new Error('找不到 H750 的 QSPI FLM，请在 .zkz/settings.json 设置 keil.h750.flmPath。');
+    if (!flm) throw new Error('找不到 H750 的 QSPI FLM，请在 .zkz/settings.jsonc 设置 keil.h750.flmPath。');
     return {
       flavor: 'h750',
       exe,

@@ -101,7 +101,7 @@ function attributesBody(repoRoot) {
 function excludeBody() {
   return [
     '.zkz/keil-native/',
-    '.zkz/settings.json',
+    '.zkz/settings.jsonc',
     '.zkz/local/'
   ].join('\n');
 }
@@ -129,7 +129,7 @@ function isLocalInstalled(repoRoot) {
   return gitConfigGet(repoRoot, 'zkz.localconfig') === 'true' || legacyLocalFilter(repoRoot);
 }
 
-// .zkz/settings.json 的 native.local。没有这项时沿用当前 git 开关，避免补默认值时把已打开的关掉。
+// .zkz/settings.jsonc 的 native.local。没有这项时沿用当前 git 开关，避免补默认值时把已打开的关掉。
 function localSwitchWanted(repoRoot) {
   const settings = loadShared('zkz_settings');
   const cur = settings.load(repoRoot);

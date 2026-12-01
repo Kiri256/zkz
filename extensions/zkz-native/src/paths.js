@@ -112,7 +112,7 @@ function normalizeLibNames(names) {
   return out;
 }
 
-/** 读 settings.json 的 lists.libraryDirNames。没有这项返回 null，调用方用内置默认。扩展宿主或过滤进程调用。 */
+/** 读 settings.jsonc 的 lists.libraryDirNames。没有这项返回 null，调用方用内置默认。扩展宿主或过滤进程调用。 */
 function configuredLibNames(repoRoot) {
   if (!repoRoot) return null;
   let names = null;
@@ -126,7 +126,7 @@ function configuredLibNames(repoRoot) {
 }
 
 function rememberLibTops(repoRoot) {
-  const stamp = listsStamp(repoRoot ? path.join(repoRoot, '.zkz', 'settings.json') : '');
+  const stamp = listsStamp(repoRoot ? path.join(repoRoot, '.zkz', 'settings.jsonc') : '');
   const hit = gLibCache.get(repoRoot);
   if (hit && hit.stamp === stamp && hit.all) return hit;
   const configured = configuredLibNames(repoRoot);

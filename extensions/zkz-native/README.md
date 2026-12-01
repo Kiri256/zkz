@@ -17,7 +17,7 @@
 
 编码表在本机 `.zkz/run/encoding-table.json`（不进仓库），按路径决定每个文件怎么转。新文件第一次 clean 或同步编烧树时按当前编码登记：ASCII、UTF-8、UTF-8 BOM、GBK 均保留原字节（包括 BOM 和换行），不改工作区文件。UTF-8 新文件可以包含 GBK 无法表示的字符。后续提交和编烧树同步按登记的编码处理；已有文件仍按原编码表处理。表里记下当时的索引 blob 集合。提交号和这份集合都没变时，直接用已有表，不再遍历路径。
 
-`native.enabled`、`native.glob`、`native.local` 写在 `.zkz/settings.json`。过滤器开或关以本机 git 配置为准（`zkz-native.enable` / `disable`）。`native.local` 是本地配置开关，扩展把它同步到本机 `zkz.localconfig`。没有这项时沿用当前开关，不因为补上默认值而关掉。
+`native.enabled`、`native.glob`、`native.local` 写在 `.zkz/settings.jsonc`。过滤器开或关以本机 git 配置为准（`zkz-native.enable` / `disable`）。`native.local` 是本地配置开关，扩展把它同步到本机 `zkz.localconfig`。没有这项时沿用当前开关，不因为补上默认值而关掉。
 
 ## 命令
 
@@ -27,13 +27,13 @@
 | `zkz-native.disable` | 卸 filter，按编码表把工作区编回原编码；未提交的修改保留 |
 | `zkz-native.refreshTable` | 按 HEAD 重建编码表 |
 | `zkz-native.syncKeilTree` | 把工作区 clean 到 `.zkz/keil-native/` |
-| `zkz-native.toggleLocalConfig` | 开关本地配置。开着时，给 `.zkz/settings.json` 里 `native.paths` 的已跟踪路径打上 `skip-worktree`，更改里不出现工作区修改。替身在检出、拉取、合并、变基、拣选、还原，以及 `reset --hard`、`--merge`、`--keep` 开始时把这些路径改名挪进 `.zkz/local`，结束后删掉 Git 写出的再挪回来。改名失败才逐个复制。目录正在被占用、列不全时不删工作区，副本留在 `.zkz/local`。`pre-commit` 把这些路径的索引收回 HEAD 的 blob，不改工作区 |
+| `zkz-native.toggleLocalConfig` | 开关本地配置。开着时，给 `.zkz/settings.jsonc` 里 `native.paths` 的已跟踪路径打上 `skip-worktree`，更改里不出现工作区修改。替身在检出、拉取、合并、变基、拣选、还原，以及 `reset --hard`、`--merge`、`--keep` 开始时把这些路径改名挪进 `.zkz/local`，结束后删掉 Git 写出的再挪回来。改名失败才逐个复制。目录正在被占用、列不全时不删工作区，副本留在 `.zkz/local`。`pre-commit` 把这些路径的索引收回 HEAD 的 blob，不改工作区 |
 
-`.zkz/settings.json` 的 `native.paths` 是本地配置名单。开关记在本机 `zkz.localconfig`。开着时提交这些路径交出的是 HEAD 里的 blob，本机修改留在工作区。关掉之后，去掉 `skip-worktree`，差异重新出现在更改里。
+`.zkz/settings.jsonc` 的 `native.paths` 是本地配置名单。开关记在本机 `zkz.localconfig`。开着时提交这些路径交出的是 HEAD 里的 blob，本机修改留在工作区。关掉之后，去掉 `skip-worktree`，差异重新出现在更改里。
 
 状态栏只显示 `native 开` 或 `native 关`。点开菜单后，编码过滤器是一条「过滤器 开 / 关」，点击切换。悬停是编码表和失败记录。调试 axf 由 `zkz-keil` 准备调试时从真源产物拷到 `.zkz/output.axf`。`git diff` / `git blame` 仍走 `textconv`，Git 自己把结果写入 `refs/notes/textconv/zkznative`。
 
-启用要求工作区干净。编码过滤器写在本机 `.git/info/attributes` 和 `.git/config`，不进仓库。`required=true`：起不来时 git 会失败，这是为了避免把错误编码写进仓库。本地配置只写本机 `zkz.localconfig`，不再占用 attributes。
+启用要求工作区干净。编码过滤器写在本机 `.git/info/attributes` 和 `.git/config`，不进仓库。属性只挂 `*.c` 和 `*.h`。`required=true`：起不来时 git 会失败，这是为了避免把错误编码写进仓库。本地配置只写本机 `zkz.localconfig`，不再占用 attributes。
 
 git hook 只保留 `pre-commit` / `pre-push`（挡坏提交/推送）。本地配置开着时，`pre-commit` 还会把名单路径的索引收回 HEAD 的 blob。编码过滤器或本地配置开着时监视 `.git/HEAD` 和 `refs/heads`。分支名变了才刷新编码表，同分支上的提交和撤回不刷表。HEAD 监视在提交或检出之后只重新打上 `skip-worktree`，不改文件内容。文件内容只由替身写回。检出、拉取、合并、变基、拣选、还原，以及 `reset --hard`、`--merge`、`--keep` 会先经过扩展目录里的 `git.exe`。它在命令开始时把名单文件收进 `.zkz/local`，让 Git 看到没改过，结束后写回并删掉。`show`、`diff`、`blame`、`log` 会补上 `--textconv`，并去掉 `--no-textconv`，以及把 `diff.<驱动>.textconv` 设成空的 `-c` 和 `GIT_CONFIG_*`。`status` 不改参数。替身不放进仓库。`git.path` 和终端 PATH 写在用户设置里，指向当前扩展的 `bin`。关掉本地配置不改这两项。两个开关都关掉才停止监视。不再走 `post-checkout` 等 hook。本地配置开关和编码过滤器各自独立，切分支时不再询问还原。
 
@@ -52,7 +52,7 @@ git hook 只保留 `pre-commit` / `pre-push`（挡坏提交/推送）。本地�
 3. 把 hex/axf 拷回真源 `Project` 产物路径
 4. gdb map 用 `substitute-path 编烧树 → 真源`
 
-库目录在编烧树里是 junction，名单是 `.zkz/settings.json` 的 `lists.libraryDirNames`。没有这项时用内置默认（Libraries、FreeRTOS、Modbus_zlg、FPU_DSP、RL-ARM、emWin、fatfs、USB）。真源根上已经是链接的目录也会链上。改完后重新加载窗口，再同步编烧树。axf 里若已是真源路径则不要误 substitute。
+库目录在编烧树里是 junction，名单是 `.zkz/settings.jsonc` 的 `lists.libraryDirNames`。没有这项时用内置默认（Libraries、FreeRTOS、Modbus_zlg、FPU_DSP、RL-ARM、emWin、fatfs、USB）。真源根上已经是链接的目录也会链上。改完后重新加载窗口，再同步编烧树。axf 里若已是真源路径则不要误 substitute。
 
 ## 内存与缓存优化
 

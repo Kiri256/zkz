@@ -118,7 +118,7 @@ function findSvd(root, flavor) {
 function findGdb(root) {
   const direct = firstExisting([cfg.get(root, 'gdbPath', '')]);
   if (direct) return slash(direct);
-  throw new Error('找不到 arm-none-eabi-gdb.exe，请在 .zkz/settings.json 设置 keil.gdbPath。');
+  throw new Error('找不到 arm-none-eabi-gdb.exe，请在 .zkz/settings.jsonc 设置 keil.gdbPath。');
 }
 
 function baseConfig(root, flavor) {
@@ -183,7 +183,7 @@ function launchText(configurations) {
   const body = JSON.stringify({ version: '2.0.0', configurations: configurations }, null, 2);
   return [
     '// Written by zkz-keil.configureLaunch.',
-    '// serverpath follows keil.flavor when a debug session starts.',
+    '// serverpath follows the top-level flavor when a debug session starts.',
     body,
     ''
   ].join('\n');

@@ -522,7 +522,7 @@ function activate(context) {
     gLayoutKey = root ? layoutKey(root) : '';
     if (!root) return;
     const watcher = vscode.workspace.createFileSystemWatcher(
-      new vscode.RelativePattern(path.join(root, '.zkz'), 'settings.json')
+      new vscode.RelativePattern(path.join(root, '.zkz'), 'settings.jsonc')
     );
     const onChange = () => {
       if (gFlavorDebounce) clearTimeout(gFlavorDebounce);

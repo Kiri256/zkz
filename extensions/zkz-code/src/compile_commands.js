@@ -10,8 +10,10 @@ const { resolveKeilLayout: resolveShared, layoutOptionsFromGet } = loadShared('k
 const { get } = loadShared('zkz_settings');
 const { record: recordPerf } = loadShared('perf');
 
+// 机型在设置文件顶层。目标名和工具路径仍在 keil 下。返回读一项设置的函数。扩展宿主调用。
 function readKeilSetting(root) {
   return function (key, fallback) {
+    if (key === 'flavor') return get(root, '', 'flavor', fallback);
     return get(root, 'keil', key, fallback);
   };
 }
