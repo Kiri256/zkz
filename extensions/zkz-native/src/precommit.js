@@ -9,6 +9,12 @@ const { recordCommitReject, clearCommitReject, loadCommitRejects } = require('./
 const { git, gitText, catFileBatch } = require('./git_exec');
 const { parseNameStatusZ } = require('./git_status');
 const { inspectLibEncoding, formatLibWarning, libSourceRels } = require('./lib_encoding');
+const loadShared = require('./load_shared');
+
+// 过滤关着时暂存的就是工作区原字节，没有 UTF-8 编回 GBK 这一步，编码检查不适用
+function filterOn(repoRoot) {
+  return loadShared('native_installed').isNativeInstalled(repoRoot);
+}
 
 function stagedPaths(repoRoot) {
   const out = gitText(repoRoot, ['diff', '--cached', '--name-only', '-z'], { allowFail: true });
@@ -305,6 +311,10 @@ async function runPrecommit(repoRoot) {
     process.stderr.write('zkz-native: ' + String(e && e.message ? e.message : e) + '\n');
     return 1;
   }
+  if (!filterOn(repoRoot)) {
+    try { clearCommitReject(repoRoot); } catch (_) { /* ignore */ }
+    return 0;
+  }
   const r = await checkStaged(repoRoot);
   for (const w of r.warnings) process.stderr.write('zkz-native warning: ' + w + '\n');
   if (r.errors.length) {
@@ -382,6 +392,7 @@ async function checkPushedBlobs(repoRoot, sha, rels) {
 }
 
 async function runPrepush(repoRoot) {
+  if (!filterOn(repoRoot)) return 0;
   const raw = await readStdinText();
   const lines = String(raw || '').split(/\n/).map((s) => s.trim()).filter(Boolean);
   if (!lines.length) return 0;

@@ -1,0 +1,10 @@
+---
+description: 个人规则
+alwaysApply: true
+---
+# 永远用中文思考和回复
+
+# 风格是模块化，简短化
+
+# shell（PowerShell 5.1）
+Shell 是 Windows PowerShell 5.1。不要用 `&&`、`||`、`head`、`tail`、`grep`、`cat`、`sed`、`awk` 和 bash heredoc。多条命令分开调用，必须写在一条里时用 `;`。截断输出用 `Select-Object -First N`。环境变量写 `$env:NAME`。
