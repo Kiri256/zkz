@@ -4,6 +4,8 @@ const fs = require('fs');
 const path = require('path');
 const cfg = require('./keil_config');
 const { resolveKeilLayout } = require('./keil_layout');
+const loadShared = require('./load_shared');
+const jsonc = loadShared('jsonc');
 
 const MANAGED_NAMES = ['编译调试', '调试'];
 
@@ -167,20 +169,25 @@ function managedConfigs(root) {
   };
 }
 
-function loadLaunch(file) {
-  if (!fs.existsSync(file)) return [];
+// 按 JSONC 读 launch.json。尾逗号和注释可以读。解析失败时抛出，不改写。扩展宿主调用。
+function loadLaunchDocument(file) {
+  if (!fs.existsSync(file)) return { version: '2.0.0', configurations: [] };
+  const errors = [];
   let obj;
   try {
-    obj = JSON.parse(stripJsonComments(fs.readFileSync(file, 'utf8')));
+    obj = jsonc.parse(fs.readFileSync(file, 'utf8'), errors, { allowTrailingComma: true });
   } catch (e) {
     throw new Error('无法解析 launch.json: ' + (e && e.message ? e.message : e));
   }
-  if (!obj || !Array.isArray(obj.configurations)) return [];
-  return obj.configurations;
+  if (errors.length || !obj || typeof obj !== 'object' || Array.isArray(obj)) {
+    throw new Error('无法解析 launch.json');
+  }
+  if (!Array.isArray(obj.configurations)) obj.configurations = [];
+  return obj;
 }
 
-function launchText(configurations) {
-  const body = JSON.stringify({ version: '2.0.0', configurations: configurations }, null, 2);
+function launchText(doc) {
+  const body = JSON.stringify(doc, null, 2);
   return [
     '// Written by zkz-keil.configureLaunch.',
     '// serverpath follows the top-level flavor when a debug session starts.',
@@ -194,9 +201,12 @@ function writeLaunchJson(root) {
   const managed = managedConfigs(root);
   const names = {};
   for (let i = 0; i < MANAGED_NAMES.length; i++) names[MANAGED_NAMES[i]] = true;
-  const rest = loadLaunch(file).filter((c) => c && !names[c.name]);
+  const doc = loadLaunchDocument(file);
+  const rest = doc.configurations.filter((c) => c && !names[c.name]);
+  doc.version = doc.version || '2.0.0';
+  doc.configurations = managed.configurations.concat(rest);
   fs.mkdirSync(path.dirname(file), { recursive: true });
-  fs.writeFileSync(file, launchText(managed.configurations.concat(rest)), 'utf8');
+  fs.writeFileSync(file, launchText(doc), 'utf8');
   return {
     file: file,
     flavor: managed.flavor,

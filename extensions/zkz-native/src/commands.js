@@ -4,7 +4,7 @@ const vscode = require('vscode');
 const loadShared = require('./load_shared');
 const { findProjectRoot } = loadShared('project_root');
 const { isInstalled } = require('./git_config');
-const { enable, disable, refresh, settleEncodingTable, statusSnapshot, statusLines } = require('./bootstrap');
+const { enable, disable, refresh, settleEncodingTable, statusSnapshot, statusLines, beginFilterOp, endFilterOp } = require('./bootstrap');
 const { git } = require('./git_exec');
 const { syncKeilTree } = require('./keil_tree');
 const { installLocalConfig, uninstallLocalConfig, isLocalInstalled } = require('./git_config');
@@ -68,10 +68,17 @@ function emitStatus(st) {
 async function cmdEnable(extensionRoot, onStatus) {
   const repo = resolveRepo();
   emit('enable ' + repo);
-  const st = await vscode.window.withProgress(
-    { location: vscode.ProgressLocation.Notification, title: '启用 zkz-native', cancellable: false },
-    () => withLock(repo, () => enable(repo, extensionRoot))
-  );
+  beginFilterOp(repo);
+  let st;
+  try {
+    loadShared('zkz_settings').set(repo, 'native', 'enabled', true);
+    st = await vscode.window.withProgress(
+      { location: vscode.ProgressLocation.Notification, title: '启用 zkz-native', cancellable: false },
+      () => withLock(repo, () => enable(repo, extensionRoot))
+    );
+  } finally {
+    endFilterOp(repo);
+  }
   const shown = statusSnapshot(repo);
   emitStatus(shown);
   if (shown.unstable && shown.unstable.length) {
@@ -85,7 +92,14 @@ async function cmdEnable(extensionRoot, onStatus) {
 
 async function cmdDisable(onStatus) {
   const repo = resolveRepo();
-  const st = await withLock(repo, () => disable(repo));
+  beginFilterOp(repo);
+  let st;
+  try {
+    loadShared('zkz_settings').set(repo, 'native', 'enabled', false);
+    st = await withLock(repo, () => disable(repo));
+  } finally {
+    endFilterOp(repo);
+  }
   const leftover = (st && st.leftover) || [];
   emit('disabled leftover=' + leftover.length);
   leftover.forEach((l) => emit('  ' + l));
@@ -162,7 +176,7 @@ function register(context, extensionRoot, hooks) {
     catch (e) {
       const msg = String(e && e.message ? e.message : e);
       emit(msg);
-      void vscode.window.showErrorMessage(msg);
+      void loadShared('notice').showFailure(msg);
       throw e;
     }
   };

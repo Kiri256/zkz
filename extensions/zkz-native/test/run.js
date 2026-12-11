@@ -1174,6 +1174,9 @@ test('status label and encoding actions', () => {
   assert.strictEqual(barLabel({ installed: true, libWarnings: [{}] }), 'native 开');
   assert.strictEqual(barLabel({ installed: true, commitRejects: [{ rel: 'a.c' }] }), 'native 开');
   assert.strictEqual(barLabel({ installed: true, unstable: ['a.c'] }), 'native 开');
+  assert.strictEqual(barLabel({ installed: true, encodingMismatch: ['User/a.c'] }), '1 个文件编码对不上');
+  assert.strictEqual(barLabel({ installed: true, encodingMismatch: ['User/a.c', 'User/b.h'] }), '2 个文件编码对不上');
+  assert.strictEqual(barLabel({ installed: false, encodingMismatch: ['User/a.c'] }), 'native 关');
   const actions = encodingActions({
     commitRejects: [
       { rel: 'User/a.c', action: 'restage', message: '请重新 git add' },
@@ -1188,6 +1191,27 @@ test('status label and encoding actions', () => {
   assert.strictEqual(actions.opens[1].position, 9);
   assert.strictEqual(actions.opens[2].position, 3);
   assert.deepStrictEqual(actions.unstable, ['User/e.c']);
+  const { encodingMismatchFrom, parseDiffPaths } = require('../src/git_status');
+  const porcelain = ' M User/a.c\0M  User/b.c\0 M User/c.h\0?? User/d.c\0 M Libraries/e.c\0';
+  const rels = encodingMismatchFrom(porcelain, ['User/c.h'], ['User/b.c'], (rel) => rel.indexOf('Libraries/') === 0);
+  assert.deepStrictEqual(rels, ['User/a.c']);
+  assert.deepStrictEqual(encodingMismatchFrom('M  User/b.c\0', [], ['User/b.c']), []);
+  const patch = [
+    'diff --git a/User/c.h b/User/c.h',
+    'index 111..222 100644',
+    '--- a/User/c.h',
+    '+++ b/User/c.h',
+    '@@ -1 +1 @@',
+    '-old',
+    '+new',
+    'diff --git "a/User/my file.c" "b/User/my file.c"',
+    'index 111..222 100644',
+    'diff --git "a/\\346\\226\\207.c" "b/\\346\\226\\207.c"',
+    'index 111..222 100644'
+  ].join('\n');
+  assert.deepStrictEqual(parseDiffPaths(patch), ['User/c.h', 'User/my file.c', '文.c']);
+  assert.deepStrictEqual(parseDiffPaths(''), []);
+  assert.deepStrictEqual(encodingMismatchFrom(' M User/a.c\0 M User/c.h\0', parseDiffPaths(patch), []), ['User/a.c']);
 });
 
 test('commit rejection is recorded for the status bar', () => {
@@ -1717,6 +1741,47 @@ async function runAsync() {
 
   try {
     const { spawnSync } = require('child_process');
+    const { encodeCp936 } = require('../src/encoding');
+    const { loadTable } = require('../src/enc_table');
+    const { silentRefresh } = require('../src/bootstrap');
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'zkz-branch-crlf-'));
+    const git = (args) => {
+      const r = spawnSync('git', args, { cwd: dir, encoding: 'utf8' });
+      if (r.status !== 0) throw new Error(args.join(' ') + '\n' + (r.stderr || r.stdout));
+      return String(r.stdout || '').trim();
+    };
+    git(['init', '-q']);
+    git(['config', 'user.email', 'a@b.c']);
+    git(['config', 'user.name', 't']);
+    git(['config', 'core.autocrlf', 'false']);
+    fs.writeFileSync(path.join(dir, 'a.c'), encodeCp936('int a; // \u4e2d\u6587\n'));
+    git(['add', 'a.c']);
+    git(['commit', '-q', '-m', 'base']);
+    const base = git(['rev-parse', 'HEAD']);
+    git(['checkout', '-q', '-b', 'other']);
+    fs.writeFileSync(path.join(dir, 'a.c'), encodeCp936('int a; // \u4e2d\u6587\r\n'));
+    git(['add', 'a.c']);
+    git(['commit', '-q', '-m', 'crlf']);
+    const other = git(['rev-parse', 'HEAD']);
+    await silentRefresh(dir, { from: base, to: other });
+    assert.strictEqual(loadTable(dir)['a.c'], 'Gbk+crlf');
+    const lock = path.join(dir, '.git', 'index.lock');
+    fs.writeFileSync(lock, '');
+    let finished = false;
+    const pending = silentRefresh(dir, { from: base, to: other }).then(() => { finished = true; });
+    await new Promise((resolve) => setTimeout(resolve, 250));
+    assert.strictEqual(finished, false);
+    fs.unlinkSync(lock);
+    await pending;
+    assert.strictEqual(finished, true);
+    ok('branch refresh takes the blob crlf and waits out the index lock');
+    fs.rmSync(dir, { recursive: true, force: true });
+  } catch (e) {
+    fail('branch refresh takes the blob crlf and waits out the index lock', e);
+  }
+
+  try {
+    const { spawnSync } = require('child_process');
     const { buildTable, saveTable } = require('../src/enc_table');
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'zkz-sticky-blob-'));
     const git = (args) => {
@@ -1945,10 +2010,131 @@ test('library attributes cancel -text so autocrlf still applies', () => {
   const { attributesBody } = require('../src/git_config');
   const body = attributesBody(dir);
   assert.ok(body.indexOf('*.c filter=zkznative diff=zkznative -text') >= 0);
+  assert.ok(body.indexOf('*.h filter=zkznative diff=zkznative -text') >= 0);
+  fs.writeFileSync(path.join(dir, '.zkz', 'settings.jsonc'), JSON.stringify({
+    native: { glob: '*.c' },
+    lists: { libraryDirNames: ['Libraries'] }
+  }), 'utf8');
+  const onlyC = attributesBody(dir);
+  assert.ok(onlyC.indexOf('*.c filter=zkznative diff=zkznative -text') >= 0);
+  assert.ok(onlyC.indexOf('*.h filter=zkznative') < 0);
+  const { isSourceExt, sourceGlobs } = require('../src/paths');
+  const { filterSwitchWanted } = require('../src/git_config');
+  assert.deepStrictEqual(sourceGlobs(dir), ['*.c']);
+  assert.strictEqual(isSourceExt('User/a.c', dir), true);
+  assert.strictEqual(isSourceExt('User/a.h', dir), false);
+  fs.writeFileSync(path.join(dir, '.zkz', 'settings.jsonc'), JSON.stringify({
+    native: { glob: '*.c,User/*.h' },
+    lists: { libraryDirNames: ['Libraries'] }
+  }), 'utf8');
+  assert.strictEqual(isSourceExt('User/a.h', dir), true);
+  assert.strictEqual(isSourceExt('User/sub/a.h', dir), false);
+  fs.writeFileSync(path.join(dir, '.zkz', 'settings.jsonc'), JSON.stringify({
+    native: { local: false }
+  }), 'utf8');
+  assert.strictEqual(filterSwitchWanted(dir), false);
+  const adopted = JSON.parse(fs.readFileSync(path.join(dir, '.zkz', 'settings.jsonc'), 'utf8'));
+  assert.strictEqual(adopted.native.enabled, false);
   assert.ok(body.indexOf('*.uvproj') < 0);
   assert.ok(body.indexOf('Libraries/** -filter -diff !text') >= 0);
   assert.ok(body.indexOf('Libraries/** -filter -diff\n') < 0);
   assert.ok(body.indexOf('output.hex') < 0);
+});
+
+test('new settings keep an installed filter and source lists follow glob', () => {
+  const os = require('os');
+  const fs = require('fs');
+  const path = require('path');
+  const { spawnSync } = require('child_process');
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'zkz-glob-'));
+  const git = (args) => spawnSync('git', args, { cwd: root, windowsHide: true, encoding: 'utf8' });
+  try {
+    git(['init', '-q']);
+    git(['config', 'user.email', 'a@b.c']);
+    git(['config', 'user.name', 't']);
+    fs.writeFileSync(path.join(root, 'a.c'), 'int a;\n');
+    fs.writeFileSync(path.join(root, 'a.h'), 'int h;\n');
+    fs.writeFileSync(path.join(root, 'a.cpp'), 'int p;\n');
+    assert.strictEqual(git(['add', 'a.c', 'a.h', 'a.cpp']).status, 0);
+    assert.strictEqual(git(['commit', '-q', '-m', 'add']).status, 0);
+    const textconv = path.join(root, 'textconv.js');
+    fs.writeFileSync(textconv, 'const fs=require("fs"); const p=process.argv[2]||""; const b=fs.readFileSync(p); process.stdout.write(String(b).indexOf("REAL")>=0?String(b):"SAME");\n');
+    fs.mkdirSync(path.join(root, '.git', 'info'), { recursive: true });
+    fs.writeFileSync(path.join(root, '.git', 'info', 'attributes'), '*.c diff=demo\n*.h diff=demo\n');
+    git(['config', 'diff.demo.textconv', 'node "' + textconv + '"']);
+    fs.writeFileSync(path.join(root, 'a.c'), 'OTHER\n');
+    fs.writeFileSync(path.join(root, 'a.h'), 'REAL\n');
+    const status = git(['status', '--porcelain=v1', '-z', '--untracked-files=no']);
+    const diff = git(['diff', '--no-color', '--no-ext-diff']);
+    const { encodingMismatchFrom, parseDiffPaths } = require('../src/git_status');
+    assert.ok(String(status.stdout).indexOf('a.c') >= 0);
+    assert.deepStrictEqual(parseDiffPaths(diff.stdout), ['a.h']);
+    assert.deepStrictEqual(encodingMismatchFrom(status.stdout, parseDiffPaths(diff.stdout), [], () => false), ['a.c']);
+    fs.writeFileSync(path.join(root, 'a.c'), 'int a;\n');
+    fs.writeFileSync(path.join(root, 'a.h'), 'int h;\n');
+    git(['config', 'filter.zkznative.process', 'node filter.js']);
+    fs.writeFileSync(path.join(root, '.git', 'info', 'attributes'), '*.c filter=zkznative\n');
+    const { ensure, set } = require('../../shared/zkz_settings');
+    const { filterSwitchWanted, isInstalled } = require('../src/git_config');
+    ensure(root);
+    const before = JSON.parse(fs.readFileSync(path.join(root, '.zkz', 'settings.jsonc'), 'utf8'));
+    assert.strictEqual(Object.prototype.hasOwnProperty.call(before.native, 'enabled'), false);
+    assert.strictEqual(Object.prototype.hasOwnProperty.call(before.native, 'local'), false);
+    assert.strictEqual(isInstalled(root), true);
+    assert.strictEqual(filterSwitchWanted(root), true);
+    const after = JSON.parse(fs.readFileSync(path.join(root, '.zkz', 'settings.jsonc'), 'utf8'));
+    assert.strictEqual(after.native.enabled, true);
+    set(root, 'native', 'glob', '*.c,*.cpp');
+    const { listSourceFiles, indexSourcePaths } = require('../src/git_exec');
+    const norm = (list) => (list || []).map((p) => String(p).replace(/\\/g, '/')).sort();
+    assert.deepStrictEqual(norm(listSourceFiles(root)), ['a.c', 'a.cpp']);
+    assert.deepStrictEqual(norm(indexSourcePaths(root)), ['a.c', 'a.cpp']);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('encoding mismatch diffs only the named source files', () => {
+  const os = require('os');
+  const fs = require('fs');
+  const path = require('path');
+  const { spawnSync } = require('child_process');
+  const { encodingMismatchFrom, parseDiffPaths, pathBatches } = require('../src/git_status');
+  const long = new Array(24002).join('a') + '.c';
+  const batches = pathBatches(['z.c', long]);
+  assert.strictEqual(batches.length, 2);
+  assert.deepStrictEqual(batches[0], ['z.c']);
+  assert.deepStrictEqual(batches[1], [long]);
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'zkz-mismatch-'));
+  const git = (args) => spawnSync('git', args, { cwd: root, windowsHide: true, encoding: 'utf8' });
+  try {
+    git(['init', '-q']);
+    git(['config', 'user.email', 'a@b.c']);
+    git(['config', 'user.name', 't']);
+    fs.writeFileSync(path.join(root, 'a.c'), 'int a;\n');
+    fs.writeFileSync(path.join(root, 'a.h'), 'int h;\n');
+    git(['add', 'a.c', 'a.h']);
+    git(['commit', '-q', '-m', 'add']);
+    const textconv = path.join(root, 'textconv.js');
+    fs.writeFileSync(textconv, 'const fs=require("fs"); const p=process.argv[2]||""; const b=fs.readFileSync(p); process.stdout.write(String(b).indexOf("REAL")>=0?String(b):"SAME");\n');
+    fs.mkdirSync(path.join(root, '.git', 'info'), { recursive: true });
+    fs.writeFileSync(path.join(root, '.git', 'info', 'attributes'), '*.c diff=demo\n*.h diff=demo\n');
+    git(['config', 'diff.demo.textconv', 'node "' + textconv + '"']);
+    fs.writeFileSync(path.join(root, 'a.c'), 'OTHER\n');
+    fs.writeFileSync(path.join(root, 'a.h'), 'REAL\n');
+    const status = git(['status', '--porcelain=v1', '-z', '--untracked-files=no']);
+    const named = encodingMismatchFrom(status.stdout, [], [], () => false);
+    assert.deepStrictEqual(named, ['a.c', 'a.h']);
+    const diff = git(['diff', '--no-color', '--no-ext-diff', '--'].concat(named));
+    assert.strictEqual(diff.status, 0);
+    assert.deepStrictEqual(encodingMismatchFrom(status.stdout, parseDiffPaths(diff.stdout), [], () => false), ['a.c']);
+    fs.writeFileSync(path.join(root, 'a.c'), 'int a;\n');
+    fs.writeFileSync(path.join(root, 'a.h'), 'int h;\n');
+    const clean = git(['status', '--porcelain=v1', '-z', '--untracked-files=no']);
+    assert.deepStrictEqual(encodingMismatchFrom(clean.stdout, [], [], () => false), []);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
 });
 
 test('skip-worktree hides a longer local edit and pre-commit keeps the HEAD blob', () => {

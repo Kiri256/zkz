@@ -2,7 +2,7 @@
   "name": "zkz-keil",
   "displayName": "zkz Keil",
   "description": "Keil UV4 build, J-Link flash, and Cortex-Debug prepare. True-source + zkz-native builds the keil-native tree.",
-  "version": "0.0.41",
+  "version": "0.0.49",
   "publisher": "zkz",
   "icon": "media/zkz-keil.png",
   "engines": {
@@ -46,6 +46,11 @@
         "command": "zkz-keil.configureLaunch",
         "title": "zkz: 配置调试",
         "icon": "$(debug-configure)",
+        "enablement": "zkzKeil.paired"
+      },
+      {
+        "command": "zkz-keil.switchFlavor",
+        "title": "zkz: 切换机型",
         "enablement": "zkzKeil.paired"
       },
       {

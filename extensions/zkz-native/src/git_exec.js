@@ -5,7 +5,7 @@ const path = require('path');
 const crypto = require('crypto');
 const { spawnSync, spawn } = require('child_process');
 const { Worker } = require('worker_threads');
-const { slashRel } = require('./paths');
+const { slashRel, sourceGlobs, isSourceExt } = require('./paths');
 
 function gitArgs(args) {
   const a = args || [];
@@ -21,12 +21,16 @@ function gitBin() {
     : 'git';
 }
 
-function git(repoRoot, args, opts) {
-  const o = opts || {};
+function gitChildEnv() {
   const env = Object.assign({}, process.env);
   // 监视进程自己也会调用 git。这两个变量如果传进过滤器，过滤器会再开一个监视进程，clean 就不跑了。
   delete env.ZKZ_LOCAL_WATCH;
   delete env.ZKZ_LOCAL_REPO;
+  return env;
+}
+
+function git(repoRoot, args, opts) {
+  const o = opts || {};
   // 替身进程里指向真正的 git.exe，避免 checkout-index 再进到自己。
   const r = spawnSync(gitBin(), gitArgs(args), {
     cwd: repoRoot,
@@ -35,7 +39,7 @@ function git(repoRoot, args, opts) {
     maxBuffer: o.maxBuffer || 64 * 1024 * 1024,
     input: o.input,
     timeout: o.timeout,
-    env: env
+    env: gitChildEnv()
   });
   if (r.error) throw r.error;
   if (r.status !== 0 && !o.allowFail) {
@@ -43,6 +47,58 @@ function git(repoRoot, args, opts) {
     throw new Error('git ' + args.join(' ') + ' failed: ' + err.trim());
   }
   return r;
+}
+
+// 在后台跑一条 git，stdout 按文本返回。失败、超限或超时返回 null。扩展宿主调用。
+function gitOutAsync(repoRoot, args) {
+  return new Promise((resolve) => {
+    let settled = false;
+    const finish = (value) => {
+      if (settled) return;
+      settled = true;
+      resolve(value);
+    };
+    let child;
+    try {
+      child = spawn(gitBin(), gitArgs(args), {
+        cwd: repoRoot,
+        windowsHide: true,
+        env: gitChildEnv()
+      });
+    } catch (_) {
+      finish(null);
+      return;
+    }
+    if (!child.stdout) {
+      finish(null);
+      return;
+    }
+    const chunks = [];
+    let size = 0;
+    const limit = 64 * 1024 * 1024;
+    child.stdout.on('data', (buf) => {
+      size += buf.length;
+      if (size > limit) {
+        try { child.kill(); } catch (_) { /* ignore */ }
+        return;
+      }
+      chunks.push(buf);
+    });
+    if (child.stderr) child.stderr.on('data', () => { });
+    const timer = setTimeout(() => {
+      try { child.kill(); } catch (_) { /* ignore */ }
+      finish(null);
+    }, 20000);
+    child.on('error', () => {
+      clearTimeout(timer);
+      finish(null);
+    });
+    child.on('close', (code) => {
+      clearTimeout(timer);
+      if (code !== 0 || size > limit) finish(null);
+      else finish(Buffer.concat(chunks).toString('utf8'));
+    });
+  });
 }
 
 function gitText(repoRoot, args, opts) {
@@ -84,8 +140,9 @@ function currentBranch(repoRoot) {
   return ref.indexOf('refs/heads/') === 0 ? ref.slice('refs/heads/'.length) : ref;
 }
 
+// 按 native.glob 列出已跟踪源文件。没配时是 *.c,*.h。返回相对路径。扩展宿主调用。
 function listSourceFiles(repoRoot) {
-  const out = gitText(repoRoot, ['ls-files', '-z', '--', '*.c', '*.h']);
+  const out = gitText(repoRoot, ['ls-files', '-z', '--'].concat(sourceGlobs(repoRoot)));
   if (!out) return [];
   return out.split('\0').filter(Boolean);
 }
@@ -277,17 +334,13 @@ function indexOidMap(repoRoot) {
   return map;
 }
 
-// 索引里 stage 0 的路径和 blob。只刷新文件时间不会变。读不到索引返回空串。扩展宿主调用。
-// 索引里 stage 0 的 .c/.h。读不到索引返回 null。扩展宿主调用。
+// 索引里 stage 0、落在 native.glob 里的路径。读不到索引返回 null。扩展宿主调用。
 function indexSourcePaths(repoRoot) {
   const map = indexOidMap(repoRoot);
   if (!map) return null;
   const out = [];
   for (const rel of map.keys()) {
-    const dot = rel.lastIndexOf('.');
-    if (dot < 0) continue;
-    const ext = rel.slice(dot + 1).toLowerCase();
-    if (ext === 'c' || ext === 'h') out.push(rel);
+    if (isSourceExt(rel, repoRoot)) out.push(rel);
   }
   return out;
 }
@@ -567,6 +620,7 @@ function catFileBatchSync(repoRoot, specs) {
 module.exports = {
   git,
   gitArgs,
+  gitOutAsync,
   gitText,
   gitOk,
   gitConfigGet,

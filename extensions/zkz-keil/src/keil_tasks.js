@@ -51,17 +51,23 @@ class KeilPty {
       const s = normalizeEmitText(msg).replace(/\n/g, '\r\n');
       this._write.fire(s + '\r\n');
     };
-    vscode.window.withProgress(
-      { location: vscode.ProgressLocation.Notification, title: taskTitle(this.action), cancellable: true },
-      (progress, uiToken) => {
-        const sub = uiToken.onCancellationRequested(() => this._cancel.cancel());
-        return Promise.resolve(runKeilAction(this.action, {
-          log: emit,
-          token: this._cancel.token,
-          progress: progress
-        })).finally(() => sub.dispose());
-      }
-    ).then((code) => {
+    const phased = this.action === 'build' || this.action === 'rebuild' || this.action === 'buildFlashPrepare';
+    const run = (progress) => Promise.resolve(runKeilAction(this.action, {
+      log: emit,
+      token: this._cancel.token,
+      cancel: () => this._cancel.cancel(),
+      progress: progress
+    }));
+    const done = phased
+      ? run(null)
+      : vscode.window.withProgress(
+        { location: vscode.ProgressLocation.Notification, title: taskTitle(this.action), cancellable: true },
+        (progress, uiToken) => {
+          const sub = uiToken.onCancellationRequested(() => this._cancel.cancel());
+          return run(progress).finally(() => sub.dispose());
+        }
+      );
+    done.then((code) => {
       this._close.fire(code ? 1 : 0);
     }).catch((e) => {
       reportTaskError(emit, e);

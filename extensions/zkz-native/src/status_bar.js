@@ -2,7 +2,7 @@
 
 const path = require('path');
 const vscode = require('vscode');
-const { statusSnapshot, barLabel, statusLines, encodingActions } = require('./bootstrap');
+const { statusSnapshot, barLabel, statusLines, encodingActions, scheduleEncodingMismatch } = require('./bootstrap');
 const commands = require('./commands');
 const { resolveRepo } = commands;
 const { isInstalled, isLocalInstalled } = require('./git_config');
@@ -75,6 +75,7 @@ function create(context, opts) {
       item.text = '$(symbol-enum) ' + barLabel(st);
       item.backgroundColor = undefined;
       item.show();
+      scheduleEncodingMismatch(repo, () => refresh());
     } catch (_) {
       if (!flashText) item.hide();
     }
@@ -122,6 +123,21 @@ function create(context, opts) {
     const st = (latest && latest.st) || {};
     const actions = (latest && latest.actions) || { restage: [], opens: [], notes: [], unstable: [] };
     const items = [];
+    const mismatch = st.encodingMismatch || [];
+    if (mismatch.length === 1) {
+      items.push({
+        label: mismatch[0],
+        action: 'open',
+        rel: mismatch[0],
+        description: '编码和索引对不上'
+      });
+    } else if (mismatch.length > 1) {
+      items.push({
+        label: mismatch.length + ' 个文件编码对不上',
+        action: 'list-mismatch',
+        files: mismatch.map((rel) => ({ rel: rel, message: '编码和索引对不上' }))
+      });
+    }
     if ((st.filterFails || 0) >= FILTER_FAIL_LIMIT) {
       items.push({ label: '关闭过滤器', command: 'zkz-native.disable', description: '过滤器连续失败，Git 可能不可用' });
     }
@@ -196,6 +212,21 @@ function create(context, opts) {
     }
     if (pick.action === 'open') {
       await openAt(repo, pick.rel, pick.position);
+      return;
+    }
+    if (pick.action === 'list-mismatch') {
+      const files = pick.files || [];
+      if (!files.length) return;
+      if (files.length === 1) {
+        await openAt(repo, files[0].rel);
+        return;
+      }
+      const sub = await vscode.window.showQuickPick(files.map((f) => ({
+        label: f.rel,
+        description: f.message,
+        rel: f.rel
+      })), { title: '编码对不上的文件' });
+      if (sub) await openAt(repo, sub.rel);
       return;
     }
     if (pick.action === 'list-open') {

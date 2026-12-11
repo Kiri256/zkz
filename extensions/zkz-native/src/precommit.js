@@ -143,7 +143,7 @@ async function checkStaged(repoRoot) {
     for (const hit of libHits) warnings.push(formatLibWarning(hit));
   }
 
-  const src = paths.filter((p) => isSourceExt(p) && !isLibRel(repoRoot, p));
+  const src = paths.filter((p) => isSourceExt(p, repoRoot) && !isLibRel(repoRoot, p));
   const indexBlobs = new Map();
   const blocked = new Set();
   if (src.length) {
@@ -409,7 +409,7 @@ async function runPrepush(repoRoot) {
       names = gitText(repoRoot, ['diff', '--name-only', '-z', remoteSha, localSha], { allowFail: true });
     }
     const all = String(names || '').split('\0').filter(Boolean).map(slashRel);
-    const rels = all.filter((p) => isSourceExt(p) && !isLibRel(repoRoot, p));
+    const rels = all.filter((p) => isSourceExt(p, repoRoot) && !isLibRel(repoRoot, p));
     const found = await checkPushedBlobs(repoRoot, localSha, rels);
     found.forEach((e) => errors.push(e));
     const rewritten = await findPushedEncodingErrors(repoRoot, remoteSha, localSha);

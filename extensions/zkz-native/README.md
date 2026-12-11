@@ -17,7 +17,9 @@
 
 编码表在本机 `.zkz/run/encoding-table.json`（不进仓库），按路径决定每个文件怎么转。新文件第一次 clean 或同步编烧树时按当前编码登记：ASCII、UTF-8、UTF-8 BOM、GBK 均保留原字节（包括 BOM 和换行），不改工作区文件。UTF-8 新文件可以包含 GBK 无法表示的字符。后续提交和编烧树同步按登记的编码处理；已有文件仍按原编码表处理。表里记下当时的索引 blob 集合。提交号和这份集合都没变时，直接用已有表，不再遍历路径。
 
-`native.enabled`、`native.glob`、`native.local` 写在 `.zkz/settings.jsonc`。过滤器开或关以本机 git 配置为准（`zkz-native.enable` / `disable`）。`native.local` 是本地配置开关，扩展把它同步到本机 `zkz.localconfig`。没有这项时沿用当前开关，不因为补上默认值而关掉。
+`native.enabled`、`native.glob`、`native.local` 写在 `.zkz/settings.jsonc`。`native.enabled` 是过滤器开关，扩展把它同步到仓库的 `filter.zkznative`。没有这项时沿用当前 Git 开关并写回，不因为补上默认值而打开或关掉。菜单「过滤器 开 / 关」改这一项。工作区不干净时不能启用。`native.glob` 是逗号分隔的属性模式，默认 `*.c,*.h`。过滤规则、clean/smudge、编码表、启用和关闭时改写工作区、编码对不上的检查、提交检查和编烧树都用它。库目录仍由 `lists.libraryDirNames` 排除。`native.enabled` 和 `native.local` 的默认是关。设置文件里没有这两项时，包括第一次生成这个文件，都沿用当前 Git 开关并写回，不会因为补默认值而打开或关掉。
+
+MCP 协议在 `extensions/shared/agent_mcp.js`。本扩展启动时单独注册服务 `zkz-native`。工具是看状态、刷新编码表、同步编烧树。状态包含过滤器、本地配置、工作区是否有未提交改动，以及编码不一致的文件。刷新编码表不改过滤器开关。Cursor 写在该工程的 `.cursor/mcp.json`。VS Code 写在 `.vscode/mcp.json`。每个窗口按工作区听自己的端口，多个窗口可以同时用。不依赖 `zkz-keil` 或 `zkz-code`。
 
 ## 命令
 
@@ -31,7 +33,7 @@
 
 `.zkz/settings.jsonc` 的 `native.paths` 是本地配置名单。开关记在本机 `zkz.localconfig`。开着时提交这些路径交出的是 HEAD 里的 blob，本机修改留在工作区。关掉之后，去掉 `skip-worktree`，差异重新出现在更改里。
 
-状态栏只显示 `native 开` 或 `native 关`。点开菜单后，编码过滤器是一条「过滤器 开 / 关」，点击切换。悬停是编码表和失败记录。调试 axf 由 `zkz-keil` 准备调试时从真源产物拷到 `.zkz/output.axf`。`git diff` / `git blame` 仍走 `textconv`，Git 自己把结果写入 `refs/notes/textconv/zkznative`。
+状态栏平时显示 `native 开` 或 `native 关`。`native.glob` 里的文件在状态里标成已改、而补丁是空的时候，改成「1 个文件编码对不上」，点进去是这些路径。`--name-only` 仍会列出这种文件，所以看的是补丁正文，而且只对状态里点名的源文件取补丁。没有已改源文件时不再跑 diff。点开菜单后，编码过滤器是一条「过滤器 开 / 关」，点击切换。悬停是编码表和失败记录。调试 axf 由 `zkz-keil` 准备调试时从真源产物拷到 `.zkz/output.axf`。`git diff` / `git blame` 仍走 `textconv`，Git 自己把结果写入 `refs/notes/textconv/zkznative`。
 
 启用要求工作区干净。编码过滤器写在本机 `.git/info/attributes` 和 `.git/config`，不进仓库。属性只挂 `*.c` 和 `*.h`。`required=true`：起不来时 git 会失败，这是为了避免把错误编码写进仓库。本地配置只写本机 `zkz.localconfig`，不再占用 attributes。
 

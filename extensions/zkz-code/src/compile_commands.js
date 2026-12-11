@@ -222,8 +222,10 @@ async function generateOnRoot(root, log) {
   const layout = resolveKeilLayout(root);
   const proj = projectFileOf(layout);
   if (!proj) {
-    if (log) log('Keil project missing, skip compile_commands');
-    return 'skip';
+    const err = new Error('找不到 Keil 工程，compile_commands 没有刷新');
+    err.code = 'ZKZ_NO_PROJECT';
+    if (log) log(err.message);
+    throw err;
   }
   const mdk = (layout && (layout.mdk || layout.projectDir)) || path.dirname(proj);
   const targetName = (layout && layout.defaultTarget) || '';

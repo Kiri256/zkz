@@ -2,6 +2,7 @@
 
 const vscode = require('vscode');
 const ifdefFold = require('./ifdef_fold');
+const loadShared = require('./load_shared');
 
 const PREFIX = 'zkz-code';
 // 左侧状态栏，数字越大越靠左。clangd 扩展自己是 10，后面依次 code、keil、native。
@@ -37,7 +38,7 @@ function paintCode() {
   if (state.macroTip) tips.push(state.macroTip);
   if (fold && fold.tip) tips.push(fold.tip);
   if (state.ccTrack) {
-    tips.push(state.ccStale ? 'compile_commands 未跟上当前分支' : 'compile_commands 可用');
+    tips.push(state.ccTip || (state.ccStale ? 'compile_commands 未跟上当前分支' : 'compile_commands 可用'));
   }
   tips.push('点击选择命令');
   item.tooltip = tips.join('\n');
@@ -66,7 +67,7 @@ function showCommandMenu(hooks) {
       }
       if (hooks && hooks.openMacro) await hooks.openMacro(pick);
     } catch (e) {
-      vscode.window.showErrorMessage(String(e && e.message ? e.message : e));
+      void loadShared('notice').showFailure(String(e && e.message ? e.message : e));
     }
   };
 }
@@ -80,7 +81,8 @@ function create(context, hooks) {
     macroText: '$(symbol-misc) zkz-code',
     macroTip: '',
     ccTrack: false,
-    ccStale: false
+    ccStale: false,
+    ccTip: ''
   };
   context.subscriptions.push(
     item,
@@ -95,10 +97,11 @@ function create(context, hooks) {
       state.macroTip = tip;
       paintCode();
     },
-    setCc: (track, stale) => {
+    setCc: (track, stale, tip) => {
       if (!state) return;
       state.ccTrack = !!track;
       state.ccStale = !!stale;
+      state.ccTip = tip || '';
       paintCode();
     },
     dispose: () => { state = null; }

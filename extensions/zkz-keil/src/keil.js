@@ -59,12 +59,21 @@ function stripKeilNative(text, projectDir) {
   return String(text).replace(new RegExp(pattern, 'gi'), loc.workspace);
 }
 
+function isAbsoluteLogPath(p) {
+  return /^[A-Za-z]:[\\/]/.test(p) || p.charAt(0) === '\\' || p.charAt(0) === '/';
+}
+
+// 把日志里的 .\ 和 ..\ 换成绝对路径。目录名可以带括号。返回替换后的文本。扩展宿主调用。
 function absLogText(text, projectDir) {
   if (!text || !projectDir) return text;
-  let out = String(text).replace(/^(\.\.[\\/][^\(\r\n]+)\((\d+)\):/gm, (m, rel, line) => {
-    try { return path.resolve(projectDir, rel) + '(' + line + '):'; } catch (_) { return m; }
+  let out = String(text).replace(/^(\s*)(.+)\((\d+)\):\s*(error|warning)\b(.*)$/gim, (m, indent, rel, line, severity, rest) => {
+    const trimmed = String(rel || '').trim();
+    if (!trimmed || isAbsoluteLogPath(trimmed)) return m;
+    let abs = trimmed;
+    try { abs = path.resolve(projectDir, trimmed); } catch (_) { return m; }
+    return indent + abs + '(' + line + '): ' + severity + rest;
   });
-  out = out.replace(/(\.\.[\\/](?:[^\s"'()\r\n]+[\\/])*[^\s"'()\r\n]+\.[A-Za-z0-9]+)/g, (rel) => {
+  out = out.replace(/(?:\.\.[\\/]|\.[\\/])[^\s"'\r\n]+\.[A-Za-z0-9]+/g, (rel) => {
     try { return path.resolve(projectDir, rel); } catch (_) { return rel; }
   });
   return stripKeilNative(out, projectDir);
@@ -82,6 +91,31 @@ function quietCancel() {
 
 function report(progress, message) {
   if (progress && typeof progress.report === 'function') progress.report({ message: message });
+}
+
+// 编译通知要显示的阶段名。native 开启时先同步再编译。返回标题数组。扩展宿主调用。
+function buildPhaseTitles(mode, nativeOn) {
+  const compile = mode === 'rebuild' ? 'Keil 重新编译' : 'Keil 编译';
+  return nativeOn ? ['同步编烧树', compile] : [compile];
+}
+
+// 单独弹一段通知。取消时停掉这次编译。返回该阶段的结果。扩展宿主调用。
+function withPhase(title, token, cancel, fn) {
+  const progressApi = vscode.window && vscode.window.withProgress;
+  if (typeof progressApi !== 'function') return Promise.resolve(fn(null));
+  return progressApi.call(vscode.window, {
+    location: vscode.ProgressLocation.Notification,
+    title: title,
+    cancellable: true
+  }, (progress, uiToken) => {
+    let sub = null;
+    if (uiToken && typeof uiToken.onCancellationRequested === 'function') {
+      sub = uiToken.onCancellationRequested(() => { if (typeof cancel === 'function') cancel(); });
+    }
+    return Promise.resolve(fn(progress)).finally(() => {
+      if (sub && typeof sub.dispose === 'function') sub.dispose();
+    });
+  });
 }
 
 /** 「编译调试」不确认机型。调试会话还在时用右下角提示问是否断开。扩展宿主线程调用。 */
@@ -111,10 +145,24 @@ function takeCompleteGbk(buf) {
   return { done: data, rest: Buffer.alloc(0) };
 }
 
+// 本机是否装了 zkz-native 的同步命令。返回是否可调用。扩展宿主调用。
+async function nativeSyncCommandReady() {
+  try {
+    if (!vscode.commands || typeof vscode.commands.getCommands !== 'function') return false;
+    const cmds = await vscode.commands.getCommands(true);
+    return Array.isArray(cmds) && cmds.indexOf('zkz-native.syncKeilTree') >= 0;
+  } catch (_) {
+    return false;
+  }
+}
+
 async function prepareBuildTree(pair, emit) {
   if (!isNativeInstalled(pair.root)) {
     emit('zkz-native off; build true source');
     return { native: false };
+  }
+  if (!(await nativeSyncCommandReady())) {
+    throw new Error('过滤器已启用，但未安装 zkz-native，无法同步编烧树');
   }
   emit('zkz-native: sync keil-native from worktree');
   emit('zkz-native.syncKeilTree');
@@ -219,10 +267,12 @@ function summarizeBuild(logFile, projectDir, keilCode, emit) {
     const content = absLogText(decodeGbk(fs.readFileSync(logFile)), projectDir);
     for (const line of content.split(/\r?\n/)) {
       if (!line.trim()) continue;
-      if (/error/i.test(line) && !/error\(s\)/i.test(line) && !/\d+ error/i.test(line)) {
+      const diag = line.match(/\((\d+)\):\s*(error|warning)\b/i);
+      if (!diag) continue;
+      if (/^error$/i.test(diag[2])) {
         hasErrors = true;
         errorLines.push(line);
-      } else if (/warning/i.test(line) && !/warning\(s\)/i.test(line) && !/\d+ warning/i.test(line)) {
+      } else {
         hasWarnings = true;
         warningLines.push(line);
       }
@@ -305,39 +355,50 @@ async function publishDebugArtifacts(root, emit) {
   else emit('  gdb map true source only (native filter off)');
 }
 
-async function runBuild(pair, mode, token, emit, progress) {
+async function runBuild(pair, mode, token, emit, cancel) {
   throwIfCancelled(token);
-  report(progress, mode === 'rebuild' ? '重新编译' : '编译中');
-  const prep = await prepareBuildTree(pair, emit);
-  throwIfCancelled(token);
-  const layout = resolveBuildLayout(pair.root, !!(prep && prep.native));
-  if (!fs.existsSync(layout.projectFile)) {
-    throw new Error('找不到 Keil 工程：' + layout.projectFile);
+  const nativeOn = isNativeInstalled(pair.root);
+  const titles = buildPhaseTitles(mode, nativeOn);
+  let prep = { native: false };
+  if (nativeOn) {
+    await withPhase(titles[0], token, cancel, async () => {
+      throwIfCancelled(token);
+      prep = await prepareBuildTree(pair, emit);
+    });
+  } else {
+    prep = await prepareBuildTree(pair, emit);
   }
-  const keilExe = getUv4Path(pair.root);
-  const target = resolveTarget(layout);
-  const logFile = path.join(layout.projectDir, 'build_output.txt');
-  const flag = mode === 'rebuild' ? '-r' : '-b';
-  const args = [flag, layout.projectFile];
-  if (target) args.push('-t', target);
-  args.push('-j0', '-o', logFile);
-  emit('============================================');
-  emit(' ' + (mode === 'rebuild' ? '重新编译' : '编译') + (target ? ('  目标: ' + target) : '  （Keil 当前目标）'));
-  emit(' 工程: ' + pair.root);
-  if (prep && prep.native) emit(' 编烧树: ' + layout.buildRoot);
-  emit(' UV4: ' + keilExe);
-  emit('============================================');
-  emit('');
-  const keilCode = await spawnUv4(keilExe, args, logFile, layout.projectDir, token, emit);
-  emit('');
-  emit('============================================');
-  const exitCode = summarizeBuild(logFile, layout.projectDir, keilCode, emit);
-  if (!exitCode && prep && prep.native) copyBuildArtifacts(pair.root, layout, emit);
-  emit(' 编译结束: ' + new Date().toISOString().replace('T', ' ').slice(0, 19));
-  return exitCode;
+  throwIfCancelled(token);
+  return withPhase(titles[titles.length - 1], token, cancel, async (progress) => {
+    const layout = resolveBuildLayout(pair.root, !!(prep && prep.native));
+    if (!fs.existsSync(layout.projectFile)) {
+      throw new Error('找不到 Keil 工程：' + layout.projectFile);
+    }
+    const keilExe = getUv4Path(pair.root);
+    const target = resolveTarget(layout);
+    const logFile = path.join(layout.projectDir, 'build_output.txt');
+    const flag = mode === 'rebuild' ? '-r' : '-b';
+    const args = [flag, layout.projectFile];
+    if (target) args.push('-t', target);
+    args.push('-j0', '-o', logFile);
+    emit('============================================');
+    emit(' ' + (mode === 'rebuild' ? '重新编译' : '编译') + (target ? ('  目标: ' + target) : '  （Keil 当前目标）'));
+    emit(' 工程: ' + pair.root);
+    if (prep && prep.native) emit(' 编烧树: ' + layout.buildRoot);
+    emit(' UV4: ' + keilExe);
+    emit('============================================');
+    emit('');
+    const keilCode = await spawnUv4(keilExe, args, logFile, layout.projectDir, token, emit);
+    emit('');
+    emit('============================================');
+    const exitCode = summarizeBuild(logFile, layout.projectDir, keilCode, emit);
+    if (!exitCode && prep && prep.native) copyBuildArtifacts(pair.root, layout, emit);
+    emit(' 编译结束: ' + new Date().toISOString().replace('T', ' ').slice(0, 19));
+    return exitCode;
+  });
 }
 
-/** 用 J-Link 烧录当前 hex。状态栏烧录直接开始；编译调试在会话还在时问是否断开。扩展宿主线程调用。 */
+/** 用 J-Link 烧录当前 hex。调试还开着时先问是否断开，不确认机型。扩展宿主线程调用。 */
 async function performFlash(pair, token, emit, progress, confirmDebug) {
   throwIfCancelled(token);
   if (confirmDebug) await confirmDebugDisconnect();
@@ -396,17 +457,18 @@ async function runKeilAction(action, opts) {
   const emit = opts && opts.log ? opts.log : function () { };
   const token = opts && opts.token;
   const progress = opts && opts.progress;
+  const cancel = opts && opts.cancel;
   const pair = resolvePair();
-  if (action === 'build') return runBuild(pair, 'build', token, emit, progress);
-  if (action === 'rebuild') return runBuild(pair, 'rebuild', token, emit, progress);
-  if (action === 'flash') return performFlash(pair, token, emit, progress, false);
+  if (action === 'build') return runBuild(pair, 'build', token, emit, cancel);
+  if (action === 'rebuild') return runBuild(pair, 'rebuild', token, emit, cancel);
+  if (action === 'flash') return performFlash(pair, token, emit, progress, true);
   if (action === 'prepare') return runPrepare(pair, emit);
   if (action === 'buildFlashPrepare') {
-    const b = await runBuild(pair, 'build', token, emit, progress);
+    const b = await runBuild(pair, 'build', token, emit, cancel);
     if (b) return b;
-    const f = await performFlash(pair, token, emit, progress, true);
+    const f = await withPhase('烧录', token, cancel, (phase) => performFlash(pair, token, emit, phase, true));
     if (f) return f;
-    return runPrepare(pair, emit);
+    return withPhase('准备调试', token, cancel, () => runPrepare(pair, emit));
   }
   throw new Error('未知的 Keil 动作：' + action);
 }
@@ -444,7 +506,7 @@ function activate(context) {
     try { await fn(); }
     catch (e) {
       if (e && e.zkzQuiet) return;
-      vscode.window.showErrorMessage(String(e && e.message ? e.message : e));
+      void loadShared('notice').showFailure(String(e && e.message ? e.message : e));
     }
   };
   context.subscriptions.push(
@@ -452,10 +514,17 @@ function activate(context) {
     vscode.commands.registerCommand('zkz-keil.keilRebuild', safe(() => tasks().runTask('rebuild'))),
     vscode.commands.registerCommand('zkz-keil.keilFlash', safe(() => tasks().runTask('flash'))),
     vscode.commands.registerCommand('zkz-keil.prepareCortexDebug', safe(() => tasks().runTask('prepare'))),
+    vscode.commands.registerCommand('zkz-keil.switchFlavor', safe(() => {
+      const root = resolvePair().root;
+      const flavor = loadShared('zkz_settings').switchFlavor(root);
+      require('./status_bar').refresh();
+      const mark = flavor === 'h750' ? 'H750' : 'F429';
+      void loadShared('notice').showNotice('已切换到 ' + mark);
+    })),
     vscode.commands.registerCommand('zkz-keil.configureLaunch', safe(async () => {
       const info = require('./keil_launch').writeLaunchJson(resolvePair().root);
       const svd = info.svdFile || 'SVD 未找到';
-      vscode.window.showInformationMessage(
+      void loadShared('notice').showNotice(
         '已写入 .vscode/launch.json（' + info.flavor + '，' + info.device + '，' + svd + '）'
       );
     })),
@@ -474,4 +543,4 @@ function activate(context) {
   );
 }
 
-module.exports = { activate, runKeilAction, summarizeBuild, normalizeEmitText, takeCompleteGbk };
+module.exports = { activate, runKeilAction, summarizeBuild, normalizeEmitText, takeCompleteGbk, buildPhaseTitles, nativeSyncCommandReady };

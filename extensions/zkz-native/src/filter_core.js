@@ -63,8 +63,8 @@ function trackedMapping(repoRoot, pathname) {
 
 // 表里已有种类仍要核对 blob。种类不一致时以字节为准，避免把 UTF-8 当 GBK 解。返回工作区字节。过滤进程调用。
 function smudge(pathname, blobBytes, table, repoRoot, isLibraryPath) {
-  // 编码过滤只处理 .c/.h。工程文件等其它路径原样交回。
-  if (pathname && !isSourceExt(pathname)) return Buffer.from(blobBytes || []);
+  // 编码过滤只处理 native.glob 里的路径。工程文件等其它路径原样交回。
+  if (pathname && !isSourceExt(pathname, repoRoot)) return Buffer.from(blobBytes || []);
   if (repoRoot && (isLibraryPath ? isLibraryPath(pathname) : isLibRel(repoRoot, pathname))) return Buffer.from(blobBytes || []);
   const mapped = lookupKind(table, pathname);
   const hinted = mapped ? parseMapped(mapped).kind : '';
@@ -76,7 +76,7 @@ function smudge(pathname, blobBytes, table, repoRoot, isLibraryPath) {
 }
 
 function clean(pathname, wtBytes, table, repoRoot, isLibraryPath) {
-  if (pathname && !isSourceExt(pathname)) return Buffer.from(wtBytes || []);
+  if (pathname && !isSourceExt(pathname, repoRoot)) return Buffer.from(wtBytes || []);
   if (repoRoot && (isLibraryPath ? isLibraryPath(pathname) : isLibRel(repoRoot, pathname))) return Buffer.from(wtBytes || []);
   let mapped = lookupKind(table, pathname);
   if (!mapped && repoRoot && pathname) {

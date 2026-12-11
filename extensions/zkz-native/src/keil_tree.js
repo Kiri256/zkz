@@ -223,11 +223,11 @@ function sameStringList(a, b) {
 }
 
 // 这条路径要不要进编烧树。库只收源文件。返回是否收录。扩展宿主调用。
-function acceptSyncedRel(rel, stamp, isLibraryPath, tops) {
-  if (isLibraryPath(rel)) return isSourceExt(rel);
+function acceptSyncedRel(rel, stamp, isLibraryPath, tops, repoRoot) {
+  if (isLibraryPath(rel)) return isSourceExt(rel, repoRoot);
   const top = rel.split('/')[0];
   const wasCopied = Object.prototype.hasOwnProperty.call(stamp.files || {}, rel);
-  const atRootSource = rel.indexOf('/') < 0 && isSourceExt(rel);
+  const atRootSource = rel.indexOf('/') < 0 && isSourceExt(rel, repoRoot);
   if (!(wasCopied || tops.has(top) || atRootSource || rel.startsWith('Project/') || rel.startsWith('H750/Projects/MDK-ARM/'))) return false;
   return !skipSyncPath(rel);
 }
@@ -355,7 +355,7 @@ function reuseSourceSnapshot(repoRoot, stamp, isLibraryPath, topDirs, worktreeDi
     if (!files[rel]) paths.add(rel);
   });
   for (const rel of paths) {
-    if (!acceptSyncedRel(rel, stamp, isLibraryPath, tops)) continue;
+    if (!acceptSyncedRel(rel, stamp, isLibraryPath, tops, repoRoot)) continue;
     const library = isLibraryPath(rel);
     const previous = library ? stamp.libraryFiles : stamp.files;
     const current = sourceStamp(repoRoot, rel, worktreeDirty, skipped.has(rel));
@@ -393,7 +393,7 @@ function sourceSnapshot(repoRoot, stamp, isLibraryPath, topDirs, opts) {
   const skippedList = listSkipped(repoRoot);
   const skipped = new Set(skippedList || []);
   for (const rel of paths) {
-    if (!acceptSyncedRel(rel, stamp, isLibraryPath, tops)) continue;
+    if (!acceptSyncedRel(rel, stamp, isLibraryPath, tops, repoRoot)) continue;
     const library = isLibraryPath(rel);
     const previous = library ? stamp.libraryFiles : stamp.files;
     const current = sourceStamp(repoRoot, rel, worktreeDirty, skipped.has(rel));
@@ -449,7 +449,7 @@ function writeSourceOrCopy(repoRoot, kn, table, rel, isLibraryPath) {
   ensureRealParent(repoRoot, kn, rel);
   const src = path.join(repoRoot, rel);
   const dst = path.join(kn, rel);
-  if (isSourceExt(rel)) {
+  if (isSourceExt(rel, repoRoot)) {
     const wt = fs.readFileSync(src);
     // 未入表的新文件按当前编码登记，编译树保留原字节。
     const bytes = clean(rel, wt, table, repoRoot, isLibraryPath);
@@ -592,7 +592,7 @@ function syncKeilTree(repoRoot, emit) {
     }
   }
   const targetCheckStart = process.hrtime.bigint();
-  // 编烧副本被外部盖过就要重写。
+  // 编烧副本被外部盖过或删掉就要重写。源文件没改时也要看，不能整段跳过。
   if (!full) {
     for (const rel of Object.keys(stamp.files || {})) {
       if (isLibraryPath(rel)) continue;
@@ -756,7 +756,7 @@ function syncKeilTree(repoRoot, emit) {
   nextStamp.fingerprint = syncFingerprint(table, libraries);
   const libDirty = [];
   dirty.forEach((rel) => {
-    if (isSourceExt(rel) && isLibraryPath(rel)) libDirty.push(rel);
+    if (isSourceExt(rel, repoRoot) && isLibraryPath(rel)) libDirty.push(rel);
   });
   let libWarnings = [];
   try {

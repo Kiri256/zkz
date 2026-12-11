@@ -97,14 +97,28 @@ function shouldTrackCc(root) {
   }
 }
 
+// 状态栏上编译数据库落后的原因。返回提示文字。扩展宿主调用。
+function ccStaleTip(root) {
+  const cc = path.join(root, 'compile_commands.json');
+  if (!fs.existsSync(cc)) return '还没有 compile_commands';
+  const branch = isCompileCommandsBranchStale(root);
+  const layout = isCompileCommandsLayoutStale(root);
+  if (branch && layout) return 'compile_commands 未跟上当前分支和机型';
+  if (layout) return 'compile_commands 未跟上当前机型';
+  if (branch) return 'compile_commands 未跟上当前分支';
+  return 'compile_commands 可用';
+}
+
 function refreshCcBadge() {
   if (!bar || !bar.alive()) return;
   const root = projectRoot();
   if (!shouldTrackCc(root)) {
-    bar.setCc(false, false);
+    bar.setCc(false, false, '');
     return;
   }
-  bar.setCc(true, isCompileCommandsBranchStale(root) || isCompileCommandsLayoutStale(root));
+  const branch = isCompileCommandsBranchStale(root);
+  const layout = isCompileCommandsLayoutStale(root);
+  bar.setCc(true, branch || layout, ccStaleTip(root));
 }
 
 function maybePromptCcFail(branch, err) {
@@ -273,7 +287,10 @@ function scheduleIndexWipePrompt(changed, reason) {
 }
 
 async function askIndexWipe() {
-  if (gIndexPromptOpen) return;
+  if (gIndexPromptOpen) {
+    if (gPendingWipe) scheduleIndexWipePrompt(gPendingWipe.changed, gPendingWipe.reason);
+    return;
+  }
   const pending = gPendingWipe;
   gPendingWipe = null;
   const root = projectRoot();
@@ -397,7 +414,7 @@ function macroMenuItems() {
 async function openMacroPick(pick) {
   if (!pick || !pick.filePath) return;
   if (!pick.line) {
-    vscode.window.showWarningMessage('未找到定义行: ' + (pick.name || ''));
+    void loadShared('notice').showFailure('未找到定义行: ' + (pick.name || ''));
     return;
   }
   await revealMacroInYtVersion(pick.filePath, pick.line);
@@ -419,7 +436,7 @@ function formatClearResult(r) {
 function activate(context) {
   const wrap = (fn) => async (...args) => {
     try { await fn(...args); }
-    catch (e) { vscode.window.showErrorMessage(String(e && e.message ? e.message : e)); }
+    catch (e) { void loadShared('notice').showFailure(String(e && e.message ? e.message : e)); }
   };
 
   bar = statusBar.create(context, {
@@ -601,5 +618,6 @@ function deactivate() {
 
 module.exports = {
   activate,
-  deactivate
+  deactivate,
+  refreshCompileCommands
 };

@@ -31,7 +31,8 @@ const os = require('os');
 const path = require('path');
 const { parseIntelHex, assertH750HexQspiOnly, assertF429HexSkipsBoot, jlinkGdbServerPath, createJLinkSink } = require('../src/keil_flash');
 const { discoverFlavor, resolveKeilLayout } = require('../src/keil_layout');
-const { summarizeBuild, takeCompleteGbk } = require('../src/keil');
+const { summarizeBuild, takeCompleteGbk, buildPhaseTitles } = require('../src/keil');
+const { flavorBarText } = require('../../shared/keil_layout');
 
 function ihex(bytes) {
   let sum = 0;
@@ -70,6 +71,42 @@ function test(name, fn) {
     console.log('  ' + (e && e.stack ? e.stack : e));
   }
 }
+
+test('a notice without a choice closes itself', () => {
+  const { showNotice, showFailure, FAILURE_MS } = require('../../shared/notice');
+  const seen = [];
+  const host = {
+    ProgressLocation: { Notification: 15 },
+    window: {
+      withProgress(options, fn) {
+        seen.push(options);
+        return fn();
+      }
+    }
+  };
+  const quiet = {
+    ProgressLocation: { Notification: 15 },
+    window: {
+      withProgress(options) {
+        seen.push(options);
+        return Promise.resolve();
+      }
+    }
+  };
+  return showNotice('', 1, host).then(() => {
+    assert.strictEqual(seen.length, 0);
+    return showNotice('已切换到 H750', 1, host);
+  }).then(() => {
+    assert.strictEqual(seen[0].title, '已切换到 H750');
+    assert.strictEqual(seen[0].cancellable, false);
+    assert.strictEqual(seen[0].location, 15);
+    return showFailure('编译失败', quiet);
+  }).then(() => {
+    assert.strictEqual(seen[1].title, '编译失败');
+    assert.strictEqual(seen[1].cancellable, false);
+    assert.strictEqual(FAILURE_MS > 4000, true);
+  });
+});
 
 test('settings cache reuses reads and invalidates without leaking mutations', () => {
   const settings = require('../../shared/zkz_settings');
@@ -163,7 +200,7 @@ test('resolveKeilLayout defaults to f429 unless flavor is h750', () => {
 });
 
 test('settings.jsonc keeps false and blank falls back', () => {
-  const { get, getNumber, set, ensure, settingsFile } = require('../../shared/zkz_settings');
+  const { get, getNumber, set, ensure, settingsFile, switchFlavor } = require('../../shared/zkz_settings');
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'zkz-settings-'));
   try {
     const seeded = ensure(root);
@@ -175,7 +212,14 @@ test('settings.jsonc keeps false and blank falls back', () => {
     assert.strictEqual(written.keil.uv4Path, 'D:/ruanjian/keil/UV4/UV4.exe');
     assert.strictEqual(written.keil.h750.svdFile, 'D:/ruanjian/Keil/Packs/Keil/STM32H7xx_DFP/3.1.0/CMSIS/SVD/STM32H750.svd');
     assert.strictEqual(written.keil.h750.device, 'STM32H750IB');
+    assert.strictEqual(Object.prototype.hasOwnProperty.call(seeded.native, 'enabled'), false);
+    assert.strictEqual(Object.prototype.hasOwnProperty.call(seeded.native, 'local'), false);
+    assert.strictEqual(Object.prototype.hasOwnProperty.call(written.native, 'enabled'), false);
+    assert.strictEqual(Object.prototype.hasOwnProperty.call(written.native, 'local'), false);
+    assert.strictEqual(get(root, 'native', 'enabled', false), false);
+    assert.strictEqual(get(root, 'native', 'local', false), false);
     assert.strictEqual(seeded.native.glob, '*.c,*.h');
+    assert.strictEqual(seeded.code.ifdefFold.enabled, false);
     assert.strictEqual(seeded.code.ifdefFold.minLines, 2);
     assert.ok(fs.existsSync(settingsFile(root)));
     set(root, 'keil', 'uv4Path', '');
@@ -192,6 +236,25 @@ test('settings.jsonc keeps false and blank falls back', () => {
     assert.strictEqual(get(root, 'keil', 'h750.target', ''), 'Custom');
     assert.strictEqual(get(root, 'code', 'ifdefFold.enabled', true), false);
     assert.strictEqual(get(root, '', 'flavor', ''), 'f429');
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('ensure leaves missing native switches for git to adopt', () => {
+  const { ensure, settingsFile } = require('../../shared/zkz_settings');
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'zkz-settings-adopt-'));
+  const file = settingsFile(root);
+  try {
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, '{\n  "flavor": "f429"\n}\n', 'utf8');
+    const next = ensure(root);
+    const written = JSON.parse(fs.readFileSync(file, 'utf8'));
+    assert.strictEqual(Object.prototype.hasOwnProperty.call(next.native, 'enabled'), false);
+    assert.strictEqual(Object.prototype.hasOwnProperty.call(next.native, 'local'), false);
+    assert.strictEqual(Object.prototype.hasOwnProperty.call(written.native, 'enabled'), false);
+    assert.strictEqual(Object.prototype.hasOwnProperty.call(written.native, 'local'), false);
+    assert.strictEqual(written.code.ifdefFold.enabled, false);
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }
@@ -222,6 +285,66 @@ test('commented flavor stays and a broken settings file is not overwritten', () 
     ensure(root);
     assert.strictEqual(fs.readFileSync(file, 'utf8'), '{');
     assert.throws(function () { set(root, 'native', 'local', true); });
+    assert.strictEqual(fs.readFileSync(file, 'utf8'), '{');
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('switchFlavor keeps the other flavor commented', () => {
+  const { get, settingsFile, switchFlavor, switchFlavorText, selectFlavor } = require('../../shared/zkz_settings');
+  const text = '{\n  "flavor": "f429",\n  // "flavor": "h750",\n  "keil": {\n    "uv4Path": "D:/keil/UV4.exe"\n  }\n}\n';
+  const once = switchFlavorText(text);
+  assert.strictEqual(once.flavor, 'h750');
+  assert.ok(once.text.indexOf('// "flavor": "f429",') >= 0);
+  assert.ok(once.text.indexOf('\n  "flavor": "h750",\n') >= 0);
+  assert.ok(once.text.indexOf('uv4Path') >= 0);
+  const twice = switchFlavorText(once.text);
+  assert.strictEqual(twice.flavor, 'f429');
+  assert.ok(twice.text.indexOf('// "flavor": "h750",') >= 0);
+  const crlf = text.replace(/\n/g, '\r\n');
+  const crlfOnce = switchFlavorText(crlf);
+  assert.strictEqual(crlfOnce.flavor, 'h750');
+  assert.ok(crlfOnce.text.indexOf('\r\n') >= 0);
+  assert.ok(crlfOnce.text.indexOf('// "flavor": "f429",') >= 0);
+  assert.deepStrictEqual(crlfOnce.text.split(/\r?\n/).filter((line) => /^\s*"flavor"/.test(line)), ['  "flavor": "h750",']);
+  const crlfOnly = switchFlavorText('{\r\n  "flavor": "f429",\r\n  "keil": {}\r\n}\r\n');
+  assert.strictEqual(crlfOnly.flavor, 'h750');
+  assert.deepStrictEqual(crlfOnly.text.split(/\r?\n/).filter((line) => /^\s*"flavor"/.test(line)), ['  "flavor": "h750",']);
+  assert.ok(crlfOnly.text.indexOf('// "flavor": "f429",') >= 0);
+  const nested = switchFlavorText('{\n  "flavor": "f429",\n  "keil": {\n    "flavor": "h750"\n  }\n}\n');
+  assert.strictEqual(nested.flavor, 'h750');
+  assert.ok(nested.text.indexOf('    "flavor": "h750"') >= 0);
+  assert.ok(nested.text.indexOf('// "flavor": "f429",') >= 0);
+  assert.deepStrictEqual(buildPhaseTitles('build', true), ['同步编烧树', 'Keil 编译']);
+  assert.deepStrictEqual(buildPhaseTitles('rebuild', true), ['同步编烧树', 'Keil 重新编译']);
+  assert.deepStrictEqual(buildPhaseTitles('build', false), ['Keil 编译']);
+  assert.strictEqual(flavorBarText('h750'), 'zkz-keil H750');
+  assert.strictEqual(flavorBarText('f429'), 'zkz-keil F429');
+  assert.strictEqual(flavorBarText('other'), 'zkz-keil F429');
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'zkz-switch-flavor-'));
+  const file = settingsFile(root);
+  try {
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, text, 'utf8');
+    assert.strictEqual(switchFlavor(root), 'h750');
+    assert.strictEqual(get(root, '', 'flavor', ''), 'h750');
+    const swapped = fs.readFileSync(file, 'utf8');
+    assert.ok(swapped.indexOf('// "flavor": "f429",') >= 0);
+    assert.ok(swapped.indexOf('"uv4Path"') >= 0);
+    assert.strictEqual(switchFlavor(root), 'f429');
+    assert.strictEqual(get(root, '', 'flavor', ''), 'f429');
+    const stayed = fs.readFileSync(file, 'utf8');
+    assert.strictEqual(selectFlavor(root, 'F429'), 'f429');
+    assert.strictEqual(fs.readFileSync(file, 'utf8'), stayed);
+    assert.strictEqual(selectFlavor(root, 'h750'), 'h750');
+    assert.strictEqual(get(root, '', 'flavor', ''), 'h750');
+    assert.throws(function () { selectFlavor(root, 'nope'); });
+    assert.strictEqual(get(root, '', 'flavor', ''), 'h750');
+    fs.writeFileSync(file, '{', 'utf8');
+    assert.throws(function () { switchFlavor(root); });
+    assert.strictEqual(fs.readFileSync(file, 'utf8'), '{');
+    assert.throws(function () { selectFlavor(root, 'f429'); });
     assert.strictEqual(fs.readFileSync(file, 'utf8'), '{');
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
@@ -291,9 +414,10 @@ test('configureLaunch writes flavor device and keeps other configs', () => {
       '{',
       '  // keep me',
       '  "version": "2.0.0",',
+      '  "compounds": [{ "name": "全部", "configurations": ["调试"] }],',
       '  "configurations": [',
-      '    { "name": "其它", "type": "node", "request": "launch" }',
-      '  ]',
+      '    { "name": "其它", "type": "node", "request": "launch", },',
+      '  ],',
       '}',
       ''
     ].join('\n'), 'utf8');
@@ -316,6 +440,7 @@ test('configureLaunch writes flavor device and keeps other configs', () => {
     assert.strictEqual(doc.configurations[1].name, '调试');
     assert.strictEqual(doc.configurations[1].preLaunchTask, 'zkz-keil: Prepare Cortex Debug');
     assert.strictEqual(doc.configurations[2].name, '其它');
+    assert.strictEqual(doc.compounds[0].name, '全部');
     set(root, '', 'flavor', 'h750');
     set(root, 'keil', 'h750.device', 'STM32H750IB');
     const h750 = writeLaunchJson(root);
@@ -459,6 +584,14 @@ test('summarizeBuild maps keil exit codes', () => {
     assert.ok(c2.text.indexOf('main.c(1): error: boom') >= 0, c2.text);
     assert.ok(c2.text.indexOf('[错误]') < 0, c2.text);
     assert.ok(cwarn.text.indexOf('main.c(2): warning: note') >= 0, cwarn.text);
+    const named = run(0, 'compiling error_handler.c...\n".\\output.axf" - 0 Error(s), 0 Warning(s).\n');
+    assert.strictEqual(named.exitCode, 0);
+    assert.ok(named.text.indexOf('error_handler') < 0, named.text);
+    assert.ok(named.text.indexOf('编译摘要') < 0, named.text);
+    const warnNamed = run(1, 'error_handler.c(3): warning: unused\n');
+    assert.strictEqual(warnNamed.exitCode, 0);
+    assert.ok(/warning: unused/.test(warnNamed.text), warnNamed.text);
+    assert.ok(warnNamed.text.indexOf('编译失败') < 0, warnNamed.text);
 
     const root = path.join(dir, 'ws');
     const proj = path.join(root, '.zkz', 'keil-native', 'Project', 'MDK-ARM(uV4)');
@@ -476,6 +609,14 @@ test('summarizeBuild maps keil exit codes', () => {
     assert.ok(shown.indexOf(path.join(root, 'fpga_motion', 'run_function.h')) >= 0, shown);
     assert.ok(shown.indexOf(path.join(root, 'driver', 'motion', 'axis', 'inc', 'yt_axis_buffer.h')) >= 0, shown);
     assert.ok(shown.toLowerCase().indexOf('keil-native') < 0, shown);
+    const localBody = '.\\startup.s(12): error: boom\n..\\MDK-ARM(uV4)\\startup.s(4): warning: note\n';
+    fs.writeFileSync(logFile, localBody, 'utf8');
+    const lines3 = [];
+    summarizeBuild(logFile, proj, 2, (m) => lines3.push(String(m)));
+    const shown3 = lines3.join('\n');
+    const shownStartup = path.join(root, 'Project', 'MDK-ARM(uV4)', 'startup.s');
+    assert.ok(shown3.indexOf(shownStartup + '(12): error: boom') >= 0, shown3);
+    assert.ok(shown3.indexOf(shownStartup + '(4): warning: note') >= 0, shown3);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
@@ -575,6 +716,234 @@ test('cancelling a live capture rejects instead of keeping exit 0', () => {
     () => { throw new Error('exit 0 was kept after cancel'); },
     (err) => { assert.strictEqual(err.message, '已取消'); }
   );
+});
+
+test('agent mcp lists only the tools passed in', () => {
+  const http = require('http');
+  const { handleMcp, startAgentMcp, startAgentBridge } = require('../../shared/agent_mcp');
+  const tools = [{ name: 'zkz_build', description: '编译', inputSchema: { type: 'object', properties: {} } }];
+  return handleMcp({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2024-11-05' } }, tools, async () => '').then((init) => {
+    assert.strictEqual(init.status, 200);
+    assert.strictEqual(init.body.result.serverInfo.name, 'zkz');
+    return handleMcp({ jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'zkz_build' } }, tools, async (name) => name + ' ok');
+  }).then((called) => {
+    assert.strictEqual(called.body.result.isError, false);
+    assert.strictEqual(called.body.result.content[0].text, 'zkz_build ok');
+    return handleMcp({ jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name: 'zkz_flash' } }, tools, async () => '');
+  }).then((missing) => {
+    assert.strictEqual(missing.body.result.isError, true);
+    return handleMcp({ jsonrpc: '2.0', method: 'notifications/initialized' }, tools, async () => '');
+  }).then((note) => {
+    assert.strictEqual(note.status, 202);
+    return startAgentMcp(tools, async () => 'pong');
+  }).then((session) => {
+    function post(target, headers) {
+      return new Promise((resolve, reject) => {
+        const body = JSON.stringify({ jsonrpc: '2.0', id: 4, method: 'tools/list' });
+        const req = http.request(target, {
+          method: 'POST',
+          headers: Object.assign({ 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(body) }, headers)
+        }, (res) => {
+          const chunks = [];
+          res.on('data', (buf) => chunks.push(buf));
+          res.on('end', () => resolve({ status: res.statusCode, raw: Buffer.concat(chunks).toString('utf8') }));
+        });
+        req.on('error', reject);
+        req.end(body);
+      });
+    }
+    assert.ok(/\/mcp$/.test(session.url));
+    return post(session.url, {}).then((ok) => {
+      assert.strictEqual(ok.status, 200);
+      const listed = JSON.parse(ok.raw).result.tools.map((tool) => tool.name);
+      assert.deepStrictEqual(listed, ['zkz_build']);
+      assert.ok(listed.indexOf('zkz_flash') < 0);
+      assert.ok(typeof startAgentBridge === 'function');
+    }).then(() => {
+      session.server.close();
+    }, (err) => {
+      session.server.close();
+      throw err;
+    });
+  });
+});
+
+test('keil sees the native sync command only when that extension registered it', () => {
+  const { nativeSyncCommandReady } = require('../src/keil');
+  return nativeSyncCommandReady().then((ready) => {
+    assert.strictEqual(ready, false);
+    vscodeMock.commands.getCommands = async () => ['zkz-native.syncKeilTree'];
+    return nativeSyncCommandReady();
+  }).then((ready) => {
+    assert.strictEqual(ready, true);
+    vscodeMock.commands.getCommands = async () => [];
+  });
+});
+
+test('each extension registers its own mcp name', () => {
+  const path = require('path');
+  const root = path.join(__dirname, '..', '..');
+  const read = (rel) => fs.readFileSync(path.join(root, rel), 'utf8');
+  const native = read('zkz-native/src/extension.js');
+  const keil = read('zkz-keil/src/extension.js');
+  const code = read('zkz-code/src/extension.js');
+  assert.ok(native.indexOf("name: 'zkz-native'") >= 0);
+  assert.ok(keil.indexOf("name: 'zkz-keil'") >= 0);
+  assert.ok(keil.indexOf("name: 'zkz_flash'") >= 0);
+  assert.ok(keil.indexOf("name: 'zkz_switch_flavor'") >= 0);
+  assert.ok(native.indexOf("name: 'zkz_refresh_encoding_table'") >= 0);
+  assert.ok(code.indexOf("name: 'zkz-code'") >= 0);
+  assert.ok(keil.indexOf('syncKeilTree') < 0);
+  assert.ok(native.indexOf('zkz-keil') < 0);
+  assert.ok(native.indexOf('zkz-code') < 0);
+  assert.ok(code.indexOf('zkz-keil') < 0);
+  assert.ok(code.indexOf('zkz-native') < 0);
+  assert.ok(keil.indexOf('zkz-code') < 0);
+  const status = keil.slice(keil.indexOf('async function keilStatusText'), keil.indexOf('function switchToFlavor'));
+  assert.ok(status.indexOf("require('./keil_layout')") >= 0);
+  assert.ok(status.indexOf("loadShared('keil_layout')") < 0);
+});
+
+test('vscode mcp is written into the workspace mcp.json', () => {
+  const fs = require('fs');
+  const http = require('http');
+  const os = require('os');
+  const path = require('path');
+  const { startAgentBridge } = require('../../shared/agent_mcp');
+  const calls = [];
+  const subscriptions = [];
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'zkz-vscode-mcp-'));
+  fs.mkdirSync(path.join(dir, 'Project', 'MDK-ARM(uV4)'), { recursive: true });
+  fs.writeFileSync(path.join(dir, 'Project', 'MDK-ARM(uV4)', 'b_01.uvproj'), '');
+  const mcpFile = path.join(dir, '.vscode', 'mcp.json');
+  fs.mkdirSync(path.dirname(mcpFile), { recursive: true });
+  fs.writeFileSync(mcpFile, JSON.stringify({ servers: { other: { type: 'stdio', command: 'other' } }, inputs: [] }) + '\n');
+  const vscode = {
+    workspace: { workspaceFolders: [{ uri: { fsPath: dir } }] },
+    lm: {
+      registerMcpServerDefinitionProvider() { calls.push('reg'); }
+    }
+  };
+  return startAgentBridge(vscode, { subscriptions: subscriptions }, {
+    name: 'zkz-keil',
+    tools: [{ name: 'zkz_build', description: '编译', inputSchema: { type: 'object', properties: {} } }],
+    invoke: async () => 'ok'
+  }).then(() => {
+    assert.strictEqual(calls.length, 0);
+    assert.strictEqual(fs.existsSync(path.join(dir, '.cursor', 'mcp.json')), false);
+    const obj = JSON.parse(fs.readFileSync(mcpFile, 'utf8'));
+    assert.strictEqual(obj.servers.other.command, 'other');
+    assert.deepStrictEqual(obj.inputs, []);
+    assert.strictEqual(obj.servers['zkz-keil'].type, 'http');
+    const mcpUrl = obj.servers['zkz-keil'].url;
+    assert.ok(/^http:\/\/127\.0\.0\.1:\d+\/mcp$/.test(mcpUrl));
+    return new Promise((resolve, reject) => {
+      const body = JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list' });
+      const req = http.request(mcpUrl, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(body) }
+      }, (res) => {
+        const chunks = [];
+        res.on('data', (buf) => chunks.push(buf));
+        res.on('end', () => resolve({ status: res.statusCode, raw: Buffer.concat(chunks).toString('utf8') }));
+      });
+      req.on('error', reject);
+      req.end(body);
+    });
+  }).then((ok) => {
+    assert.strictEqual(ok.status, 200);
+    assert.deepStrictEqual(JSON.parse(ok.raw).result.tools.map((tool) => tool.name), ['zkz_build']);
+    subscriptions[0].dispose();
+    const left = JSON.parse(fs.readFileSync(mcpFile, 'utf8'));
+    assert.strictEqual(left.servers['zkz-keil'], undefined);
+    assert.strictEqual(left.servers.other.command, 'other');
+    assert.deepStrictEqual(left.inputs, []);
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+});
+
+test('cursor mcp is written into the workspace mcp.json', () => {
+  const fs = require('fs');
+  const os = require('os');
+  const path = require('path');
+  const { startAgentBridge } = require('../../shared/agent_mcp');
+  const calls = [];
+  const subscriptions = [];
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'zkz-mcp-json-'));
+  fs.mkdirSync(path.join(dir, 'Project', 'MDK-ARM(uV4)'), { recursive: true });
+  fs.writeFileSync(path.join(dir, 'Project', 'MDK-ARM(uV4)', 'b_01.uvproj'), '');
+  const mcpFile = path.join(dir, '.cursor', 'mcp.json');
+  fs.mkdirSync(path.dirname(mcpFile), { recursive: true });
+  fs.writeFileSync(mcpFile, JSON.stringify({ mcpServers: { other: { url: 'http://127.0.0.1:9/mcp' } } }) + '\n');
+  const vscode = {
+    workspace: { workspaceFolders: [{ uri: { fsPath: dir } }] },
+    cursor: {
+      mcp: {
+        registerServer() { calls.push('reg'); },
+        unregisterServer() { calls.push('unreg'); }
+      }
+    }
+  };
+  return startAgentBridge(vscode, { subscriptions: subscriptions }, {
+    name: 'zkz-keil',
+    tools: [{ name: 'zkz_keil_status', description: '状态', inputSchema: { type: 'object', properties: {} } }],
+    invoke: async () => 'ok'
+  }).then(() => {
+    assert.strictEqual(calls.length, 0);
+    const obj = JSON.parse(fs.readFileSync(mcpFile, 'utf8'));
+    assert.strictEqual(obj.mcpServers.other.url, 'http://127.0.0.1:9/mcp');
+    assert.ok(/^http:\/\/127\.0\.0\.1:\d+\/mcp$/.test(obj.mcpServers['zkz-keil'].url));
+    assert.strictEqual(fs.existsSync(path.join(dir, '.vscode', 'mcp.json')), false);
+    subscriptions[0].dispose();
+    const left = JSON.parse(fs.readFileSync(mcpFile, 'utf8'));
+    assert.strictEqual(left.mcpServers['zkz-keil'], undefined);
+    assert.strictEqual(left.mcpServers.other.url, 'http://127.0.0.1:9/mcp');
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+});
+
+test('each workspace window gets its own mcp port', () => {
+  const fs = require('fs');
+  const os = require('os');
+  const path = require('path');
+  const { startAgentBridge, portCandidates } = require('../../shared/agent_mcp');
+  const tools = [{ name: 'zkz_keil_status', description: '状态', inputSchema: { type: 'object', properties: {} } }];
+  const one = portCandidates('zkz-keil', 'e:/work/b_01_1');
+  const two = portCandidates('zkz-keil', 'e:/work/b_01_2');
+  assert.strictEqual(one.length, 32);
+  assert.notStrictEqual(one[0], two[0]);
+  assert.ok(one[0] >= 47643 && one[0] <= 47674);
+  assert.strictEqual(portCandidates('zkz-native', 'e:/work/b_01_1')[0] < 47200, true);
+  function open(dir) {
+    fs.mkdirSync(path.join(dir, 'Project', 'MDK-ARM(uV4)'), { recursive: true });
+    const project = path.join(dir, 'Project', 'MDK-ARM(uV4)', 'b_01.uvproj');
+    if (!fs.existsSync(project)) fs.writeFileSync(project, '');
+    const subscriptions = [];
+    const vscode = { workspace: { workspaceFolders: [{ uri: { fsPath: dir } }] } };
+    return startAgentBridge(vscode, { subscriptions: subscriptions }, {
+      name: 'zkz-keil',
+      tools: tools,
+      invoke: async () => 'ok'
+    }).then(() => {
+      const obj = JSON.parse(fs.readFileSync(path.join(dir, '.vscode', 'mcp.json'), 'utf8'));
+      return { subscriptions: subscriptions, url: obj.servers['zkz-keil'].url };
+    });
+  }
+  const dirA = fs.mkdtempSync(path.join(os.tmpdir(), 'zkz-mcp-a-'));
+  const dirB = fs.mkdtempSync(path.join(os.tmpdir(), 'zkz-mcp-b-'));
+  return open(dirA).then((first) => {
+    return open(dirA).then((same) => {
+      return open(dirB).then((other) => {
+        assert.notStrictEqual(first.url, same.url);
+        assert.notStrictEqual(first.url, other.url);
+        first.subscriptions[0].dispose();
+        same.subscriptions[0].dispose();
+        other.subscriptions[0].dispose();
+        fs.rmSync(dirA, { recursive: true, force: true });
+        fs.rmSync(dirB, { recursive: true, force: true });
+      });
+    });
+  });
 });
 
 function finish() {

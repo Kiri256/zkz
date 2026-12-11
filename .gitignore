@@ -5,3 +5,4 @@ __pycache__
 .vscode
 extensions/zkz-native/bin/
 *.hex
+.zkz

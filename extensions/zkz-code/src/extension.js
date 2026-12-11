@@ -13,13 +13,13 @@ function activate(context) {
     try {
       const root = resolvePair().root;
       const result = restoreCmsis(root);
-      void vscode.window.showInformationMessage(result.skipped
+      void loadShared('notice').showNotice(result.skipped
         ? 'CMSIS Include 已存在，未改动工作区'
         : 'CMSIS Include 已恢复到工作区（未暂存、未提交）');
       return result;
     } catch (e) {
       const msg = String(e && e.message ? e.message : e);
-      void vscode.window.showErrorMessage(msg);
+      void loadShared('notice').showFailure(msg);
     }
   }));
   const ensureSettings = () => {
@@ -29,6 +29,24 @@ function activate(context) {
   context.subscriptions.push(vscode.workspace.onDidChangeWorkspaceFolders(ensureSettings));
   ifdefFold.activate(context, { commandPrefix: 'zkz-code' });
   void vscode.commands.executeCommand('setContext', 'zkzCode.enabled', true);
+  loadShared('agent_mcp').startAgentBridge(vscode, context, {
+    name: 'zkz-code',
+    tools: [
+      {
+        name: 'zkz_refresh_compile_commands',
+        description: '按当前机型和工程重新生成 compile_commands.json。不编译，不烧录。',
+        inputSchema: { type: 'object', properties: {} }
+      }
+    ],
+    invoke: invokeAgentTool
+  });
+}
+
+// 执行本扩展 MCP 上的工具。返回给代理的文本。扩展宿主调用。
+async function invokeAgentTool(name) {
+  if (name !== 'zkz_refresh_compile_commands') throw new Error('未知工具 ' + name);
+  await require('./status').refreshCompileCommands();
+  return 'compile_commands 已刷新';
 }
 
 function deactivate() {

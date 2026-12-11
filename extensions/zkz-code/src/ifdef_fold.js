@@ -16,14 +16,18 @@ const {
   resolveMacroRoot
 } = require('./macros');
 const loadShared = require('./load_shared');
-const { evalPpExprResult } = require('./pp_expr');
+const { evalPpExprResult, takeDirective } = require('./pp_expr');
 
 const LANGS = ['c', 'cpp', 'cuda-cpp'];
 const SRC_EXT_RE = /\.(c|cpp|cc|cxx)$/i;
 const HEADER_EXT_RE = /\.(h|hpp|hh|hxx)$/i;
 
+/** @type {WeakMap<object, { inactive: number[], stamp: string }>} */
+const gFoldState = new WeakMap();
 /** @type {Map<string, { inactive: number[], stamp: string }>} */
-const gLastApplied = new Map();
+const gByUri = new Map();
+/** @type {object[]} */
+const gFoldEditors = [];
 let gApplyTimer = null;
 let gPendingRetry = 0;
 /** 启动时宏表可能还没就绪，失败后最多重试这么多次。 */
@@ -49,10 +53,10 @@ function repoRoot() {
 function cfgEnabled() {
   try {
     const root = repoRoot();
-    if (!root) return true;
-    return loadShared('zkz_settings').get(root, 'code', 'ifdefFold.enabled', true) !== false;
+    if (!root) return false;
+    return loadShared('zkz_settings').get(root, 'code', 'ifdefFold.enabled', false) === true;
   } catch (_) {
-    return true;
+    return false;
   }
 }
 
@@ -219,6 +223,7 @@ function collectPpBranches(text, macros) {
   };
 
   const lines = String(text || '').split(/\r?\n/);
+  const comment = { inBlock: false };
   let li = 0;
   while (li < lines.length) {
     let line = lines[li];
@@ -227,12 +232,11 @@ function collectPpBranches(text, macros) {
       li += 1;
       line = line.replace(/\\\s*$/, '') + lines[li];
     }
-    const trim = line.trim();
-    if (!trim.startsWith('#')) {
+    const body = takeDirective(line, comment).body;
+    if (!body) {
       li += 1;
       continue;
     }
-    const body = trim.replace(/^#\s*/, '');
 
     if (/^if\b/.test(body) && !/^ifdef\b/.test(body) && !/^ifndef\b/.test(body)) {
       const c = condOf(body.replace(/^if\b/, '').trim());
@@ -369,6 +373,88 @@ function selectFoldTargets(branches) {
   return { inactive };
 }
 
+// 文档修改之后，折叠锚点跟着平移。这一行被删掉时返回 -1。扩展宿主调用。
+function mapFoldAnchor(line, change) {
+  const range = change && change.range;
+  if (!range || !range.start || !range.end) return line;
+  const start = range.start;
+  const end = range.end;
+  const inserted = String(change.text || '').split(/\r?\n/).length - 1;
+  const delta = inserted - (end.line - start.line);
+  if (start.line > line || (start.line === line && start.character > 0)) return line;
+  if (end.line < line || (end.line === line && end.character === 0)) return line + delta;
+  return -1;
+}
+
+// 按一次文档修改平移已折的起始行。返回还在的行号。扩展宿主调用。
+function shiftFoldLines(lines, changes) {
+  const ordered = (changes || []).slice().sort((a, b) => {
+    const as = a && a.range && a.range.start ? a.range.start.line : 0;
+    const bs = b && b.range && b.range.start ? b.range.start.line : 0;
+    return bs - as;
+  });
+  const out = [];
+  const list = lines || [];
+  for (let i = 0; i < list.length; i++) {
+    let line = list[i];
+    let drop = false;
+    for (let c = 0; c < ordered.length; c++) {
+      const next = mapFoldAnchor(line, ordered[c]);
+      if (next < 0) {
+        drop = true;
+        break;
+      }
+      line = next;
+    }
+    if (!drop) out.push(line);
+  }
+  return out;
+}
+
+function shiftFoldRecord(state, changes) {
+  if (!state) return;
+  state.inactive = shiftFoldLines(state.inactive, changes);
+  state.stamp = state.inactive.join(',');
+}
+
+function trackFoldEditor(editor) {
+  if (editor && gFoldEditors.indexOf(editor) < 0) gFoldEditors.push(editor);
+}
+
+function dropFoldEditor(editor) {
+  gFoldState.delete(editor);
+  const at = gFoldEditors.indexOf(editor);
+  if (at >= 0) gFoldEditors.splice(at, 1);
+}
+
+// 同一文件的文档一改，已记住的折叠行号一起平移。扩展宿主调用。
+function shiftFoldState(doc, changes) {
+  if (!doc || !changes || !changes.length) return;
+  const seen = [];
+  const saved = gByUri.get(doc.uri.toString());
+  if (saved) seen.push(saved);
+  for (let i = 0; i < gFoldEditors.length; i++) {
+    const editor = gFoldEditors[i];
+    if (!editor.document || editor.document.uri.toString() !== doc.uri.toString()) continue;
+    const state = gFoldState.get(editor);
+    if (state && seen.indexOf(state) < 0) seen.push(state);
+  }
+  for (let i = 0; i < seen.length; i++) shiftFoldRecord(seen[i], changes);
+}
+
+// 分屏里的另一份编辑器已经折过。这份还没有，不能沿用那一份的行号戳。扩展宿主调用。
+function siblingFolded(editor) {
+  const list = (vscode.window && vscode.window.visibleTextEditors) || [];
+  const uri = editor.document.uri.toString();
+  for (let i = 0; i < list.length; i++) {
+    const other = list[i];
+    if (!other || other === editor || !other.document) continue;
+    if (other.document.uri.toString() !== uri) continue;
+    if (gFoldState.has(other)) return true;
+  }
+  return false;
+}
+
 /**
  * 自动重折只动变化的行。force 时把当前死分支全部重新折上。
  * 不再死的行展开。已经折过、用户又打开的行留着。
@@ -450,9 +536,16 @@ async function unfoldLines(lines) {
 /** 关掉折叠时要展开的行。优先用这次会话折过的行，否则按当前死分支算。 */
 function linesToReopen(editor) {
   const key = editor.document.uri.toString();
-  const prev = gLastApplied.get(key);
-  gLastApplied.delete(key);
-  if (prev && prev.inactive && prev.inactive.length) return prev.inactive;
+  const mine = gFoldState.get(editor);
+  const prev = mine || gByUri.get(key);
+  dropFoldEditor(editor);
+  if (prev) {
+    const lines = (prev.inactive || []).slice();
+    prev.inactive = [];
+    prev.stamp = '';
+    if (gByUri.get(key) === prev) gByUri.delete(key);
+    if (lines.length) return lines;
+  }
   try {
     const root = resolveWorkspaceRoot();
     const env = root && loadMacroEnv(root);
@@ -493,9 +586,17 @@ async function applyFoldsToEditor(editor, reason) {
   const { inactive } = selectFoldTargets(branches);
 
   const key = doc.uri.toString();
-  const prev = gLastApplied.get(key);
+  let prev = gFoldState.get(editor);
+  if (!prev) {
+    const saved = gByUri.get(key);
+    if (saved && !siblingFolded(editor)) {
+      prev = saved;
+      gFoldState.set(editor, saved);
+      trackFoldEditor(editor);
+    }
+  }
   const stamp = inactive.join(',');
-  // 行号没变就不再下折，个数仍改成当前文件的。刷新折叠除外。
+  // 这个编辑器的行号没变就不再下折。另一份编辑器不沿用这一份的戳。
   if (prev && prev.stamp === stamp && reason !== 'force') {
     updateStatusBar(inactive.length);
     return true;
@@ -512,7 +613,10 @@ async function applyFoldsToEditor(editor, reason) {
   if (delta.toFold.length) {
     try { await foldLines(delta.toFold); } catch (_) { /* ignore */ }
   }
-  gLastApplied.set(key, { inactive, stamp });
+  const state = { inactive: inactive.slice(), stamp: stamp };
+  gFoldState.set(editor, state);
+  gByUri.set(key, state);
+  trackFoldEditor(editor);
   updateStatusBar(inactive.length);
   return true;
 }
@@ -593,7 +697,7 @@ function activate(context, options) {
   const wrap = (fn) => async (...args) => {
     try { await fn(...args); }
     catch (e) {
-      vscode.window.showErrorMessage(String(e && e.message ? e.message : e));
+      void loadShared('notice').showFailure(String(e && e.message ? e.message : e));
     }
   };
 
@@ -614,12 +718,26 @@ function activate(context, options) {
       if (!isCppLikeDoc(doc)) return;
       scheduleApplyVisible('open');
     }),
+    vscode.workspace.onDidChangeTextDocument((e) => {
+      if (!e || !e.document || e.document.uri.scheme !== 'file') return;
+      shiftFoldState(e.document, e.contentChanges);
+    }),
+    vscode.workspace.onDidCloseTextDocument((doc) => {
+      if (!doc || !doc.uri) return;
+      const uri = doc.uri.toString();
+      gByUri.delete(uri);
+      for (let i = gFoldEditors.length - 1; i >= 0; i--) {
+        const editor = gFoldEditors[i];
+        if (editor.document && editor.document.uri.toString() === uri) dropFoldEditor(editor);
+      }
+    }),
     {
       dispose: () => {
         if (gApplyTimer) clearTimeout(gApplyTimer);
         gApplyTimer = null;
         gPendingRetry = 0;
-        gLastApplied.clear();
+        gByUri.clear();
+        gFoldEditors.length = 0;
         gFoldListener = null;
       }
     }
@@ -684,6 +802,7 @@ module.exports = {
   applyFoldsToEditor,
   selectFoldTargets,
   foldDelta,
+  shiftFoldLines,
   foldBadge,
   foldToggleLabel,
   onFoldStatus

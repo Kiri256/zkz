@@ -42,9 +42,56 @@ function localKeepRoot(repoRoot) {
   return path.join(zkzDir(repoRoot), 'local');
 }
 
-function isSourceExt(filePath) {
-  const ext = path.extname(filePath).toLowerCase();
-  return ext === '.c' || ext === '.h';
+const DEFAULT_SOURCE_GLOBS = ['*.c', '*.h'];
+
+// 读 native.glob。空名单用 *.c,*.h。返回模式列表。扩展宿主或过滤进程调用。
+function sourceGlobs(repoRoot) {
+  if (!repoRoot) return DEFAULT_SOURCE_GLOBS.slice();
+  let raw = '';
+  try {
+    raw = require('./load_shared')('zkz_settings').get(repoRoot, 'native', 'glob', '');
+  } catch (_) {
+    return DEFAULT_SOURCE_GLOBS.slice();
+  }
+  const list = String(raw || '').split(',').map((s) => s.trim().replace(/\\/g, '/')).filter(Boolean);
+  return list.length ? list : DEFAULT_SOURCE_GLOBS.slice();
+}
+
+function globRegExp(pattern) {
+  const raw = String(pattern || '').trim().replace(/\\/g, '/').replace(/^\//, '');
+  if (!raw) return null;
+  const anchored = raw.indexOf('/') >= 0;
+  let body = '';
+  for (let i = 0; i < raw.length; i++) {
+    const c = raw.charAt(i);
+    if (c === '*' && raw.charAt(i + 1) === '*') {
+      if (raw.charAt(i + 2) === '/') {
+        body += '(?:.*/)?';
+        i += 2;
+        continue;
+      }
+      body += '.*';
+      i += 1;
+      continue;
+    }
+    if (c === '*') { body += '[^/]*'; continue; }
+    if (c === '?') { body += '[^/]'; continue; }
+    if ('\\^$+?.()|[]{}'.indexOf(c) >= 0) body += '\\' + c;
+    else body += c;
+  }
+  return new RegExp(anchored ? '^' + body + '$' : '(?:^|.*/)' + body + '$', 'i');
+}
+
+// 路径是否落在 native.glob 里。没给仓库时按 *.c,*.h。返回是否匹配。扩展宿主或过滤进程调用。
+function isSourceExt(filePath, repoRoot) {
+  const rel = slashRel(filePath);
+  if (!rel) return false;
+  const globs = sourceGlobs(repoRoot);
+  for (let i = 0; i < globs.length; i++) {
+    const re = globRegExp(globs[i]);
+    if (re && re.test(rel)) return true;
+  }
+  return false;
 }
 
 const DEFAULT_LIB_TOPS = [
@@ -305,6 +352,7 @@ module.exports = {
   keilStampPath,
   localKeepRoot,
   isSourceExt,
+  sourceGlobs,
   DEFAULT_LIB_TOPS,
   libTopNames,
   DEFAULT_SKIP_DIR,

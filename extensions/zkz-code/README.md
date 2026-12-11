@@ -2,7 +2,9 @@
 
 `yt_version.h` 宏、未激活 `#if` 折叠、clangd 索引。源码全在本包，也不调 `zkz\scripts`。
 
-真源启用 `zkz-native` 后工作区 `.c/.h` 已是 UTF-8，clangd 和折叠直接用当前工作区即可。未转码的真源仍按内容探测编码。
+真源启用 `zkz-native` 后工作区 `.c/.h` 已是 UTF-8，clangd 和折叠直接用当前工作区即可。未转码的真源仍按内容探测编码。没装另外两个扩展时，宏表、折叠和 `compile_commands` 仍然可用。
+
+MCP 协议在 `extensions/shared/agent_mcp.js`。本扩展启动时单独注册服务 `zkz-code`，工具是刷新 `compile_commands.json`。Cursor 写在该工程的 `.cursor/mcp.json`。VS Code 写在 `.vscode/mcp.json`。每个窗口按工作区听自己的端口，多个窗口可以同时用。
 
 ## 宏表
 
@@ -40,9 +42,9 @@
 
 `zkz-code` 自己监视 `HEAD`，换分支后刷新宏和 `compile_commands`。
 
-折叠开关在 `.zkz/settings.jsonc` 的 `code.ifdefFold.enabled`、`code.ifdefFold.minLines`。只折 `.c/.cpp`，不折头文件。第一次打开折上未激活分支，之后只动从活变死或从死变活的行。点「刷新折叠」把当前文件的死分支重新折上。
+折叠开关在 `.zkz/settings.jsonc` 的 `code.ifdefFold.enabled`、`code.ifdefFold.minLines`。`enabled` 默认关闭。只折 `.c/.cpp`，不折头文件。块注释和行注释里的 `#` 不当成指令。第一次打开折上未激活分支，之后只动从活变死或从死变活的行。编辑会平移已折的行号。点「刷新折叠」把当前文件的死分支重新折上。
 
-状态栏只有 zkz-code 一条。菜单里是打开或关闭折叠、刷新折叠、恢复 CMSIS Include、刷新 `compile_commands`、重启 clangd、清空 `index` 目录，以及当前启用的宏。点宏名直接跳到定义。编译数据库没跟上当前分支时这条变黄，重载窗口后也还在。都不出现在编辑器标题栏或右键菜单。
+状态栏只有 zkz-code 一条。菜单里是打开或关闭折叠、刷新折叠、恢复 CMSIS Include、刷新 `compile_commands`、重启 clangd、清空 `index` 目录，以及当前启用的宏。点宏名直接跳到定义。编译数据库没跟上当前分支或机型时这条变黄，提示里会写明是分支、机型，还是还没有文件。重载窗口后也还在。找不到 Keil 工程时刷新会报错，不当成已经刷新。都不出现在编辑器标题栏或右键菜单。
 
 `macroKeys` 读真源 `.zkz/settings.jsonc` 的 `lists`。同一节的 `libraryDirNames` 给 zkz-native 决定编烧树里哪些目录做成链接。
 

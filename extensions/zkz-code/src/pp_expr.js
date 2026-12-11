@@ -313,4 +313,78 @@ function evalPpExpr(expr, macros) {
   return r.ok && r.value;
 }
 
-module.exports = { evalPpExpr, evalPpExprResult, parseCInt };
+/**
+ * 取出这一行真正的预处理指令。块注释、行注释和字符串里的 # 不算。
+ * state.inBlock 跨行保留。不是指令时 body 为空。扩展宿主调用。
+ * @param {string} line
+ * @param {{ inBlock: boolean }} state
+ * @returns {{ body: string }}
+ */
+function takeDirective(line, state) {
+  const text = String(line || '');
+  const hold = state || { inBlock: false };
+  let body = '';
+  let taking = false;
+  let seenCode = false;
+  let quote = '';
+  let i = 0;
+  while (i < text.length) {
+    const c = text[i];
+    const n = text[i + 1];
+    if (hold.inBlock) {
+      if (c === '*' && n === '/') {
+        hold.inBlock = false;
+        i += 2;
+        continue;
+      }
+      i += 1;
+      continue;
+    }
+    if (quote) {
+      if (c === '\\' && n) {
+        if (taking) body += c + n;
+        i += 2;
+        continue;
+      }
+      if (c === quote) quote = '';
+      if (taking) body += c;
+      i += 1;
+      continue;
+    }
+    if (c === '/' && n === '/') {
+      if (taking) body += text.slice(i);
+      break;
+    }
+    if (c === '/' && n === '*') {
+      hold.inBlock = true;
+      i += 2;
+      continue;
+    }
+    if (c === '"' || c === "'") {
+      quote = c;
+      if (taking) body += c;
+      else seenCode = true;
+      i += 1;
+      continue;
+    }
+    if (!taking) {
+      if (c === ' ' || c === '\t' || c === '\r' || c === '\f' || c === '\v') {
+        i += 1;
+        continue;
+      }
+      if (c === '#' && !seenCode) {
+        taking = true;
+        i += 1;
+        continue;
+      }
+      seenCode = true;
+      i += 1;
+      continue;
+    }
+    body += c;
+    i += 1;
+  }
+  return { body: taking ? body.trim() : '' };
+}
+
+module.exports = { evalPpExpr, evalPpExprResult, parseCInt, takeDirective };

@@ -1,0 +1,367 @@
+'use strict';
+
+const fs = require('fs');
+const http = require('http');
+const path = require('path');
+const crypto = require('crypto');
+const { findProjectRoot } = require('./project_root');
+
+function rpcResult(id, result) {
+  return { jsonrpc: '2.0', id: id, result: result };
+}
+
+function rpcError(id, code, message) {
+  return { jsonrpc: '2.0', id: id, error: { code: code, message: message } };
+}
+
+function knownTool(tools, name) {
+  const list = tools || [];
+  for (let i = 0; i < list.length; i++) {
+    if (list[i] && list[i].name === name) return true;
+  }
+  return false;
+}
+
+// 处理一条 MCP JSON-RPC。tools 是本服务的工具。invoke 执行并返回文本。通知返回 202。扩展宿主调用。
+async function handleMcp(msg, tools, invoke) {
+  if (!msg || msg.jsonrpc !== '2.0' || !msg.method) {
+    return { status: 400, body: rpcError(null, -32600, 'invalid request') };
+  }
+  if (msg.id === undefined || msg.id === null) return { status: 202, body: null };
+  if (msg.method === 'initialize') {
+    const ver = (msg.params && msg.params.protocolVersion) || '2024-11-05';
+    return {
+      status: 200,
+      body: rpcResult(msg.id, {
+        protocolVersion: ver,
+        capabilities: { tools: { listChanged: false } },
+        serverInfo: { name: 'zkz', version: '0.0.41' }
+      })
+    };
+  }
+  if (msg.method === 'ping') return { status: 200, body: rpcResult(msg.id, {}) };
+  if (msg.method === 'tools/list') return { status: 200, body: rpcResult(msg.id, { tools: tools || [] }) };
+  if (msg.method === 'tools/call') {
+    const name = msg.params && msg.params.name;
+    if (!knownTool(tools, name)) {
+      return {
+        status: 200,
+        body: rpcResult(msg.id, {
+          content: [{ type: 'text', text: '未知工具 ' + name }],
+          isError: true
+        })
+      };
+    }
+    try {
+      const text = await invoke(name, (msg.params && msg.params.arguments) || {});
+      return {
+        status: 200,
+        body: rpcResult(msg.id, {
+          content: [{ type: 'text', text: String(text == null ? '' : text) }],
+          isError: false
+        })
+      };
+    } catch (e) {
+      return {
+        status: 200,
+        body: rpcResult(msg.id, {
+          content: [{ type: 'text', text: String(e && e.message ? e.message : e) }],
+          isError: true
+        })
+      };
+    }
+  }
+  return { status: 200, body: rpcError(msg.id, -32601, 'method not found') };
+}
+
+function readBody(req) {
+  return new Promise((resolve, reject) => {
+    const chunks = [];
+    let size = 0;
+    req.on('data', (buf) => {
+      size += buf.length;
+      if (size > 1024 * 1024) {
+        reject(new Error('body too large'));
+        req.destroy();
+        return;
+      }
+      chunks.push(buf);
+    });
+    req.on('end', () => resolve(Buffer.concat(chunks).toString('utf8')));
+    req.on('error', reject);
+  });
+}
+
+function sendJson(res, status, body, sessionId) {
+  const headers = { 'Mcp-Session-Id': sessionId };
+  if (!body) {
+    res.writeHead(status, headers);
+    res.end();
+    return;
+  }
+  const raw = JSON.stringify(body);
+  headers['Content-Type'] = 'application/json';
+  headers['Content-Length'] = Buffer.byteLength(raw);
+  res.writeHead(status, headers);
+  res.end(raw);
+}
+
+const MCP_PORT = {
+  'zkz-native': 47100,
+  'zkz-keil': 47642,
+  'zkz-code': 48100
+};
+const MCP_SPAN = 32;
+
+function wait(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+// 把当前窗口的工作区路径收成端口种子。没有文件夹时返回空串。扩展宿主调用。
+function workspaceSeed(vscode) {
+  const folders = vscode && vscode.workspace && vscode.workspace.workspaceFolders;
+  if (!folders || !folders.length) return '';
+  const paths = [];
+  for (let i = 0; i < folders.length; i++) {
+    const folder = folders[i];
+    const folderPath = folder && folder.uri && folder.uri.fsPath;
+    if (folderPath) paths.push(String(folderPath).replace(/\\/g, '/').toLowerCase());
+  }
+  if (!paths.length) return '';
+  paths.sort();
+  return paths.join('\n');
+}
+
+// 给出这个窗口要试的端口。无工作区用固定端口；有工作区按路径错开，并留出被占用时的后续端口。扩展宿主调用。
+function portCandidates(name, seed) {
+  const base = MCP_PORT[name];
+  if (!base) return [];
+  if (!seed) return [base];
+  let hash = 0;
+  const text = name + '\n' + seed;
+  for (let i = 0; i < text.length; i++) hash = (Math.imul(hash, 33) + text.charCodeAt(i)) >>> 0;
+  const start = hash % MCP_SPAN;
+  const list = [];
+  for (let i = 0; i < MCP_SPAN; i++) list.push(base + 1 + ((start + i) % MCP_SPAN));
+  return list;
+}
+
+// 在 127.0.0.1 上听端口。第一个端口会短等，给同一窗口重载让端口；仍被占就换下一个。返回 url 和 server。扩展宿主调用。
+function startAgentMcp(tools, invoke, ports) {
+  const sessionId = crypto.randomBytes(12).toString('hex');
+  const server = http.createServer((req, res) => {
+    if (req.method === 'DELETE') {
+      sendJson(res, 200, null, sessionId);
+      return;
+    }
+    if (req.method !== 'POST') {
+      sendJson(res, 405, null, sessionId);
+      return;
+    }
+    readBody(req).then((raw) => {
+      let msg;
+      try { msg = JSON.parse(raw || '{}'); }
+      catch (_) {
+        sendJson(res, 400, rpcError(null, -32700, 'parse error'), sessionId);
+        return null;
+      }
+      if (!msg || typeof msg !== 'object' || Array.isArray(msg)) {
+        sendJson(res, 400, rpcError(null, -32600, 'invalid request'), sessionId);
+        return null;
+      }
+      return handleMcp(msg, tools, invoke).then((out) => sendJson(res, out.status, out.body, sessionId));
+    }).catch((e) => {
+      sendJson(res, 400, rpcError(null, -32700, String(e && e.message ? e.message : e)), sessionId);
+    });
+  });
+  const list = Array.isArray(ports) ? ports.slice() : [ports || 0];
+  let index = 0;
+  let attempt = 0;
+  function listen() {
+    const listenPort = list[index] || 0;
+    return new Promise((resolve, reject) => {
+      const onError = (err) => {
+        server.removeListener('error', onError);
+        server.removeAllListeners('listening');
+        reject(err);
+      };
+      server.once('error', onError);
+      server.listen(listenPort, '127.0.0.1', () => {
+        server.removeListener('error', onError);
+        const addr = server.address();
+        resolve({
+          server: server,
+          url: 'http://127.0.0.1:' + addr.port + '/mcp'
+        });
+      });
+    }).catch((err) => {
+      if (!err || err.code !== 'EADDRINUSE') throw err;
+      const retries = index === 0 && listenPort ? 8 : 0;
+      if (attempt < retries) {
+        attempt += 1;
+        return wait(40).then(listen);
+      }
+      attempt = 0;
+      index += 1;
+      if (index >= list.length) throw err;
+      return listen();
+    });
+  }
+  return listen();
+}
+
+const MCP_CURSOR = {
+  dir: '.cursor',
+  key: 'mcpServers',
+  entry: function (url) { return { url: url }; },
+  same: function (cur, url) { return !!(cur && cur.url === url && Object.keys(cur).length === 1); }
+};
+const MCP_VSCODE = {
+  dir: '.vscode',
+  key: 'servers',
+  entry: function (url) { return { type: 'http', url: url }; },
+  same: function (cur, url) { return !!(cur && cur.type === 'http' && cur.url === url && Object.keys(cur).length === 2); }
+};
+
+// 当前编辑器要写的工作区 MCP 文件。有 cursor 命名空间时写 .cursor，否则写 .vscode。扩展宿主调用。
+function mcpTarget(vscode) {
+  return vscode && vscode.cursor ? MCP_CURSOR : MCP_VSCODE;
+}
+
+// 当前窗口里的工程根。没有 Keil 工程时返回空数组。扩展宿主调用。
+function workspaceProjectRoots(vscode) {
+  const folders = vscode && vscode.workspace && vscode.workspace.workspaceFolders;
+  if (!folders || !folders.length) return [];
+  const paths = [];
+  for (let i = 0; i < folders.length; i++) {
+    const folderPath = folders[i] && folders[i].uri && folders[i].uri.fsPath;
+    if (folderPath) paths.push(folderPath);
+  }
+  const root = findProjectRoot(paths, '');
+  return root ? [root] : [];
+}
+
+function readMcpConfig(file, key) {
+  const empty = {};
+  empty[key] = {};
+  if (!fs.existsSync(file)) return empty;
+  const text = fs.readFileSync(file, 'utf8');
+  if (!String(text).trim()) return empty;
+  const obj = JSON.parse(text);
+  if (!obj || typeof obj !== 'object' || Array.isArray(obj)) {
+    const err = new Error('mcp.json 无法解析');
+    err.code = 'ZKZ_MCP_JSON';
+    throw err;
+  }
+  if (!obj[key] || typeof obj[key] !== 'object' || Array.isArray(obj[key])) obj[key] = {};
+  return obj;
+}
+
+function writeMcpConfig(file, obj, key) {
+  if (!Object.keys(obj[key] || {}).length) delete obj[key];
+  if (!Object.keys(obj).length) {
+    try { fs.unlinkSync(file); } catch (_) { /* 已经没有 */ }
+    return;
+  }
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  const body = JSON.stringify(obj, null, 2) + '\n';
+  let prev = '';
+  try { prev = fs.readFileSync(file, 'utf8'); } catch (_) { prev = ''; }
+  if (prev === body) return;
+  fs.writeFileSync(file, body);
+}
+
+function acquireMcpLock(lockDir) {
+  const start = Date.now();
+  for (; ;) {
+    try {
+      fs.mkdirSync(lockDir);
+      return;
+    } catch (e) {
+      if (!e || e.code !== 'EEXIST') throw e;
+      try {
+        const st = fs.statSync(lockDir);
+        if (Date.now() - st.mtimeMs > 5000) {
+          fs.rmdirSync(lockDir);
+          continue;
+        }
+      } catch (_) { /* 锁刚好被拿走 */ }
+      if (Date.now() - start > 2000) throw e;
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20);
+    }
+  }
+}
+
+// 把本扩展写进工作区 MCP 配置，或在 url 为空时删掉这一项。别的服务器留着。解析失败不改文件。返回是否处理过。扩展宿主调用。
+function setWorkspaceMcp(root, name, url, target) {
+  if (!root || !name || !target) return false;
+  const file = path.join(root, target.dir, 'mcp.json');
+  const lockDir = file + '.lock';
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  acquireMcpLock(lockDir);
+  try {
+    let obj;
+    try { obj = readMcpConfig(file, target.key); }
+    catch (_) { return false; }
+    const bucket = obj[target.key];
+    if (url) {
+      if (target.same(bucket[name], url)) return true;
+      bucket[name] = target.entry(url);
+    } else if (!bucket[name]) {
+      return true;
+    } else {
+      delete bucket[name];
+    }
+    writeMcpConfig(file, obj, target.key);
+    return true;
+  } finally {
+    try { fs.rmdirSync(lockDir); } catch (_) { /* 已经放开 */ }
+  }
+}
+
+// 向当前窗口的工程注册一份本扩展的 MCP。Cursor 写 .cursor/mcp.json，VS Code 写 .vscode/mcp.json。不回 401，避免被当成登录。扩展宿主调用。
+function startAgentBridge(vscode, context, spec) {
+  const name = spec && spec.name;
+  const tools = (spec && spec.tools) || [];
+  const invoke = spec && spec.invoke;
+  const roots = workspaceProjectRoots(vscode);
+  const target = mcpTarget(vscode);
+  const ports = portCandidates(name, workspaceSeed(vscode));
+  if (!name || typeof invoke !== 'function' || !ports.length) return Promise.resolve();
+  if (!roots.length) return Promise.resolve();
+  const pending = startAgentMcp(tools, invoke, ports).then((session) => {
+    const disposers = [];
+    const written = [];
+    for (let i = 0; i < roots.length; i++) {
+      if (setWorkspaceMcp(roots[i], name, session.url, target)) written.push(roots[i]);
+    }
+    if (written.length) {
+      disposers.push(() => {
+        for (let i = 0; i < written.length; i++) {
+          try { setWorkspaceMcp(written[i], name, '', target); } catch (_) { /* 文件已被拿走 */ }
+        }
+      });
+    }
+    if (!disposers.length) {
+      try { session.server.close(); } catch (_) { /* ignore */ }
+      return session;
+    }
+    const subscriptions = context && context.subscriptions;
+    if (!subscriptions || typeof subscriptions.push !== 'function') {
+      for (let i = 0; i < disposers.length; i++) disposers[i]();
+      try { session.server.close(); } catch (_) { /* ignore */ }
+      return session;
+    }
+    subscriptions.push({
+      dispose() {
+        for (let i = 0; i < disposers.length; i++) disposers[i]();
+        try { session.server.close(); } catch (_) { /* ignore */ }
+      }
+    });
+    return session;
+  });
+  pending.catch(() => { /* 端口打不开时代理仍可用状态栏 */ });
+  return pending;
+}
+
+module.exports = { handleMcp, startAgentMcp, startAgentBridge, portCandidates, workspaceSeed };

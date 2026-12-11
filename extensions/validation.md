@@ -27,7 +27,7 @@ native 覆盖编码识别、clean/smudge、真实 Git 过滤集成、编码表�
 | `syncKeilTree` | 业务源生成编烧字节，库使用链接；新增、修改、删除、重命名、撤销和切分支后结果正确 |
 | `toggleLocalConfig` | 按 `.zkz/settings.jsonc` 的 `native.paths` 给已跟踪路径打上或去掉 `skip-worktree`。工作区改长后 `git status` 不显示该文件，索引对象不变。暂存后 `pre-commit` 把索引收回 HEAD 的 blob，工作区仍是本机内容。切分支、拉取、合并、变基、拣选、还原，以及 `reset --hard`、`--merge`、`--keep` 走扩展目录里的 git 替身：开始时把清单路径改名挪进 `.zkz/local`，把磁盘写成索引内容，结束后删掉 Git 写出的再挪回来。改名失败才逐个复制。关掉后差异重新出现在更改里 |
 
-以上前缀为 `zkz-native.`。状态栏只显示 `native 开` 或 `native 关`；菜单里编码过滤器是一条「过滤器 开 / 关」，点击在 `enable` 与 `disable` 之间切换。悬停显示编码表统计和失败记录，编不回的文件从菜单打开。调试 axf 由 `zkz-keil` 准备调试时拷到 `.zkz/output.axf`。检查 pre-commit/pre-push 在独立仓库中正确拦截编码不一致；GBK 无法往返时保留原内容并产生失败记录，不能让 Git 无响应。
+以上前缀为 `zkz-native.`。状态栏平时显示 `native 开` 或 `native 关`；`.c` / `.h` 工作区与索引对不上且 diff 为空时，显示「N 个文件编码对不上」，菜单列出这些路径。菜单里编码过滤器是一条「过滤器 开 / 关」，点击在 `enable` 与 `disable` 之间切换。悬停显示编码表统计和失败记录，编不回的文件从菜单打开。调试 axf 由 `zkz-keil` 准备调试时拷到 `.zkz/output.axf`。检查 pre-commit/pre-push 在独立仓库中正确拦截编码不一致；GBK 无法往返时保留原内容并产生失败记录，不能让 Git 无响应。
 
 自动事件：分支名变化后编码表刷新，hook 不同步编烧树；同分支提交与撤销不刷编码表。本地配置开着时，HEAD 变化后只重新打上 `skip-worktree`，不按副本改文件。编辑器重新获得焦点以及 HEAD 监视/轮询应能捕获外部切分支。
 
@@ -57,7 +57,7 @@ native 覆盖编码识别、clean/smudge、真实 Git 过滤集成、编码表�
 | `configureLaunch` | 两条调试配置使用当前 device/SVD/GDB/速度，其他配置保留 |
 | `jlinkGdbServerPath` | 调试启动时返回当前机型 GDB Server 路径 |
 
-以上前缀为 `zkz-keil.`。状态栏有编译、重新编译、烧录、准备调试、配置调试。内部 `resolveLayout` 返回当前机型工程与产物路径。任务列表为 Keil Build、Build + Flash + Prepare Debug、Prepare Cortex Debug；重新编译和烧录由状态栏启动对应任务。任务退出码与工具状态一致。检查工作区旧 shell 任务是否遮蔽同名任务。
+以上前缀为 `zkz-keil.`。状态栏显示 `zkz-keil F429` 或 `zkz-keil H750`，菜单有编译、重新编译、烧录、准备调试、配置调试、切换机型。切换机型只对调顶层 `flavor` 和它的注释行。过滤器启用时，编译通知先是「同步编烧树」，然后是「Keil 编译」。内部 `resolveLayout` 返回当前机型工程与产物路径。任务列表为 Keil Build、Build + Flash + Prepare Debug、Prepare Cortex Debug；重新编译和烧录由状态栏启动对应任务。任务退出码与工具状态一致。检查工作区旧 shell 任务是否遮蔽同名任务。
 
 联动：native 启用时先同步再编译编烧树，产物拷回真源；禁用时编真源。启用过滤却缺少 native 同步命令时应失败。调试断点应映射回真源；换机型后重新生成 launch 配置，确认 GDB Server 随机型解析。缺失工具、编译错误、非法 HEX 和硬件断开应给出错误，不能报告成功。
 

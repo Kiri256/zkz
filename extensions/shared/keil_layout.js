@@ -7,6 +7,11 @@ function normalizeFlavor(flavor) {
   return String(flavor || '').trim().toLowerCase() === 'h750' ? 'h750' : 'f429';
 }
 
+// 状态栏上的机型文字。返回 zkz-keil F429 或 zkz-keil H750。扩展宿主调用。
+function flavorBarText(flavor) {
+  return 'zkz-keil ' + (normalizeFlavor(flavor) === 'h750' ? 'H750' : 'F429');
+}
+
 function layoutOptionsFromGet(get) {
   const read = typeof get === 'function' ? get : function (_key, fallback) { return fallback; };
   const flavor = normalizeFlavor(read('flavor', 'f429'));
@@ -51,4 +56,4 @@ function resolveKeilLayout(root, options) {
   };
 }
 
-module.exports = { normalizeFlavor, layoutOptionsFromGet, resolveKeilLayout };
+module.exports = { normalizeFlavor, flavorBarText, layoutOptionsFromGet, resolveKeilLayout };

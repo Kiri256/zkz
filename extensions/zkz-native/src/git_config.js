@@ -4,7 +4,7 @@ const fs = require('fs');
 const path = require('path');
 const { spawnSync } = require('child_process');
 const loadShared = require('./load_shared');
-const { libTops } = require('./paths');
+const { libTops, sourceGlobs } = require('./paths');
 const { gitConfigGet, gitConfigSet, gitConfigUnset, infoGitDir } = require('./git_exec');
 
 const BEGIN = '# >>> zkz-native';
@@ -80,10 +80,7 @@ function markedBody(text, begin, end) {
 }
 
 function attributesBody(repoRoot) {
-  const lines = [
-    '*.c filter=zkznative diff=zkznative -text',
-    '*.h filter=zkznative diff=zkznative -text'
-  ];
+  const lines = sourceGlobs(repoRoot).map((pattern) => pattern + ' filter=zkznative diff=zkznative -text');
   const seen = new Set();
   const tops = libTops(repoRoot);
   for (const top of tops) {
@@ -127,6 +124,20 @@ function legacyLocalFilter(repoRoot) {
 
 function isLocalInstalled(repoRoot) {
   return gitConfigGet(repoRoot, 'zkz.localconfig') === 'true' || legacyLocalFilter(repoRoot);
+}
+
+// .zkz/settings.jsonc 的 native.enabled。没有这项时沿用当前 git 开关，避免补默认值时把已打开的关掉或把关掉的打开。返回是否要启用。扩展宿主调用。
+function filterSwitchWanted(repoRoot) {
+  const settings = loadShared('zkz_settings');
+  const cur = settings.load(repoRoot);
+  const native = cur && cur.native;
+  if (!native || !Object.prototype.hasOwnProperty.call(native, 'enabled')) {
+    const on = isInstalled(repoRoot);
+    settings.set(repoRoot, 'native', 'enabled', on);
+    return on;
+  }
+  settings.ensure(repoRoot);
+  return settings.get(repoRoot, 'native', 'enabled', false) === true;
 }
 
 // .zkz/settings.jsonc 的 native.local。没有这项时沿用当前 git 开关，避免补默认值时把已打开的关掉。
@@ -291,6 +302,7 @@ module.exports = {
   installLocalConfig,
   uninstallLocalConfig,
   applyLocalSwitch,
+  filterSwitchWanted,
   isLocalInstalled,
   verifyLocalConfig,
   isInstalled,

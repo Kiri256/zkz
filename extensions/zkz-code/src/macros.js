@@ -5,7 +5,7 @@
 const fs = require('fs');
 const path = require('path');
 const loadShared = require('./load_shared');
-const { evalPpExpr, evalPpExprResult } = require('./pp_expr');
+const { evalPpExpr, evalPpExprResult, takeDirective } = require('./pp_expr');
 
 function vscodeApi() {
   try { return require('vscode'); } catch (_) { return null; }
@@ -203,6 +203,7 @@ function parseFullMacroTable(text, initialMacros) {
   const effectiveActive = () => stack.every((f) => f.active);
 
   const lines = String(text || '').split(/\r?\n/);
+  const comment = { inBlock: false };
   let li = 0;
   while (li < lines.length) {
     let line = lines[li];
@@ -211,12 +212,11 @@ function parseFullMacroTable(text, initialMacros) {
       li += 1;
       line = line.replace(/\\\s*$/, '') + lines[li];
     }
-    const trim = line.trim();
-    if (!trim.startsWith('#')) {
+    const body = takeDirective(line, comment).body;
+    if (!body) {
       li += 1;
       continue;
     }
-    const body = trim.replace(/^#\s*/, '');
 
     if (/^if\b/.test(body) && !/^ifdef\b/.test(body) && !/^ifndef\b/.test(body)) {
       const expr = body.replace(/^if\b/, '').trim();

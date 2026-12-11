@@ -100,7 +100,7 @@ function libSourceRels(repoRoot, rels) {
   for (let i = 0; i < (rels || []).length; i++) {
     const rel = slashRel(rels[i]);
     if (!rel || seen.has(rel)) continue;
-    if (!isSourceExt(rel) || !isLibRel(repoRoot, rel)) continue;
+    if (!isSourceExt(rel, repoRoot) || !isLibRel(repoRoot, rel)) continue;
     seen.add(rel);
     out.push(rel);
   }

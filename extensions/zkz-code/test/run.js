@@ -282,6 +282,12 @@ test('compile_commands reparses and skips identical writes', () => {
     let entries = JSON.parse(fs.readFileSync(path.join(moved, 'compile_commands.json')));
     assert.strictEqual(entries[0].directory, movedMdk);
     assert.strictEqual(entries[0].file, path.join(moved, 'User', 'main.c'));
+    const empty = path.join(root, 'empty-proj');
+    fs.mkdirSync(empty);
+    let missing = null;
+    try { await cc.refreshCompileCommands(empty, { force: true }); }
+    catch (e) { missing = e; }
+    assert.ok(missing && missing.code === 'ZKZ_NO_PROJECT');
     fs.writeFileSync(project, xml.replace('main.c', 'changed.c'));
     await cc.refreshCompileCommands(root, { force: true });
     entries = JSON.parse(fs.readFileSync(path.join(root, 'compile_commands.json')));
@@ -374,6 +380,12 @@ test('collectPpBranches if ifdef ifndef elif else nested unknown', () => {
     { kind: 'if', start: 0, end: 1, active: false, unknown: false },
     { kind: 'else', start: 2, end: 3, active: true, unknown: false }
   ]);
+  assert.deepStrictEqual(brief('/*\n#if 0\n*/\nint live;\n#if 0\nint dead;\n#endif\n', {}), [
+    { kind: 'if', start: 4, end: 5, active: false, unknown: false }
+  ]);
+  assert.deepStrictEqual(brief('// #if 0\nint live;\n#if 0\nint dead;\n#endif\n', {}), [
+    { kind: 'if', start: 2, end: 3, active: false, unknown: false }
+  ]);
 
   const { selectFoldTargets, foldDelta } = require('../src/ifdef_fold');
   const wide = '#if 0\n' + 'a\n'.repeat(20) + '#endif\n';
@@ -384,6 +396,25 @@ test('collectPpBranches if ifdef ifndef elif else nested unknown', () => {
   assert.deepStrictEqual(foldDelta([0, 4], [0, 9], true), { reopen: [4], toFold: [0, 9] });
 });
 
+test('shiftFoldLines follows inserts and drops deleted anchors', () => {
+  installVscodeStub();
+  const { shiftFoldLines } = require('../src/ifdef_fold');
+  const at = (line, ch) => ({ line: line, character: ch });
+  const change = (start, end, text) => ({ range: { start: at(start, 0), end: at(end, 0) }, text: text });
+  assert.deepStrictEqual(shiftFoldLines([10], [change(0, 0, 'a\nb\nc\n')]), [13]);
+  assert.deepStrictEqual(shiftFoldLines([10], [change(0, 3, '')]), [7]);
+  assert.deepStrictEqual(shiftFoldLines([1], [change(0, 3, '')]), []);
+  assert.deepStrictEqual(shiftFoldLines([10], [{
+    range: { start: at(10, 0), end: at(10, 0) },
+    text: '\n'
+  }]), [11]);
+  assert.deepStrictEqual(shiftFoldLines([10], [{
+    range: { start: at(10, 2), end: at(10, 4) },
+    text: 'z'
+  }]), [10]);
+  assert.deepStrictEqual(shiftFoldLines([10], [change(0, 0, '\n\n'), change(8, 8, '\n')]), [13]);
+});
+
 test('macro table keeps failed #if off both arms and records the define line', () => {
   const { parseFullMacroTable, parseClangdCompileDefines } = require('../src/macros');
   const bad = parseFullMacroTable("#if FLAGS == 'x'\n#define FOO 1\n#elif 1\n#define FOO 2\n#else\n#define FOO 3\n#endif\n");
@@ -392,6 +423,9 @@ test('macro table keeps failed #if off both arms and records the define line', (
   assert.strictEqual(taken.macros.FOO, '2');
   const deadSide = parseFullMacroTable("#if 0 && (FLAGS == 'x')\n#define FOO 1\n#else\n#define FOO 2\n#endif\n");
   assert.strictEqual(deadSide.macros.FOO, '2');
+  const commented = parseFullMacroTable('/*\n#define FOO 1\n*/\n#define BAR 2\n');
+  assert.ok(!('FOO' in commented.macros));
+  assert.strictEqual(commented.macros.BAR, '2');
   const loc = parseFullMacroTable('#define FOO \\\n1\n');
   assert.strictEqual(loc.locs.FOO, 1);
   assert.strictEqual(loc.macros.FOO, '1');

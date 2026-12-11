@@ -7,7 +7,7 @@ const jsonc = require('./jsonc');
 const DEFAULTS = {
   flavor: 'f429',
   native: {
-    enabled: true,
+    enabled: false,
     local: false,
     glob: '*.c,*.h',
     paths: [
@@ -43,7 +43,7 @@ const DEFAULTS = {
   },
   code: {
     ifdefFold: {
-      enabled: true,
+      enabled: false,
       minLines: 2
     }
   }
@@ -197,16 +197,10 @@ function load(root) {
   return clone(readSettings(root));
 }
 
-function write(root, obj) {
-  const file = settingsFile(root);
-  const prev = readState(root);
-  settingsCache.delete(file);
-  fs.mkdirSync(path.dirname(file), { recursive: true });
-  if (prev.broken) return;
-  if (prev.raw && jsonEqual(prev.obj, obj)) return;
-  const text = prev.raw ? applyChanges(prev.raw, prev.obj, obj) : JSON.stringify(obj, null, 2) + '\n';
-  if (text === prev.raw) return;
+// 把设置原文整段换上去。无返回值。扩展宿主调用。
+function writeTextFile(file, text) {
   const tmp = file + '.tmp';
+  fs.mkdirSync(path.dirname(file), { recursive: true });
   fs.writeFileSync(tmp, text, 'utf8');
   try {
     if (fs.existsSync(file)) fs.unlinkSync(file);
@@ -219,8 +213,135 @@ function write(root, obj) {
   }
 }
 
-function mergeMissing(dst, src) {
+function write(root, obj) {
+  const file = settingsFile(root);
+  const prev = readState(root);
+  settingsCache.delete(file);
+  if (prev.broken) return;
+  if (prev.raw && jsonEqual(prev.obj, obj)) return;
+  const text = prev.raw ? applyChanges(prev.raw, prev.obj, obj) : JSON.stringify(obj, null, 2) + '\n';
+  if (text === prev.raw) return;
+  writeTextFile(file, text);
+}
+
+function advanceJsoncState(line, state) {
+  const s = String(line || '');
+  let i = 0;
+  while (i < s.length) {
+    const ch = s.charAt(i);
+    if (state.inBlock) {
+      if (ch === '*' && s.charAt(i + 1) === '/') {
+        state.inBlock = false;
+        i += 2;
+        continue;
+      }
+      i += 1;
+      continue;
+    }
+    if (state.inStr) {
+      if (ch === '\\') { i += 2; continue; }
+      if (ch === '"') state.inStr = false;
+      i += 1;
+      continue;
+    }
+    if (ch === '"') { state.inStr = true; i += 1; continue; }
+    if (ch === '/' && s.charAt(i + 1) === '/') return;
+    if (ch === '/' && s.charAt(i + 1) === '*') { state.inBlock = true; i += 2; continue; }
+    if (ch === '{') state.depth += 1;
+    else if (ch === '}') state.depth -= 1;
+    i += 1;
+  }
+}
+
+function splitKeptLines(text) {
+  const raw = String(text || '');
+  const nl = raw.indexOf('\r\n') >= 0 ? '\r\n' : '\n';
+  return { lines: raw.split(/\r?\n/), nl: nl };
+}
+
+function flavorLines(text) {
+  const split = splitKeptLines(text);
+  const lines = split.lines;
+  const state = { depth: 0, inStr: false, inBlock: false };
+  const hits = [];
+  for (let n = 0; n < lines.length; n++) {
+    const startDepth = state.depth;
+    if (!state.inStr && !state.inBlock && startDepth === 1) {
+      const m = lines[n].match(/^(\s*)(\/\/\s*)?"flavor"\s*:\s*"(f429|h750)"\s*,?\s*(?:\/\/.*)?$/);
+      if (m) hits.push({ index: n, commented: !!m[2], value: m[3] });
+    }
+    advanceJsoncState(lines[n], state);
+  }
+  return { lines: lines, hits: hits, nl: split.nl };
+}
+
+function commentFlavorLine(line) {
+  return String(line).replace(/^(\s*)/, '$1// ');
+}
+
+function uncommentFlavorLine(line) {
+  return String(line).replace(/^(\s*)\/\/\s?/, '$1');
+}
+
+// 在顶层 flavor 的有效行和注释行之间对调。返回新文本和切换后的机型。扩展宿主调用。
+function switchFlavorText(text) {
+  const scanned = flavorLines(text);
+  const lines = scanned.lines;
+  const hits = scanned.hits;
+  const nl = scanned.nl;
+  const live = hits.filter((h) => !h.commented);
+  const current = live.length ? live[live.length - 1].value : 'f429';
+  const next = current === 'h750' ? 'f429' : 'h750';
+  const commentedNext = hits.filter((h) => h.commented && h.value === next);
+  if (commentedNext.length) {
+    live.forEach((h) => { lines[h.index] = commentFlavorLine(lines[h.index]); });
+    const back = commentedNext[commentedNext.length - 1];
+    lines[back.index] = uncommentFlavorLine(lines[back.index]);
+    return { text: lines.join(nl), flavor: next };
+  }
+  if (live.length) {
+    const last = live[live.length - 1];
+    live.forEach((h) => { lines[h.index] = commentFlavorLine(lines[h.index]); });
+    lines.splice(last.index + 1, 0, '  "flavor": "' + next + '",');
+    return { text: lines.join(nl), flavor: next };
+  }
+  const open = lines.findIndex((line) => line.indexOf('{') >= 0);
+  if (open < 0) return { text: String(text || ''), flavor: current };
+  lines.splice(open + 1, 0, '  "flavor": "' + next + '",');
+  return { text: lines.join(nl), flavor: next };
+}
+
+// 把顶层机型改成 f429 或 h750。已经是目标时不改文件。返回当前机型。解析失败时抛错且不改文件。扩展宿主调用。
+function selectFlavor(root, flavor) {
+  const want = String(flavor || '').trim().toLowerCase();
+  if (want !== 'f429' && want !== 'h750') throw new Error('机型只能是 F429 或 H750');
+  if (!root) throw new Error('no repo root');
+  const prev = readState(root);
+  if (prev.broken) throw new Error('settings.jsonc 无法解析，没有改写');
+  const current = String((prev.obj && prev.obj.flavor) || 'f429').toLowerCase();
+  if (current === want) return current;
+  return switchFlavor(root);
+}
+
+// 切换顶层机型，注释行留着。返回切换后的 f429 或 h750。解析失败时抛错且不改文件。扩展宿主调用。
+function switchFlavor(root) {
+  if (!root) throw new Error('no repo root');
+  if (readState(root).broken) throw new Error('settings.jsonc 无法解析，没有改写');
+  ensure(root);
+  const prev = readState(root);
+  if (prev.broken) throw new Error('settings.jsonc 无法解析，没有改写');
+  const switched = switchFlavorText(prev.raw || '');
+  const file = settingsFile(root);
+  if (switched.text !== (prev.raw || '')) {
+    settingsCache.delete(file);
+    writeTextFile(file, switched.text);
+  }
+  return switched.flavor;
+}
+
+function mergeMissing(dst, src, prefix) {
   let changed = false;
+  const here = prefix || '';
   const keys = Object.keys(src);
   for (let i = 0; i < keys.length; i++) {
     const k = keys[i];
@@ -230,8 +351,10 @@ function mergeMissing(dst, src) {
         dst[k] = {};
         changed = true;
       }
-      if (mergeMissing(dst[k], sv)) changed = true;
+      if (mergeMissing(dst[k], sv, here ? here + '.' + k : k)) changed = true;
     } else if (!Object.prototype.hasOwnProperty.call(dst, k)) {
+      // 这两项缺着时由 zkz-native 沿用当前 Git 开关。新建文件也不写上默认的关。
+      if (here === 'native' && (k === 'enabled' || k === 'local')) continue;
       dst[k] = sv;
       changed = true;
     }
@@ -246,7 +369,8 @@ function ensure(root) {
   if (state.broken) return clone(state.obj);
   const cur = clone(state.obj);
   const next = clone(cur);
-  const changed = mergeMissing(next, DEFAULTS) || !fs.existsSync(settingsFile(root));
+  const existed = fs.existsSync(settingsFile(root));
+  const changed = mergeMissing(next, DEFAULTS, '') || !existed;
   if (changed) write(root, next);
   return next;
 }
@@ -311,5 +435,8 @@ module.exports = {
   ensure,
   get,
   getNumber,
-  set
+  set,
+  switchFlavor,
+  switchFlavorText,
+  selectFlavor
 };
