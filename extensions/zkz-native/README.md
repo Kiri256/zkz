@@ -19,7 +19,7 @@
 
 `native.enabled`、`native.glob`、`native.local` 写在 `.zkz/settings.jsonc`。`native.enabled` 是过滤器开关，扩展把它同步到仓库的 `filter.zkznative`。没有这项时沿用当前 Git 开关并写回，不因为补上默认值而打开或关掉。菜单「过滤器 开 / 关」改这一项。工作区不干净时不能启用。`native.glob` 是逗号分隔的属性模式，默认 `*.c,*.h`。过滤规则、clean/smudge、编码表、启用和关闭时改写工作区、编码对不上的检查、提交检查和编烧树都用它。库目录仍由 `lists.libraryDirNames` 排除。`native.enabled` 和 `native.local` 的默认是关。设置文件里没有这两项时，包括第一次生成这个文件，都沿用当前 Git 开关并写回，不会因为补默认值而打开或关掉。
 
-MCP 协议在 `extensions/shared/agent_mcp.js`。本扩展启动时单独注册服务 `zkz-native`。工具是看状态、刷新编码表、同步编烧树。状态包含过滤器、本地配置、工作区是否有未提交改动，以及编码不一致的文件。刷新编码表不改过滤器开关。Cursor 写在该工程的 `.cursor/mcp.json`。VS Code 写在 `.vscode/mcp.json`。每个窗口按工作区听自己的端口，多个窗口可以同时用。不依赖 `zkz-keil` 或 `zkz-code`。
+MCP 协议在 `extensions/shared/agent_mcp.js`。本扩展启动时单独注册服务 `zkz-native`。工具是看状态、刷新编码表、同步编烧树。状态包含过滤器、本地配置、工作区是否有未提交改动，以及编码不一致的文件。刷新编码表不改过滤器开关。Cursor 写在该工程的 `.cursor/mcp.json`。VS Code 写在 `.vscode/mcp.json`。同一地址同步写入项目 `.codex/config.toml` 的 `[mcp_servers.zkz-native]` 托管块，端口变化重写，停用删除。每个窗口按工作区听自己的端口，多个窗口可以同时用。不依赖 `zkz-keil` 或 `zkz-code`。
 
 ## 命令
 

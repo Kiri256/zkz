@@ -29,7 +29,7 @@ UV4 / J-Link / FLM / GDB / SVD / 设备名 / 速度 / QSPI 窗口的默认值在
 | `zkz-keil.prepareCortexDebug` | 准备 axf / gdb map，跑任务 Prepare Cortex Debug |
 | `zkz-keil.configureLaunch` | 配置调试，写入 `.vscode/launch.json` |
 
-MCP 协议在 `extensions/shared/agent_mcp.js`。本扩展启动时单独注册服务 `zkz-keil`。工具是查机型、按名称切换机型、编译、重新编译、烧录。状态会说明这次编译走真源，还是先同步编烧树。烧录走原来的 J-Link 路径：F429 只烧应用区，不整片擦除；调试还开着时先问是否断开。Cursor 写在该工程的 `.cursor/mcp.json`。VS Code 写在 `.vscode/mcp.json`。没有 Keil 工程时不启动。每个窗口按工作区听自己的端口，多个窗口可以同时用。过滤器开着时，编译会调用已安装的 `zkz-native` 去同步编烧树；没装那个扩展就直接报错，不会把真源当编烧树来编。过滤器关着时，只编真源，不需要另外两个扩展。
+MCP 协议在 `extensions/shared/agent_mcp.js`。本扩展启动时单独注册服务 `zkz-keil`。工具是查机型、按名称切换机型、编译、重新编译、烧录。状态会说明这次编译走真源，还是先同步编烧树。烧录走原来的 J-Link 路径：F429 只烧应用区，不整片擦除；调试还开着时先问是否断开。Cursor 写在该工程的 `.cursor/mcp.json`。VS Code 写在 `.vscode/mcp.json`。同一地址同步写入项目 `.codex/config.toml` 的 `[mcp_servers.zkz-keil]` 托管块，端口变化重写，停用删除。没有 Keil 工程时不启动。每个窗口按工作区听自己的端口，多个窗口可以同时用。过滤器开着时，编译会调用已安装的 `zkz-native` 去同步编烧树；没装那个扩展就直接报错，不会把真源当编烧树来编。过滤器关着时，只编真源，不需要另外两个扩展。
 
 打开真源工程时，状态栏显示 `zkz-keil F429` 或 `zkz-keil H750`，机型来自 `.zkz/settings.jsonc` 顶层 `flavor`。点击可选编译、重新编译、烧录、准备调试、配置调试、切换机型。切换机型只对调顶层那一行和注释掉的另一行。日志在任务终端。过滤器已启用时，编译通知先是「同步编烧树」，同步完才是「Keil 编译」；重新编译的第二段是「Keil 重新编译」。
 

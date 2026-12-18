@@ -902,6 +902,59 @@ test('cursor mcp is written into the workspace mcp.json', () => {
   });
 });
 
+test('codex mcp config follows the workspace mcp url', () => {
+  const fs = require('fs');
+  const os = require('os');
+  const path = require('path');
+  const { startAgentBridge, setCodexMcp } = require('../../shared/agent_mcp');
+  const subscriptions = [];
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'zkz-codex-mcp-'));
+  fs.mkdirSync(path.join(dir, 'Project', 'MDK-ARM(uV4)'), { recursive: true });
+  fs.writeFileSync(path.join(dir, 'Project', 'MDK-ARM(uV4)', 'b_01.uvproj'), '');
+  const codexFile = path.join(dir, '.codex', 'config.toml');
+  fs.mkdirSync(path.dirname(codexFile), { recursive: true });
+  fs.writeFileSync(codexFile, '[features]\ncodex_hooks = true\n', 'utf8');
+  const vscode = { workspace: { workspaceFolders: [{ uri: { fsPath: dir } }] } };
+  return startAgentBridge(vscode, { subscriptions: subscriptions }, {
+    name: 'zkz-keil',
+    tools: [{ name: 'zkz_build', description: '编译', inputSchema: { type: 'object', properties: {} } }],
+    invoke: async () => 'ok'
+  }).then(() => {
+    const mcpObj = JSON.parse(fs.readFileSync(path.join(dir, '.vscode', 'mcp.json'), 'utf8'));
+    const mcpUrl = mcpObj.servers['zkz-keil'].url;
+    const first = fs.readFileSync(codexFile, 'utf8');
+    assert.ok(first.indexOf('[features]\ncodex_hooks = true') >= 0);
+    assert.ok(first.indexOf('# >>> zkz mcp zkz-keil') >= 0);
+    assert.ok(first.indexOf('[mcp_servers.zkz-keil]') >= 0);
+    assert.ok(first.indexOf('url = ' + JSON.stringify(mcpUrl)) >= 0);
+    assert.strictEqual(setCodexMcp(dir, 'zkz-keil', 'http://127.0.0.1:65530/mcp'), true);
+    const changed = fs.readFileSync(codexFile, 'utf8');
+    assert.ok(changed.indexOf(mcpUrl) < 0);
+    assert.ok(changed.indexOf('http://127.0.0.1:65530/mcp') >= 0);
+    assert.strictEqual((changed.match(/# >>> zkz mcp zkz-keil/g) || []).length, 1);
+    subscriptions[0].dispose();
+    const left = fs.readFileSync(codexFile, 'utf8');
+    assert.ok(left.indexOf('[features]\ncodex_hooks = true') >= 0);
+    assert.ok(left.indexOf('zkz-keil') < 0);
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+});
+
+test('codex mcp does not overwrite an unmanaged server', () => {
+  const fs = require('fs');
+  const os = require('os');
+  const path = require('path');
+  const { setCodexMcp } = require('../../shared/agent_mcp');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'zkz-codex-manual-'));
+  const file = path.join(dir, '.codex', 'config.toml');
+  const original = '[mcp_servers.zkz-keil]\nurl = "http://127.0.0.1:9/mcp"\n';
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.writeFileSync(file, original, 'utf8');
+  assert.strictEqual(setCodexMcp(dir, 'zkz-keil', 'http://127.0.0.1:65530/mcp'), false);
+  assert.strictEqual(fs.readFileSync(file, 'utf8'), original);
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
 test('each workspace window gets its own mcp port', () => {
   const fs = require('fs');
   const os = require('os');

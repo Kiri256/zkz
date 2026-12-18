@@ -16,6 +16,8 @@
 
 工程根目录、Keil 布局、工程根解析、过滤器是否启用、设置读写都在 `extensions/shared/`。扩展源码用 `loadShared('模块名')` 加载，源码树和装进扩展后走同一条向上查找。打包按 `loadShared` 的名字把共享文件拷进 vsix 的 `src/shared/`，不再改写 require。`src/` 里直接 `require` shared 路径时打包失败。
 
+三个扩展启动代理 MCP 后，除了写 Cursor 的 `.cursor/mcp.json` 或 VS Code 的 `.vscode/mcp.json`，还会同步更新项目 `.codex/config.toml` 中对应的 `[mcp_servers.<名称>]`。Codex 段用 `# >>> zkz mcp <名称>` / `# <<< zkz mcp <名称>` 标记；端口变化只替换托管块，其他配置和同名手写表不覆盖，扩展停用时删除自己的托管块。新建或重开 Codex 对话即可读到最新地址，当前已建立的 Codex 会话不保证热加载。
+
 设置写在仓库 `.zkz/settings.jsonc`（顶层 `flavor`，以及 `native` / `keil` / `code` / `lists`）。文件按 JSONC 读，`//` 可以留下来切换 `flavor`。默认值在 `extensions/shared/zkz_settings.js`。工作区没有 `settings.jsonc` 时按这些默认值生成。已有文件只补缺的键、只改写入的那一项，不覆盖已有的键。旧的 `settings.json` 不读取、不改名。空字符串按未设置处理。解析失败不改写。这份文件不进 git。
 
 - `zkz-keil` 编烧前：过滤器已启用则调用 `zkz-native.syncKeilTree`，命令不在就失败；未启用则编真源

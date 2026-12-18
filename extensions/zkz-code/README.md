@@ -4,7 +4,7 @@
 
 真源启用 `zkz-native` 后工作区 `.c/.h` 已是 UTF-8，clangd 和折叠直接用当前工作区即可。未转码的真源仍按内容探测编码。没装另外两个扩展时，宏表、折叠和 `compile_commands` 仍然可用。
 
-MCP 协议在 `extensions/shared/agent_mcp.js`。本扩展启动时单独注册服务 `zkz-code`，工具是刷新 `compile_commands.json`。Cursor 写在该工程的 `.cursor/mcp.json`。VS Code 写在 `.vscode/mcp.json`。每个窗口按工作区听自己的端口，多个窗口可以同时用。
+MCP 协议在 `extensions/shared/agent_mcp.js`。本扩展启动时单独注册服务 `zkz-code`，工具是刷新 `compile_commands.json`。Cursor 写在该工程的 `.cursor/mcp.json`。VS Code 写在 `.vscode/mcp.json`。同一地址同步写入项目 `.codex/config.toml` 的 `[mcp_servers.zkz-code]` 托管块，端口变化重写，停用删除。每个窗口按工作区听自己的端口，多个窗口可以同时用。
 
 ## 宏表
 

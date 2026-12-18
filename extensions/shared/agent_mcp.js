@@ -319,6 +319,79 @@ function setWorkspaceMcp(root, name, url, target) {
   }
 }
 
+const CODEX_MCP_BEGIN = '# >>> zkz mcp ';
+const CODEX_MCP_END = '# <<< zkz mcp ';
+
+// 删除指定服务的 zkz 托管块；标记不配对时返回 null，调用方不冒险改用户配置。扩展宿主调用。
+function stripCodexMcpBlock(text, name) {
+  const begin = CODEX_MCP_BEGIN + name;
+  const end = CODEX_MCP_END + name;
+  const lines = text.replace(/\r\n/g, '\n').split('\n');
+  const kept = [];
+  let inside = false;
+  let beginCount = 0;
+  let endCount = 0;
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i].trim();
+    if (line === begin) {
+      beginCount++;
+      inside = true;
+      continue;
+    }
+    if (line === end) {
+      endCount++;
+      inside = false;
+      continue;
+    }
+    if (!inside) kept.push(lines[i]);
+  }
+  if (inside || beginCount !== endCount || beginCount > 1) return null;
+  return { text: kept.join('\n'), changed: beginCount > 0 };
+}
+
+// 把当前服务的 HTTP 地址同步到项目 .codex/config.toml；保留其他配置和同名手写表。扩展宿主调用。
+function setCodexMcp(root, name, url) {
+  if (!root || !name) return false;
+  const file = path.join(root, '.codex', 'config.toml');
+  if (!url && !fs.existsSync(file)) return true;
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  const lockDir = file + '.lock';
+  acquireMcpLock(lockDir);
+  try {
+    const exists = fs.existsSync(file);
+    const old = exists ? fs.readFileSync(file, 'utf8') : '';
+    const eol = old.indexOf('\r\n') >= 0 ? '\r\n' : '\n';
+    const stripped = stripCodexMcpBlock(old, name);
+    if (!stripped) return false;
+    const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const tableRe = new RegExp('^[ \\t]*\\[mcp_servers\\.' + escaped + '\\][ \\t]*(?:#.*)?$', 'm');
+    const unmanaged = tableRe.test(stripped.text);
+    if (unmanaged && !stripped.changed) return false;
+    let base = stripped.text.replace(/[ \t\r\n]+$/, '');
+    let next = '';
+    if (url && !unmanaged) {
+      const block = [
+        CODEX_MCP_BEGIN + name,
+        '[mcp_servers.' + name + ']',
+        'url = ' + JSON.stringify(String(url)),
+        CODEX_MCP_END + name
+      ].join('\n');
+      next = (base ? base + '\n\n' : '') + block + '\n';
+    } else if (base) {
+      next = base + '\n';
+    }
+    if (!next) {
+      if (exists) fs.unlinkSync(file);
+      return !unmanaged;
+    }
+    const body = next.replace(/\n/g, eol);
+    if (!exists || body !== old) fs.writeFileSync(file, body, 'utf8');
+    return !unmanaged;
+  } finally {
+    try { fs.rmdirSync(lockDir); } catch (_) { /* 已经放开 */ }
+  }
+}
+
 // 向当前窗口的工程注册一份本扩展的 MCP。Cursor 写 .cursor/mcp.json，VS Code 写 .vscode/mcp.json。不回 401，避免被当成登录。扩展宿主调用。
 function startAgentBridge(vscode, context, spec) {
   const name = spec && spec.name;
@@ -332,13 +405,24 @@ function startAgentBridge(vscode, context, spec) {
   const pending = startAgentMcp(tools, invoke, ports).then((session) => {
     const disposers = [];
     const written = [];
+    const codexWritten = [];
     for (let i = 0; i < roots.length; i++) {
-      if (setWorkspaceMcp(roots[i], name, session.url, target)) written.push(roots[i]);
+      if (setWorkspaceMcp(roots[i], name, session.url, target)) {
+        written.push(roots[i]);
+        if (setCodexMcp(roots[i], name, session.url)) codexWritten.push(roots[i]);
+      }
     }
     if (written.length) {
       disposers.push(() => {
         for (let i = 0; i < written.length; i++) {
           try { setWorkspaceMcp(written[i], name, '', target); } catch (_) { /* 文件已被拿走 */ }
+        }
+      });
+    }
+    if (codexWritten.length) {
+      disposers.push(() => {
+        for (let i = 0; i < codexWritten.length; i++) {
+          try { setCodexMcp(codexWritten[i], name, ''); } catch (_) { /* 文件已被拿走 */ }
         }
       });
     }
@@ -364,4 +448,4 @@ function startAgentBridge(vscode, context, spec) {
   return pending;
 }
 
-module.exports = { handleMcp, startAgentMcp, startAgentBridge, portCandidates, workspaceSeed };
+module.exports = { handleMcp, startAgentMcp, startAgentBridge, portCandidates, workspaceSeed, setCodexMcp };
