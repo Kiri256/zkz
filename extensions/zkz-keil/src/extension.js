@@ -1,7 +1,9 @@
 'use strict';
 
 const vscode = require('vscode');
+const path = require('path');
 const loadShared = require('./load_shared');
+const jobs = loadShared('agent_jobs');
 const { resolvePair } = loadShared('pair');
 const statusBar = require('./status_bar');
 
@@ -40,16 +42,48 @@ const KEIL_TOOLS = [
   },
   {
     name: 'zkz_build',
-    description: '按当前机型增量编译，返回 JSON：成败、当前输入是否变化、结构化诊断、新增/原有/消失项、产物和下次建议。输入和产物未变化时直接复用上次成功结果并返回 skipped=up-to-date；force=true 可强制调用 Keil。不烧录。',
+    description: '按当前机型增量编译，返回 JSON：成败、当前输入是否变化、结构化诊断、新增/原有/消失项、产物和下次建议。background=true 时立即返回 jobId。输入和产物未变化时直接复用上次成功结果并返回 skipped=up-to-date；force=true 可强制调用 Keil。不烧录。',
     inputSchema: { type: 'object', properties: {
       timeoutMs: { type: 'integer', minimum: 1000, maximum: 3600000 },
-      force: { type: 'boolean', description: '源码、配置和产物未变化时仍实际调用 Keil 编译' }
+      force: { type: 'boolean', description: '源码、配置和产物未变化时仍实际调用 Keil 编译' },
+      background: { type: 'boolean', description: 'true 时立即返回 jobId，用 zkz_job_status 查询进度和结果' }
     } }
   },
   {
     name: 'zkz_rebuild',
-    description: '按当前机型重新编译，返回与增量构建相同的结构化结果。构建超时会终止并返回结果。不烧录。',
-    inputSchema: { type: 'object', properties: { timeoutMs: { type: 'integer', minimum: 1000, maximum: 3600000 } } }
+    description: '按当前机型重新编译，返回与增量构建相同的结构化结果。background=true 时立即返回 jobId。构建超时会终止并返回结果。不烧录。',
+    inputSchema: { type: 'object', properties: {
+      timeoutMs: { type: 'integer', minimum: 1000, maximum: 3600000 },
+      background: { type: 'boolean', description: 'true 时立即返回 jobId，用 zkz_job_status 查询进度和结果' }
+    } }
+  },
+  {
+    name: 'zkz_build_plan',
+    description: '只读分析相对上次构建的变化文件，映射源文件和头文件影响的翻译单元，返回是否需要构建、估算耗时、置信度和后续动作。',
+    inputSchema: { type: 'object', properties: {
+      maxHeaders: { type: 'integer', minimum: 1, maximum: 16, description: '最多分析多少个变化头文件，默认 6' }
+    } },
+    annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true }
+  },
+  {
+    name: 'zkz_job_status',
+    description: '查询 Keil 后台构建任务状态，完成时返回构建结果。',
+    inputSchema: { type: 'object', properties: {
+      jobId: { type: 'string', description: 'zkz_build 或 zkz_rebuild 使用 background=true 返回的任务号' }
+    }, required: ['jobId'] },
+    annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true }
+  },
+  {
+    name: 'zkz_job_cancel',
+    description: '请求取消一个后台任务，返回当前任务状态。',
+    inputSchema: { type: 'object', properties: { jobId: { type: 'string' } }, required: ['jobId'] },
+    annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true }
+  },
+  {
+    name: 'zkz_job_list',
+    description: '列出当前工程最近的后台任务，包括 code 和 Keil 任务。',
+    inputSchema: { type: 'object', properties: { limit: { type: 'integer', minimum: 1, maximum: 100 } } },
+    annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true }
   },
   {
     name: 'zkz_flash',
@@ -168,7 +202,13 @@ async function switchToFlavor(args) {
 }
 
 /** 编译或重建并返回持久化结果、输入变化、诊断增量和产物；超时或锁冲突也返回 JSON。 */
-async function runAgentBuildResult(action, args) {
+async function runAgentBuildResult(action, args, onProgress, control) {
+  const reportProgress = (progress) => {
+    if (typeof onProgress !== 'function') return;
+    try { onProgress(progress); } catch (_) { /* 进度回调失败不影响构建 */ }
+  };
+  reportProgress({ phase: 'checking', action: action });
+  if (control) control.throwIfCancelled();
   const lines = [];
   let code = null;
   let failure = null;
@@ -180,6 +220,7 @@ async function runAgentBuildResult(action, args) {
   const pre = initialState.buildPreflight(initialPair.root, initialLayout, initialNative);
   const skipReason = initialState.reuseBuildReason(action, args, pre, operationBusy(initialPair.root));
   if (skipReason) {
+    reportProgress({ phase: 'checking', fastPath: true, skipped: skipReason });
     const saved = pre.state;
     const result = saved.result;
     return {
@@ -198,9 +239,23 @@ async function runAgentBuildResult(action, args) {
     };
   }
   try {
+    const token = control ? {
+      get isCancellationRequested() { return control.isCancelRequested(); },
+      onCancellationRequested(listener) { return control.onCancel(listener); }
+    } : {
+      isCancellationRequested: false, onCancellationRequested() { return { dispose() { } }; }
+    };
     code = await require('./keil').runKeilAction(action, {
-      log: (msg) => { if (msg) lines.push(String(msg)); },
-      token: { isCancellationRequested: false, onCancellationRequested() { return { dispose() { } }; } },
+      log: (msg) => {
+        if (!msg) return;
+        const text = String(msg);
+        lines.push(text);
+        let phase = '';
+        if (/同步编烧树|native:/i.test(text)) phase = 'syncing';
+        else if (/重新编译|编译|链接|生成|Building|Linking/i.test(text)) phase = action === 'rebuild' ? 'rebuilding' : 'compiling';
+        if (phase) reportProgress({ phase: phase, lastMessage: text.slice(0, 200) });
+      },
+      token: token,
       cancel() { }, progress: null,
       timeoutMs: args && args.timeoutMs
     });
@@ -260,12 +315,213 @@ async function runAgentFlash(args) {
   }
 }
 
+/** 把公共命令返回结果转换成对象，失败时返回 null。扩展宿主和测试线程调用。 */
+function objectValue(value) {
+  if (value && typeof value === 'object') return value;
+  try {
+    const parsed = JSON.parse(String(value || ''));
+    return parsed && typeof parsed === 'object' ? parsed : null;
+  } catch (_) { return null; }
+}
+
+/** 计算数字数组的中位数，空数组返回 0。扩展宿主和测试线程调用。 */
+function median(values) {
+  const list = (values || []).filter((item) => Number.isFinite(item)).sort((a, b) => a - b);
+  if (!list.length) return 0;
+  const mid = Math.floor(list.length / 2);
+  return list.length % 2 ? list[mid] : (list[mid - 1] + list[mid]) / 2;
+}
+
+/** 估算构建所需翻译单元、耗时和置信度，返回构建计划 JSON。扩展宿主调用。 */
+async function buildPlanTool(args) {
+  const pair = resolvePair();
+  const root = pair.root;
+  const layout = require('./keil_layout').resolveKeilLayout(root);
+  const state = require('./build_state');
+  const nativeOn = loadShared('native_installed').isNativeInstalled(root);
+  const pre = state.buildPreflight(root, layout, nativeOn);
+  const busy = operationBusy(root);
+  const changes = Array.isArray(pre.inputChanges) ? pre.inputChanges : [];
+  const groups = { sources: [], headers: [], configs: [], other: [] };
+  for (const item of changes) {
+    const rel = String(item && item.file || '').replace(/\\/g, '/');
+    if (!rel) continue;
+    const entry = { file: rel, change: item.change || '' };
+    if (/\.(c|cc|cpp|cxx)$/i.test(rel)) groups.sources.push(entry);
+    else if (/\.(h|hh|hpp|hxx)$/i.test(rel)) groups.headers.push(entry);
+    else if (/(^|\/)(\.clangd|settings\.jsonc)$/i.test(rel) || /\.(uvproj|uvprojx|uvoptx)$/i.test(rel)) groups.configs.push(entry);
+    else groups.other.push(entry);
+  }
+  const maxHeaders = Math.max(1, Math.min(16, Number(args && args.maxHeaders) || 6));
+  const affected = new Set(groups.sources.map((item) => item.file));
+  const modules = new Set();
+  const headerImpacts = [];
+  for (const header of groups.headers.slice(0, maxHeaders)) {
+    let result = null;
+    try {
+      result = objectValue(await vscode.commands.executeCommand('zkz-code.agentImpact', {
+        file: path.join(root, header.file), checkDiagnostics: false, maxTranslationUnits: 256
+      }));
+    } catch (e) {
+      result = { available: false, error: String(e && e.message ? e.message : e) };
+    }
+    if (!result || result.available === false || result.state !== 'discovery-only') {
+      headerImpacts.push({ file: header.file, available: false, error: result && result.error || '影响面发现失败' });
+      continue;
+    }
+    const units = result.followup && result.followup.nextArgs
+      ? result.followup.nextArgs.translationUnits || []
+      : (result.units || []).map((item) => item.file);
+    for (const unit of units) affected.add(String(unit).replace(/\\/g, '/'));
+    const discovered = result.coverage && result.coverage.selection && result.coverage.selection.discoveredByModule || {};
+    for (const module of Object.keys(discovered)) modules.add(module);
+    headerImpacts.push({
+      file: header.file, available: true, affectedUnits: units.length,
+      complete: !!(result.coverage && result.coverage.complete),
+      unresolved: (result.coverage && result.coverage.discovery && result.coverage.discovery.unresolved || [])
+        .map((item) => item.include)
+    });
+  }
+  for (const unit of affected) {
+    const parts = unit.split('/');
+    if (parts.length > 1 && (parts[0] === 'core' || parts[0] === 'application' || parts[0] === 'driver')) {
+      modules.add(parts[0] + '/' + parts[1]);
+    } else if (parts[0]) modules.add(parts[0]);
+  }
+  const required = !pre.fresh || !pre.artifacts.hex.exists;
+  const reasons = pre.reasons.slice();
+  if (groups.sources.length) reasons.push('source-changed');
+  if (groups.headers.length) reasons.push('header-changed');
+  if (groups.configs.length) reasons.push('config-changed');
+  const fullRebuildRisk = groups.configs.length > 0 || pre.reasons.includes('project-changed')
+    || groups.headers.some((item) => /(^|\/)yt_version\.h$/i.test(item.file));
+  const history = state.readBuildHistory(root);
+  const samples = history.filter((item) => item && item.success && item.action === 'build'
+    && item.durationMs > 0 && (item.compiledCount > 0 || item.inputChangedCount > 0)).slice(-5);
+  const perUnit = samples.map((item) => item.durationMs / Math.max(1, item.compiledCount || item.inputChangedCount || 1));
+  let estimatedMs = null;
+  let minMs = null;
+  let maxMs = null;
+  let confidence = 'unknown';
+  let basis = 'no-history';
+  if (!required) {
+    estimatedMs = 0;
+    minMs = 0;
+    maxMs = 0;
+    confidence = 'high';
+    basis = 'up-to-date';
+  } else if (perUnit.length) {
+    const units = Math.max(1, affected.size || changes.length);
+    const scaled = perUnit.map((item) => Math.min(600000, Math.max(1000, item * units)));
+    estimatedMs = Math.round(median(scaled));
+    minMs = Math.round(Math.min.apply(null, scaled));
+    maxMs = Math.round(Math.max.apply(null, scaled));
+    confidence = fullRebuildRisk || headerImpacts.some((item) => !item.available)
+      ? 'rough' : (samples.length >= 3 ? 'high' : 'estimated');
+    basis = 'history-duration-per-compiled-unit';
+  } else if (pre.state && pre.state.durationMs) {
+    estimatedMs = pre.state.durationMs;
+    minMs = Math.round(estimatedMs * 0.7);
+    maxMs = Math.round(estimatedMs * 1.5);
+    confidence = 'rough';
+    basis = 'last-build-duration';
+  }
+  const nextActions = required ? [{ tool: 'zkz_build', args: {}, reason: '当前输入或产物需要更新' }] : [];
+  return {
+    schema: 1,
+    readOnly: true,
+    root: root,
+    flavor: layout.flavor,
+    target: layout.defaultTarget,
+    busy: busy,
+    required: required,
+    canFastSkip: !required,
+    reasons: Array.from(new Set(reasons)),
+    changes: {
+      total: changes.length,
+      truncated: !!pre.inputChangesTruncated,
+      sources: groups.sources,
+      headers: groups.headers,
+      configs: groups.configs,
+      other: groups.other,
+      headersScanned: Math.min(groups.headers.length, maxHeaders),
+      headersOmitted: Math.max(0, groups.headers.length - maxHeaders)
+    },
+    impact: {
+      affectedUnits: affected.size,
+      modules: Array.from(modules).sort(),
+      headers: headerImpacts,
+      impactIncomplete: headerImpacts.some((item) => !item.available || !item.complete),
+      fullRebuildRisk: fullRebuildRisk
+    },
+    estimate: { ms: estimatedMs, minMs: minMs, maxMs: maxMs, confidence: confidence, basis: basis, samples: samples.length },
+    history: { count: history.length, recent: history.slice(-5) },
+    nextActions: nextActions
+  };
+}
+
+/** 启动 Keil 后台构建或重建任务并立即返回任务号。扩展宿主调用。 */
+function startBuildJob(action, args) {
+  const input = Object.assign({}, args || {});
+  delete input.background;
+  const root = resolvePair().root;
+  return jobs.startJob(action, async (progress, control) => {
+    progress({ phase: 'checking', action: action });
+    control.throwIfCancelled();
+    const result = await runAgentBuildResult(action, input, progress, control);
+    if (control.isCancelRequested() && !result.success) {
+      const error = new Error('任务已取消');
+      error.code = 'ZKZ_JOB_CANCELLED';
+      throw error;
+    }
+    return result;
+  }, { root: root, extension: 'zkz-keil' });
+}
+
+/** 查询 Keil 后台构建任务状态。扩展宿主调用。 */
+function jobStatusTool(args) {
+  const id = args && args.jobId != null ? String(args.jobId) : '';
+  if (!id) throw new Error('缺少 jobId');
+  return jobs.jobStatus(resolvePair().root, id) || { schema: 1, jobId: id, status: 'missing' };
+}
+
+/** 请求取消 Keil 后台任务。扩展宿主调用。 */
+function jobCancelTool(args) {
+  const id = args && args.jobId != null ? String(args.jobId) : '';
+  if (!id) throw new Error('缺少 jobId');
+  return jobs.cancelJob(resolvePair().root, id) || { schema: 1, jobId: id, status: 'missing' };
+}
+
+/** 列出当前工程后台任务，包括 code 和 Keil 任务。扩展宿主调用。 */
+function jobListTool(args) {
+  return { schema: 1, jobs: jobs.listJobs(resolvePair().root, args && args.limit) };
+}
+
+/** 返回上次 Keil 构建保存的诊断，不触发构建。扩展宿主和测试线程调用。 */
+function agentBuildDiagnostics() {
+  const root = resolvePair().root;
+  const state = require('./build_state').readBuildState(root);
+  const result = state && state.result || {};
+  return {
+    schema: 1, readOnly: true, root: root,
+    status: state && state.status || 'missing',
+    action: state && state.action || '',
+    finishedAt: state && state.finishedAt || null,
+    verified: !!result.verified,
+    diagnostics: Array.isArray(result.diagnostics) ? result.diagnostics : []
+  };
+}
+
 // 执行本扩展 MCP 上的工具。返回给代理的文本。扩展宿主调用。
 async function invokeAgentTool(name, args) {
   if (name === 'zkz_keil_status') return keilStatusText(args);
   if (name === 'zkz_switch_flavor') return switchToFlavor(args);
-  if (name === 'zkz_build') return JSON.stringify(await runAgentBuildResult('build', args));
-  if (name === 'zkz_rebuild') return JSON.stringify(await runAgentBuildResult('rebuild', args));
+  if (name === 'zkz_build') return JSON.stringify(args && args.background ? startBuildJob('build', args) : await runAgentBuildResult('build', args));
+  if (name === 'zkz_rebuild') return JSON.stringify(args && args.background ? startBuildJob('rebuild', args) : await runAgentBuildResult('rebuild', args));
+  if (name === 'zkz_build_plan') return JSON.stringify(await buildPlanTool(args));
+  if (name === 'zkz_job_status') return JSON.stringify(jobStatusTool(args));
+  if (name === 'zkz_job_cancel') return JSON.stringify(jobCancelTool(args));
+  if (name === 'zkz_job_list') return JSON.stringify(jobListTool(args));
   if (name === 'zkz_flash') return JSON.stringify(await runAgentFlash(args));
   throw new Error('未知工具 ' + name);
 }
@@ -276,6 +532,9 @@ function activate(context) {
   context.subscriptions.push(vscode.workspace.onDidChangeWorkspaceFolders(ensureSettings));
   context.subscriptions.push(vscode.commands.registerCommand('zkz-keil.agentStatus', async (args) => {
     return JSON.parse(await keilStatusText(args || {}));
+  }));
+  context.subscriptions.push(vscode.commands.registerCommand('zkz-keil.agentDiagnostics', () => {
+    return agentBuildDiagnostics();
   }));
   require('./keil').activate(context);
   require('./keil_tasks').activate(context);
@@ -290,4 +549,7 @@ function deactivate() {
   void vscode.commands.executeCommand('setContext', 'zkzKeil.paired', false);
 }
 
-module.exports = { activate, deactivate, runAgentBuildResult, keilStatusText };
+module.exports = {
+  activate, deactivate, runAgentBuildResult, keilStatusText,
+  buildPlanTool, startBuildJob, jobStatusTool, jobCancelTool, jobListTool, agentBuildDiagnostics
+};

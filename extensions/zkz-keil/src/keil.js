@@ -480,7 +480,7 @@ async function runBuild(pair, mode, token, emit, cancel, options) {
     if (finalized) return;
     finalized = true;
     const finishedAt = new Date().toISOString();
-    buildState.writeBuildState(pair.root, {
+    const state = {
       version: 1, updatedAt: finishedAt, status: timedOut ? 'timeout' : 'error', action: mode,
       flavor: initialLayout.flavor, target: initialLayout.defaultTarget,
       projectFile: initialLayout.projectFile, nativeOn: nativeOn,
@@ -489,7 +489,9 @@ async function runBuild(pair, mode, token, emit, cancel, options) {
       error: String(error && error.message ? error.message : error),
       result: { exitCode: timedOut ? 124 : 1, diagnostics: [], summary: { errors: timedOut ? 1 : 0, warnings: 0 } },
       artifacts: null
-    });
+    };
+    buildState.writeBuildState(pair.root, state);
+    buildState.recordBuildHistory(pair.root, state);
   };
   buildState.writeBuildState(pair.root, {
     version: 1, updatedAt: startedAt, status: 'running', action: mode,
@@ -542,7 +544,9 @@ async function runBuild(pair, mode, token, emit, cancel, options) {
         layout: trueLayout, flavor: trueLayout.flavor, target: trueLayout.defaultTarget, nativeOn: nativeOn
       });
       const inputCompare = buildState.compareSnapshots(before, after);
-      const diagnostics = parseBuildDiagnostics(readBuildLog(logFile, layout.projectDir), layout.projectDir);
+      const logText = readBuildLog(logFile, layout.projectDir);
+      const diagnostics = parseBuildDiagnostics(logText, layout.projectDir);
+      const activity = buildState.summarizeBuildActivity(logText);
       const delta = buildState.compareDiagnostics(baseline, diagnostics);
       const artifacts = buildState.artifactSnapshot(pair.root, trueLayout);
       const status = exitCode ? 'failed' : (inputCompare.same ? 'success' : 'inputs-changed');
@@ -557,12 +561,14 @@ async function runBuild(pair, mode, token, emit, cancel, options) {
         result: {
           exitCode: exitCode, diagnostics: diagnostics, summary: counts,
           deltaSummary: delta.summary, delta: delta, verified: inputCompare.same,
-          inputChanges: inputCompare.changedFiles.slice(0, 100), inputReasons: inputCompare.reasons
+          inputChanges: inputCompare.changedFiles.slice(0, 100), inputReasons: inputCompare.reasons,
+          activity: activity
         },
         artifacts: artifacts,
         recommendedAction: buildRecommendation(mode, status, diagnostics)
       };
       buildState.writeBuildState(pair.root, state);
+      buildState.recordBuildHistory(pair.root, state);
       finalized = true;
       emit(' 构建输入: ' + (inputCompare.same ? '未变化' : ('已变化 ' + inputCompare.changedFiles.length + ' 项')));
       emit(' 诊断增量: 新增 ' + delta.summary.new + '，原有 ' + delta.summary.preexisting + '，消失 ' + delta.summary.resolved);

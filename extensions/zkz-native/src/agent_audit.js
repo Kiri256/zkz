@@ -443,6 +443,50 @@ function changedFiles(repoRoot) {
   return { available: true, files: files, sourceFiles: sourceFiles, error: null };
 }
 
+/** 把 Git 改动记录分成源文件、头文件、yt_version 和其他文件。扩展宿主和测试线程调用。 */
+function classifyChangedFiles(files) {
+  const out = { sources: [], headers: [], ytVersion: [], other: [] };
+  for (const item of files || []) {
+    const rel = slashRel(item && item.path || '');
+    if (!rel) continue;
+    const entry = { path: rel, status: item.status || '' };
+    if (/(^|\/)yt_version\.h$/i.test(rel)) out.ytVersion.push(entry);
+    else if (/\.(c|cc|cpp|cxx)$/i.test(rel)) out.sources.push(entry);
+    else if (/\.(h|hh|hpp|hxx)$/i.test(rel)) out.headers.push(entry);
+    else out.other.push(entry);
+  }
+  return out;
+}
+
+/** 比较 yt_version.h 与 Git HEAD 的宏定义，返回新旧值发生变化的宏。扩展宿主和测试线程调用。 */
+function changedMacroDefines(repoRoot, relPath) {
+  const root = path.resolve(repoRoot);
+  const rel = slashRel(relPath || 'core/core_common/yt_version.h');
+  const result = git(root, ['diff', 'HEAD', '--unified=0', '--', rel], { allowFail: true });
+  if (!result || result.status !== 0) return [];
+  const oldValues = new Map();
+  const newValues = new Map();
+  for (const line of String(result.stdout || '').split(/\r?\n/)) {
+    if (/^(---|\+\+\+)/.test(line)) continue;
+    const add = line.startsWith('+');
+    const remove = line.startsWith('-');
+    if (!add && !remove) continue;
+    const body = line.slice(1);
+    const match = body.match(/^\s*#\s*define\s+([A-Za-z_]\w*)(?:\s+(.*))?$/);
+    if (!match) continue;
+    const value = String(match[2] || '').replace(/\/\/.*$/, '').trim();
+    (add ? newValues : oldValues).set(match[1], value);
+  }
+  const names = new Set(Array.from(oldValues.keys()).concat(Array.from(newValues.keys())));
+  const out = [];
+  for (const name of Array.from(names).sort()) {
+    const oldValue = oldValues.has(name) ? oldValues.get(name) : null;
+    const newValue = newValues.has(name) ? newValues.get(name) : null;
+    if (oldValue !== newValue) out.push({ macro: name, oldValue: oldValue, newValue: newValue });
+  }
+  return out;
+}
+
 /** 合并 Git、native 安全、code 上下文和 Keil 状态，生成一次改动前预检结果。扩展宿主和测试线程调用。 */
 function preflightView(repoRoot, changed, nativeCheck, code, keil) {
   const root = path.resolve(repoRoot);
@@ -520,6 +564,59 @@ function preflightView(repoRoot, changed, nativeCheck, code, keil) {
   return result;
 }
 
+/** 取诊断消息首行，返回用于聚合比较的文本。扩展宿主和测试线程调用。 */
+function diagnosticFirstLine(value) {
+  return String(value == null ? '' : value).split(/\r?\n/)[0].trim();
+}
+
+/** 把不同扩展返回的诊断合并去重，保留多来源并按文件和行排序。扩展宿主和测试线程调用。 */
+function mergeDiagnostics(repoRoot, groups) {
+  const root = path.resolve(repoRoot);
+  const severityRank = { error: 4, warning: 3, information: 2, hint: 1, unknown: 0 };
+  const byKey = new Map();
+  const bySource = {};
+  let duplicatesRemoved = 0;
+  for (const group of groups || []) {
+    const source = String(group && group.source || 'unknown');
+    bySource[source] = (bySource[source] || 0) + (group && Array.isArray(group.diagnostics) ? group.diagnostics.length : 0);
+    for (const raw of group && group.diagnostics || []) {
+      if (!raw) continue;
+      const abs = path.isAbsolute(String(raw.file || '')) ? path.resolve(String(raw.file)) : path.resolve(root, String(raw.file || ''));
+      const rel = slashRel(path.relative(root, abs));
+      const severity = ['error', 'warning', 'information', 'hint'].includes(raw.severity) ? raw.severity : 'unknown';
+      const message = diagnosticFirstLine(raw.message);
+      const item = {
+        file: rel || slashRel(raw.file), line: Number(raw.line) || 0, column: Number(raw.column) || 0,
+        severity: severity, code: raw.code == null ? null : String(raw.code), message: message,
+        sources: [source], phases: raw.phase ? [String(raw.phase)] : []
+      };
+      const key = [item.file.toLowerCase(), item.line, item.code || '', message.toLowerCase().replace(/\s+/g, ' ')].join('|');
+      if (!byKey.has(key)) {
+        byKey.set(key, item);
+        continue;
+      }
+      duplicatesRemoved += 1;
+      const old = byKey.get(key);
+      if ((severityRank[item.severity] || 0) > (severityRank[old.severity] || 0)) {
+        old.severity = item.severity;
+        old.code = item.code || old.code;
+      }
+      if (item.column && !old.column) old.column = item.column;
+      for (const value of item.sources) if (!old.sources.includes(value)) old.sources.push(value);
+      for (const value of item.phases) if (!old.phases.includes(value)) old.phases.push(value);
+    }
+  }
+  const items = Array.from(byKey.values()).sort((a, b) => a.file.localeCompare(b.file)
+    || a.line - b.line || (severityRank[b.severity] || 0) - (severityRank[a.severity] || 0));
+  const summary = { errors: 0, warnings: 0, information: 0, hints: 0, unknown: 0 };
+  for (const item of items) {
+    const key = item.severity === 'error' ? 'errors' : item.severity === 'warning' ? 'warnings'
+      : item.severity === 'information' ? 'information' : item.severity === 'hint' ? 'hints' : 'unknown';
+    summary[key] += 1;
+  }
+  return { diagnostics: items, summary: summary, bySource: bySource, duplicatesRemoved: duplicatesRemoved };
+}
+
 module.exports = {
   nativeStatus,
   fileStatus,
@@ -527,7 +624,10 @@ module.exports = {
   syncStatus,
   recoveryStatus,
   changedFiles,
+  classifyChangedFiles,
+  changedMacroDefines,
   preflightView,
+  mergeDiagnostics,
   gitLocks,
   simulateManaged,
   resolveFile

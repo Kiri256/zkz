@@ -683,6 +683,19 @@ test('build state detects source and artifact changes and keeps diagnostics delt
     const delta = state.compareDiagnostics(old, now);
     assert.strictEqual(delta.summary.new, 1);
     assert.strictEqual(delta.summary.preexisting, 1);
+    state.recordBuildHistory(root, {
+      action: 'build', status: 'success', startedAt: '2026-12-19T01:00:00Z', finishedAt: '2026-12-19T01:00:02Z',
+      durationMs: 2000, flavor: 'f429', target: 'Flash',
+      result: { verified: true, inputChanges: [source], summary: { errors: 0, warnings: 1 },
+        activity: state.summarizeBuildActivity('compiling main.c...\nassembling startup.s...\nlinking...') }
+    });
+    const history = state.readBuildHistory(root);
+    assert.strictEqual(history.length, 1);
+    assert.strictEqual(history[0].durationMs, 2000);
+    assert.strictEqual(history[0].inputChangedCount, 1);
+    assert.strictEqual(history[0].compiledCount, 1);
+    assert.strictEqual(history[0].assembledCount, 1);
+    assert.strictEqual(history[0].linked, true);
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }
@@ -926,6 +939,10 @@ test('each extension registers its own mcp name', () => {
   assert.ok(keil.indexOf("name: 'zkz-keil'") >= 0);
   assert.ok(keil.indexOf("name: 'zkz_flash'") >= 0);
   assert.ok(keil.indexOf("name: 'zkz_switch_flavor'") >= 0);
+  assert.ok(keil.indexOf("name: 'zkz_build_plan'") >= 0);
+  assert.ok(keil.indexOf("name: 'zkz_job_status'") >= 0);
+  assert.ok(keil.indexOf("background: { type: 'boolean'") >= 0);
+  assert.ok(keil.indexOf("loadShared('agent_jobs')") >= 0);
   assert.ok(native.indexOf("name: 'zkz_refresh_encoding_table'") >= 0);
   assert.ok(code.indexOf("name: 'zkz-code'") >= 0);
   assert.ok(keil.indexOf('syncKeilTree') < 0);
@@ -935,7 +952,8 @@ test('each extension registers its own mcp name', () => {
   assert.ok(native.indexOf("'zkz-code.agentContext'") >= 0);
   assert.ok(code.indexOf('zkz-keil') < 0);
   assert.ok(code.indexOf('zkz-native') < 0);
-  assert.ok(keil.indexOf('zkz-code') < 0);
+  assert.ok(keil.indexOf("require('../../zkz-code") < 0);
+  assert.ok(keil.indexOf("'zkz-code.agentImpact'") >= 0);
   const status = keil.slice(keil.indexOf('async function keilStatusText'), keil.indexOf('function switchToFlavor'));
   assert.ok(status.indexOf("require('./keil_layout')") >= 0);
   assert.ok(status.indexOf("loadShared('keil_layout')") < 0);

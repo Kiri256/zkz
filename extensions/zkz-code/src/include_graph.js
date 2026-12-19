@@ -87,7 +87,10 @@ function cachedSource(file) {
   if (old && old.key === key) return old;
   let text = '';
   try { text = bufferToText(fs.readFileSync(file)); } catch (_) { return null; }
-  const item = { key: key, text: text, includes: scanIncludeDirectives(text), activeIncludes: new Map() };
+  const item = {
+    key: key, digest: crypto.createHash('sha1').update(text, 'utf8').digest('hex'),
+    text: text, includes: scanIncludeDirectives(text), activeIncludes: new Map()
+  };
   fileCache.set(file, item);
   return item;
 }
@@ -224,6 +227,7 @@ function affectedTranslationUnits(entries, targetFile, opts) {
   };
 
   const affected = [];
+  const unitInputs = new Map();
   const list = Array.isArray(entries) ? entries : [];
   for (let i = 0; i < list.length; i++) {
     const entry = list[i];
@@ -234,12 +238,55 @@ function affectedTranslationUnits(entries, targetFile, opts) {
     const macroKey = info && info.key ? String(info.key) : 'conservative';
     const dirs = includeDirs(entry.arguments);
     const dirsKey = dirs.map(normFile).join('|');
-    if (reaches(entry.file, dirsKey, dirs, macros, macroKey, new Set())) affected.push(path.resolve(entry.file));
+    if (reaches(entry.file, dirsKey, dirs, macros, macroKey, new Set())) {
+      affected.push(path.resolve(entry.file));
+      unitInputs.set(normFile(entry.file), {
+        dirsKey: dirsKey, dirs: dirs, macros: macros, macroKey: macroKey
+      });
+    }
   }
   const allMissing = Array.from(missing.values()).sort((a, b) => b.count - a.count || a.include.localeCompare(b.include));
   const unresolved = allMissing.filter((item) => item.blocking).map(unresolvedView);
   const ignored = allMissing.filter((item) => !item.blocking);
   const unique = Array.from(new Set(affected)).sort((a, b) => a.localeCompare(b));
+  const unitFingerprints = {};
+  if (opts && opts.collectDependencies && !truncated) {
+    for (const file of unique) {
+      const info = unitInputs.get(normFile(file));
+      if (!info) continue;
+      const stack = [file];
+      const visited = new Set();
+      const files = [];
+      const missingKeys = [];
+      let blocked = false;
+      while (stack.length) {
+        const current = stack.pop();
+        const normalized = normFile(current);
+        if (visited.has(normalized)) continue;
+        visited.add(normalized);
+        const edges = edgesOf(current, info.dirsKey, info.dirs, info.macros, info.macroKey);
+        const cached = fileCache.get(current);
+        files.push([normalized, cached ? cached.digest : 'missing']);
+        for (const miss of edges.unresolved) {
+          const parts = normalized.split(/[\\/]+/);
+          const external = SYSTEM_HEADERS.has(path.basename(miss.include).toLowerCase())
+            || parts.some((part) => libraryDirs.includes(part));
+          const blocking = !external && (miss.macro || miss.quoted
+            || path.basename(miss.include).toLowerCase() === path.basename(targetFile).toLowerCase());
+          if (blocking) blocked = true;
+          missingKeys.push([normalized, miss.line, miss.include, miss.macro ? 1 : 0]);
+        }
+        for (const child of edges.children) stack.push(child);
+      }
+      if (!blocked && files.length) {
+        files.sort((a, b) => a[0].localeCompare(b[0]));
+        missingKeys.sort();
+        unitFingerprints[normFile(file)] = crypto.createHash('sha1').update(JSON.stringify({
+          version: 1, dirs: info.dirsKey, macro: info.macroKey, files: files, missing: missingKeys
+        })).digest('hex');
+      }
+    }
+  }
   const fingerprint = truncated ? '' : crypto.createHash('sha1').update(JSON.stringify({
     files: Array.from(fileKeys.entries()).sort((a, b) => a[0].localeCompare(b[0])),
     exists: Array.from(existsCache.entries()).sort((a, b) => a[0].localeCompare(b[0]))
@@ -256,6 +303,7 @@ function affectedTranslationUnits(entries, targetFile, opts) {
       top: ignored.slice(0, 20).map((item) => ({ include: item.include, count: item.count }))
     },
     fingerprint: fingerprint,
+    unitFingerprints: unitFingerprints,
     complete: !truncated && unresolved.length === 0
   };
 }

@@ -4,15 +4,16 @@ const fs = require('fs');
 const path = require('path');
 const os = require('os');
 const crypto = require('crypto');
+const { spawnSync } = require('child_process');
 const vscode = require('vscode');
 const loadShared = require('./load_shared');
-const { resolveMacroRoot } = require('./macros');
+const { resolveMacroRoot, parseFullMacroTable, getYtVersionText } = require('./macros');
 const { buildCodeContext, readSource, compileCommandCovers } = require('./code_context');
 const { explainPreprocessor } = require('./preprocessor');
 const { requestCompileCommands } = require('./refresh_controller');
 const { runClangdCheck, runClangdChecks, runClangdNavigation } = require('./clangd_check');
 const { switchFlavor } = require('./flavor_switch');
-const { buildVariantContext, variantSignature } = require('./variant_context');
+const { buildVariantContext, variantSignature, compileInitialMacros } = require('./variant_context');
 const { listConfigurations, compileArguments, resolveTargetConfiguration } = require('./compile_commands');
 const { affectedTranslationUnits, normFile } = require('./include_graph');
 const {
@@ -30,15 +31,24 @@ const {
 const { loadRootMap, saveRootMap } = require('./agent_store');
 const { selectImpactUnits } = require('./impact_plan');
 const jobs = require('./agent_jobs');
+const { bufferToText } = require('./encoding');
+const { scanMacroImpact } = require('./macro_condition_scan');
+const {
+  parseDiffChangedLines,
+  functionsForChangedLines,
+  affectedFiles: symbolAffectedFiles
+} = require('./symbol_impact');
 
 const C_EXT_RE = /\.(c|cpp|cc|cxx)$/i;
 const C_LIKE_RE = /\.(c|cpp|cc|cxx|h|hpp|hh|hxx)$/i;
 const IMPACT_CACHE_LIMIT = 16;
 const IMPACT_BASELINE_LIMIT = 32;
 const CHECK_CPP_BASELINE_LIMIT = 128;
+const CLANGD_UNIT_CACHE_LIMIT = 512;
 const impactResultCacheByRoot = new Map();
 const impactBaselineByRoot = new Map();
 const checkCppBaselineByRoot = new Map();
+const clangdUnitCacheByRoot = new Map();
 const impactStoresLoaded = new Set();
 
 /** 返回指定工程的内存 Map，不存在时创建。扩展宿主调用。 */
@@ -68,6 +78,9 @@ function ensureImpactStores(root) {
   const cpp = rootMap(checkCppBaselineByRoot, key);
   for (const pair of loadRootMap(key, 'check-cpp-baseline.json')) cpp.set(pair[0], pair[1]);
   trimMap(cpp, CHECK_CPP_BASELINE_LIMIT);
+  const units = rootMap(clangdUnitCacheByRoot, key);
+  for (const pair of loadRootMap(key, 'clangd-unit-cache.json')) units.set(pair[0], pair[1]);
+  trimMap(units, CLANGD_UNIT_CACHE_LIMIT);
 }
 
 /** 把 clangd 命令绝对路径规范成平台统一形式，返回用于缓存键的设置副本。扩展宿主和测试线程调用。 */
@@ -430,10 +443,14 @@ async function verifyCppTool(args) {
       ignored: variant.ignored,
       clangd: { command: checked.command, state: checked.state, confirmed: !!checked.confirmed }
     };
-    return finishCppResult(settleVerification(
+    const settled = settleVerification(
       checked, source.digest, afterSource.digest,
       checkedSignature, afterSignature, common
-    ), args, root, file, settings);
+    );
+    const baselineInfo = settled.verified
+      ? await seedCppHeadBaseline(settled, args, root, file, settings, [entry])
+      : null;
+    return finishCppResult(settled, args, root, file, settings, { baselineInfo: baselineInfo });
   }
 
   let context = buildCodeContext(root);
@@ -536,10 +553,14 @@ async function verifyCppTool(args) {
     fileCoverage: coverage === null ? 'header' : 'direct',
     clangd: { command: checked.command, state: checked.state, confirmed: !!checked.confirmed }
   };
-  return finishCppResult(settleVerification(
+  const settled = settleVerification(
     checked, source.digest, afterSource.digest,
     checkedRevision, afterContext.revision, common
-  ), args, root, file, settings);
+  );
+  const baselineInfo = settled.verified
+    ? await seedCppHeadBaseline(settled, args, root, file, settings, null)
+    : null;
+  return finishCppResult(settled, args, root, file, settings, { baselineInfo: baselineInfo });
 }
 
 /** 汇总多组诊断数量。 */
@@ -610,6 +631,28 @@ function impactCacheKey(workspaceContext, file, targetDigest, beforeSignature, d
   })).digest('hex');
 }
 
+/** 生成单个翻译单元的 clangd 结果缓存键，返回依赖指纹、参数和工具版本的 SHA-1。扩展宿主调用。 */
+function clangdUnitCacheKey(file, unitFingerprint, entry, targetDigest, revision, settings) {
+  if (!unitFingerprint || !entry) return '';
+  const normalized = cacheClangdSettings(settings);
+  let binary = { path: normalized.command || '' };
+  try {
+    const st = fs.statSync(settings.command);
+    binary = { path: normalized.command, size: st.size, mtimeMs: st.mtimeMs };
+  } catch (_) { /* 使用路径即可 */ }
+  return crypto.createHash('sha1').update(JSON.stringify({
+    version: 1,
+    file: normFile(file),
+    dependencies: unitFingerprint,
+    arguments: entry.arguments,
+    directory: entry.directory,
+    targetDigest: targetDigest,
+    revision: revision,
+    clangd: normalized,
+    binary: binary
+  })).digest('hex');
+}
+
 /** 把稳定的影响面结果放入有限缓存并持久化到 .zkz/run。扩展宿主调用。 */
 function rememberImpactResult(root, key, result) {
   if (!key) return;
@@ -674,8 +717,55 @@ function checkCppBaselineKey(file, revision, settings) {
   })).digest('hex');
 }
 
+/** 从 VS Code 的 git.path 设置取 Git 命令，未配置时返回 git。扩展宿主调用。 */
+function configuredGit() {
+  try {
+    const value = vscode.workspace.getConfiguration('git').get('path', '');
+    return String(value || 'git').trim() || 'git';
+  } catch (_) { return 'git'; }
+}
+
+/** 读取文件在 Git HEAD 中的解码文本，失败或文件未跟踪时返回 null。扩展宿主调用。 */
+function headFileText(root, file) {
+  const rel = path.relative(path.resolve(root), path.resolve(file)).replace(/\\/g, '/');
+  if (!rel || rel.startsWith('../')) return null;
+  const run = spawnSync(configuredGit(), ['show', 'HEAD:' + rel], {
+    cwd: root, windowsHide: true, encoding: null, maxBuffer: 8 * 1024 * 1024
+  });
+  if (!run || run.status !== 0 || !run.stdout || !run.stdout.length) return null;
+  return bufferToText(run.stdout).replace(/^\uFEFF/, '');
+}
+
+/** 首次检查没有基线时用 Git HEAD 旧文本生成基线，返回来源和耗时或 null。扩展宿主调用。 */
+async function seedCppHeadBaseline(result, args, root, file, settings, compileCommands) {
+  ensureImpactStores(root);
+  const revision = result && (result.checkedRevision || result.revision) || '';
+  const key = checkCppBaselineKey(file, revision, settings);
+  const baseline = rootMap(checkCppBaselineByRoot, root);
+  if (!result || !result.verified || baseline.has(key) || (args && args.seedBaseline === false)) return null;
+  const started = Date.now();
+  const oldText = headFileText(root, file);
+  const current = readSource(file);
+  if (oldText == null || !current.exists || oldText === current.text) return null;
+  let checked;
+  try {
+    checked = await runClangdCheck({
+      root: root, file: file, text: oldText,
+      command: settings.command, clangdArgs: settings.args, fallbackFlags: settings.fallbackFlags,
+      compileCommands: compileCommands || null, timeoutMs: args && args.timeoutMs
+    });
+  } catch (_) { return null; }
+  if (!checked || !checked.confirmed) return null;
+  const cleaned = dedupeDiagnosticNotes(checked.diagnostics || []);
+  const entries = diagnosticEntriesFromList(cleaned, file, 'file');
+  baseline.set(key, entries);
+  trimMap(baseline, CHECK_CPP_BASELINE_LIMIT);
+  try { saveRootMap(root, 'check-cpp-baseline.json', baseline); } catch (_) { /* 基线写失败忽略 */ }
+  return { source: 'git-head', seedMs: Date.now() - started, diagnostics: entries.length };
+}
+
 /** 给 check_cpp 结果补充持久化基线增量，并按需只显示新增诊断。扩展宿主调用。 */
-function finishCppResult(result, args, root, file, settings) {
+function finishCppResult(result, args, root, file, settings, options) {
   ensureImpactStores(root);
   const baseline = rootMap(checkCppBaselineByRoot, root);
   const revision = result && (result.checkedRevision || result.revision) || '';
@@ -697,6 +787,9 @@ function finishCppResult(result, args, root, file, settings) {
     trimMap(baseline, CHECK_CPP_BASELINE_LIMIT);
     try { saveRootMap(root, 'check-cpp-baseline.json', baseline); } catch (_) { /* 基线写失败不影响本次结果 */ }
   }
+  const seed = options && options.baselineInfo;
+  viewed.baselineSource = seed ? seed.source : (previous ? 'saved' : 'none');
+  if (seed) viewed.baselineSeed = { source: seed.source, seedMs: seed.seedMs, diagnostics: seed.diagnostics };
   return viewed;
 }
 
@@ -722,6 +815,7 @@ async function checkImpactTool(args, onProgress) {
   const byFile = entryMap(config.built.entries);
   let units;
   let discovery;
+  let unitFingerprints = {};
   if (Array.isArray(args && args.translationUnits)) {
     units = args.translationUnits.map((item) => path.isAbsolute(String(item)) ? path.resolve(String(item)) : path.resolve(root, String(item)));
     discovery = { mode: 'explicit', complete: true, scannedFiles: units.length, unresolved: [], truncated: false };
@@ -729,10 +823,14 @@ async function checkImpactTool(args, onProgress) {
     units = [file];
     discovery = { mode: 'source', complete: true, scannedFiles: 1, unresolved: [], truncated: false };
   } else {
-    discovery = Object.assign({ mode: 'static-include-graph' }, affectedTranslationUnits(config.built.entries, file, {
+    const graph = affectedTranslationUnits(config.built.entries, file, {
       macrosForEntry: impactMacroResolver(root, config, opts),
-      libraryDirs: require('./lists').loadWorkspaceLists().libraryDirNames
-    }));
+      libraryDirs: require('./lists').loadWorkspaceLists().libraryDirNames,
+      collectDependencies: !discoverOnly
+    });
+    unitFingerprints = graph.unitFingerprints || {};
+    delete graph.unitFingerprints;
+    discovery = Object.assign({ mode: 'static-include-graph' }, graph);
     units = discovery.translationUnits;
   }
   const defaultMaxUnits = discoverOnly ? 256 : 64;
@@ -742,12 +840,8 @@ async function checkImpactTool(args, onProgress) {
   const selected = plan.selected;
   const selection = plan.selection;
   const truncated = uniqueUnits.length > maxUnits;
-  if (typeof onProgress === 'function') {
-    try {
-      onProgress({ phase: 'discovered', discoveredUnits: units.length, requestedUnits: uniqueUnits.length,
-        selectedUnits: selected.length, truncated: truncated });
-    } catch (_) { /* 进度回调失败不影响检查 */ }
-  }
+  reportImpactProgress(onProgress, { phase: 'discovered', discoveredUnits: units.length,
+    requestedUnits: uniqueUnits.length, selectedUnits: selected.length, truncated: truncated });
   const unchecked = [];
   const checkable = [];
   const sources = new Map();
@@ -803,9 +897,8 @@ async function checkImpactTool(args, onProgress) {
       clangd: null,
       cached: false
     };
-    if (typeof onProgress === 'function') {
-      try { onProgress({ phase: 'complete', requestedUnits: uniqueUnits.length, checkedUnits: 0, cached: false }); } catch (_) { /* ignore */ }
-    }
+    reportImpactProgress(onProgress, { phase: 'complete', requestedUnits: uniqueUnits.length,
+      checkedUnits: 0, cached: false });
     return finishImpactResult(raw, args, {
       root: root, file: file, config: config, settings: null,
       uniqueUnits: uniqueUnits, cached: false, canStoreBaseline: false
@@ -827,14 +920,27 @@ async function checkImpactTool(args, onProgress) {
     cache.delete(cacheKey);
     cache.set(cacheKey, hit);
     try { saveRootMap(root, 'impact-cache.json', cache); } catch (_) { /* 缓存热更新失败不影响命中 */ }
-    if (typeof onProgress === 'function') {
-      try { onProgress({ phase: 'complete', requestedUnits: uniqueUnits.length,
-        checkedUnits: hit.coverage && hit.coverage.checkedUnits || 0, cached: true }); } catch (_) { /* ignore */ }
-    }
+    reportImpactProgress(onProgress, { phase: 'complete', requestedUnits: uniqueUnits.length,
+      checkedUnits: hit.coverage && hit.coverage.checkedUnits || 0, cached: true });
     return finishImpactResult(hit, args, {
       root: root, file: file, config: config, settings: settings,
       uniqueUnits: uniqueUnits, cached: true, canStoreBaseline: true
     });
+  }
+  const unitCache = rootMap(clangdUnitCacheByRoot, root);
+  const unitCacheKeys = new Map();
+  const cachedUnitResults = [];
+  const pendingChecks = [];
+  for (const item of checkable) {
+    const fp = unitFingerprints[normFile(item.file)] || '';
+    const cacheItemKey = clangdUnitCacheKey(item.file, fp, item.entry, targetSource.digest,
+      workspaceContext.revision, settings);
+    if (cacheItemKey) unitCacheKeys.set(normFile(item.file), cacheItemKey);
+    if (cacheItemKey && unitCache.has(cacheItemKey)) {
+      cachedUnitResults.push(Object.assign({}, unitCache.get(cacheItemKey), { file: item.file }));
+    } else {
+      pendingChecks.push(item);
+    }
   }
   const timeoutMs = Math.min(120000, Math.max(1000, Number(args && args.timeoutMs) || 45000));
   const deadline = Date.now() + timeoutMs;
@@ -866,32 +972,43 @@ async function checkImpactTool(args, onProgress) {
           timeoutMs: remaining
         });
         headerChecks.push(headerCheck);
-        if (typeof onProgress === 'function') {
-          try {
-            onProgress({ phase: 'checking-header', headerVariantsDone: headerChecks.length,
-              headerVariantsTotal: Math.min(8, variants.length) });
-          } catch (_) { /* ignore */ }
-        }
+        reportImpactProgress(onProgress, { phase: 'checking-header', headerVariantsDone: headerChecks.length,
+          headerVariantsTotal: Math.min(8, variants.length) });
       }
     }
-    if (typeof onProgress === 'function') {
-      try {
-        onProgress({ phase: 'checking', checkedUnits: 0, totalUnits: checkable.length, receivedUnits: 0 });
-      } catch (_) { /* ignore */ }
+    reportImpactProgress(onProgress, { phase: 'checking', checkedUnits: cachedUnitResults.length,
+      totalUnits: checkable.length, receivedUnits: cachedUnitResults.length });
+    if (pendingChecks.length) {
+      const fresh = await runClangdChecks({
+        root: root, command: settings.command, clangdArgs: settings.args,
+        fallbackFlags: settings.fallbackFlags,
+        compileCommands: pendingChecks.map((item) => item.entry),
+        documents: pendingChecks.map((item) => ({ file: item.file, text: item.source.text })),
+        timeoutMs: Math.max(1000, deadline - Date.now()),
+        onProgress: typeof onProgress === 'function' ? (item) => {
+          reportImpactProgress(onProgress, { phase: 'checking',
+            checkedUnits: cachedUnitResults.length + item.received,
+            totalUnits: checkable.length,
+            receivedUnits: cachedUnitResults.length + item.received,
+            currentFile: item.file });
+        } : null
+      });
+      const results = cachedUnitResults.concat(fresh.results || []);
+      checked = {
+        state: fresh.state, command: fresh.command,
+        confirmed: !!fresh.confirmed && cachedUnitResults.every((item) => item.confirmed),
+        results: results
+      };
+    } else {
+      checked = {
+        state: cachedUnitResults.every((item) => item.confirmed) ? 'complete' : 'unconfirmed',
+        command: settings.command,
+        confirmed: cachedUnitResults.every((item) => item.confirmed),
+        results: cachedUnitResults
+      };
     }
-    checked = await runClangdChecks({
-      root: root, command: settings.command, clangdArgs: settings.args,
-      fallbackFlags: settings.fallbackFlags, compileCommands: entries,
-      documents: checkable.map((item) => ({ file: item.file, text: item.source.text })),
-      timeoutMs: Math.max(1000, deadline - Date.now()),
-      onProgress: typeof onProgress === 'function' ? (item) => {
-        try {
-          onProgress({ phase: 'checking', checkedUnits: item.received, totalUnits: item.total || checkable.length,
-            receivedUnits: item.received, currentFile: item.file });
-        } catch (_) { /* ignore */ }
-      } : null
-    });
   } catch (e) {
+    if (e && e.code === 'ZKZ_JOB_CANCELLED') throw e;
     return failedVerification('clangd-unavailable', String(e && e.message ? e.message : e), {
       configurationMode: 'virtual', writesWorkspace: false, configuration: configuration
     });
@@ -970,7 +1087,8 @@ async function checkImpactTool(args, onProgress) {
     coverage: {
       complete: coverageComplete, discovery: discovery, truncated: truncated,
       selection: selection,
-      requestedUnits: uniqueUnits.length, checkedUnits: checkable.length, unchecked: unchecked
+      requestedUnits: uniqueUnits.length, checkedUnits: checkable.length, unchecked: unchecked,
+      unitCache: { hits: cachedUnitResults.length, missed: pendingChecks.length }
     },
     diagnostics: total,
     units: unitResults,
@@ -982,30 +1100,69 @@ async function checkImpactTool(args, onProgress) {
   };
   const canStoreBaseline = stable && allConfirmed;
   if (cacheKey && canStoreBaseline) rememberImpactResult(root, cacheKey, raw);
-  if (typeof onProgress === 'function') {
-    try {
-      onProgress({ phase: 'complete', requestedUnits: uniqueUnits.length,
-        checkedUnits: checkable.length, cached: false });
-    } catch (_) { /* ignore */ }
+  if (canStoreBaseline && pendingChecks.length) {
+    let changed = false;
+    for (const item of pendingChecks) {
+      const key = unitCacheKeys.get(normFile(item.file));
+      const result = resultMap.get(normFile(item.file));
+      if (!key || !result || !result.confirmed) continue;
+      unitCache.set(key, Object.assign({}, result, { file: item.file }));
+      changed = true;
+    }
+    if (changed) {
+      trimMap(unitCache, CLANGD_UNIT_CACHE_LIMIT);
+      try { saveRootMap(root, 'clangd-unit-cache.json', unitCache); } catch (_) { /* 单元缓存写失败不影响结果 */ }
+    }
   }
+  reportImpactProgress(onProgress, { phase: 'complete', requestedUnits: uniqueUnits.length,
+    checkedUnits: checkable.length, cached: false });
   return finishImpactResult(raw, args, {
     root: root, file: file, config: config, settings: settings,
     uniqueUnits: uniqueUnits, cached: false, canStoreBaseline: canStoreBaseline
   });
 }
 
+/** 向后台任务报告影响面进度；取消错误继续抛出，其他进度回调错误忽略。扩展宿主调用。 */
+function reportImpactProgress(onProgress, progress) {
+  if (typeof onProgress !== 'function') return;
+  try { onProgress(progress); }
+  catch (e) {
+    if (e && e.code === 'ZKZ_JOB_CANCELLED') throw e;
+  }
+}
+
 /** 启动后台影响面检查并立即返回任务号。扩展宿主调用。 */
 function startImpactJob(args) {
   const input = Object.assign({}, args || {});
   delete input.background;
-  return jobs.startJob('impact', (progress) => checkImpactTool(input, progress));
+  const root = activeRoot();
+  return jobs.startJob('impact', async (progress, control) => {
+    const result = await checkImpactTool(input, (item) => {
+      control.throwIfCancelled();
+      progress(item);
+    });
+    control.throwIfCancelled();
+    return result;
+  }, { root: root, extension: 'zkz-code' });
 }
 
 /** 查询后台任务状态，完成时返回完整结果。扩展宿主调用。 */
 function jobStatusTool(args) {
   const id = args && args.jobId != null ? String(args.jobId) : '';
   if (!id) throw new Error('缺少 jobId');
-  return jobs.jobStatus(id) || { schema: 1, jobId: id, status: 'missing' };
+  return jobs.jobStatus(activeRoot(), id) || { schema: 1, jobId: id, status: 'missing' };
+}
+
+/** 请求取消后台任务，返回最新状态。扩展宿主调用。 */
+function jobCancelTool(args) {
+  const id = args && args.jobId != null ? String(args.jobId) : '';
+  if (!id) throw new Error('缺少 jobId');
+  return jobs.cancelJob(activeRoot(), id) || { schema: 1, jobId: id, status: 'missing' };
+}
+
+/** 列出当前工程后台任务。扩展宿主调用。 */
+function jobListTool(args) {
+  return { schema: 1, jobs: jobs.listJobs(activeRoot(), args && args.limit) };
 }
 
 /** 用 clangd 查询定义、引用、头文件链接和调用层次，返回结构化位置。扩展宿主调用。 */
@@ -1065,6 +1222,188 @@ async function symbolContextTool(args) {
   }
 }
 
+/** 运行只读 Git 命令并返回解码文本，失败返回空串。扩展宿主和测试线程调用。 */
+function runGitText(root, args) {
+  const run = spawnSync(configuredGit(), args, {
+    cwd: root, windowsHide: true, encoding: null, maxBuffer: 16 * 1024 * 1024
+  });
+  if (!run || run.status !== 0 || !run.stdout) return '';
+  return bufferToText(run.stdout);
+}
+
+/** 读取 Git 改动源文件及其当前文件改动行，返回文件列表和行号。扩展宿主调用。 */
+function gitChangedSourceLines(root, options) {
+  const opts = options || {};
+  const maxFiles = Math.max(1, Math.min(20, Number(opts.maxFiles) || 6));
+  const tracked = runGitText(root, ['diff', '--name-only', '--diff-filter=ACMRT', 'HEAD', '--'])
+    .split(/\r?\n/).map((item) => item.trim()).filter(Boolean);
+  const untrackedSet = new Set(runGitText(root, ['ls-files', '--others', '--exclude-standard'])
+    .split(/\r?\n/).map((item) => item.trim()).filter(Boolean));
+  const files = Array.from(new Set(tracked.concat(Array.from(untrackedSet))))
+    .filter((item) => C_LIKE_RE.test(item)).slice(0, maxFiles);
+  const out = [];
+  for (const rel of files) {
+    const abs = path.resolve(root, rel);
+    const source = readSource(abs);
+    if (!source.exists) continue;
+    const lineCount = source.text.split(/\r?\n/).length;
+    let lines = [];
+    if (untrackedSet.has(rel)) {
+      lines = Array.from({ length: Math.min(lineCount, 10000) }, (_, index) => index + 1);
+    } else {
+      const diff = runGitText(root, ['diff', '--unified=0', 'HEAD', '--', rel]);
+      lines = parseDiffChangedLines(diff, lineCount);
+    }
+    if (lines.length) out.push({ file: abs, relative: rel.replace(/\\/g, '/'), lines: lines });
+  }
+  return out;
+}
+
+/** 根据 Git 改动行定位变化函数，并用 clangd 查询引用、调用者和受影响文件。扩展宿主调用。 */
+async function symbolImpactTool(args) {
+  const root = activeRoot();
+  const opts = { flavor: args && args.flavor, target: args && args.target };
+  const maxFiles = Math.max(1, Math.min(20, Number(args && args.maxFiles) || 6));
+  const maxFunctions = Math.max(1, Math.min(32, Number(args && args.maxFunctions) || 8));
+  const changed = gitChangedSourceLines(root, { maxFiles: maxFiles });
+  const settings = clangdSettings(root);
+  const functions = [];
+  const errors = [];
+  let truncated = false;
+  for (const fileInfo of changed) {
+    let variant;
+    try { variant = buildVariantContext(root, fileInfo.file, opts); }
+    catch (e) { errors.push({ file: fileInfo.relative, error: String(e && e.message ? e.message : e) }); continue; }
+    const entry = variant.entry || {
+      file: fileInfo.file, directory: variant.mdk,
+      arguments: compileArguments(variant.targetFlags, variant.mdk)
+    };
+    let symbolsNav;
+    try {
+      symbolsNav = await runClangdNavigation({
+        root: root, file: fileInfo.file, text: readSource(fileInfo.file).text,
+        line: 1, column: 1, actions: ['symbols'], command: settings.command,
+        clangdArgs: settings.args, fallbackFlags: settings.fallbackFlags,
+        compileCommands: [entry], timeoutMs: args && args.timeoutMs
+      });
+    } catch (e) {
+      errors.push({ file: fileInfo.relative, error: String(e && e.message ? e.message : e) });
+      continue;
+    }
+    const matched = functionsForChangedLines(
+      symbolsNav.results && symbolsNav.results.symbols && symbolsNav.results.symbols.items || [],
+      fileInfo.lines
+    );
+    if (functions.length + matched.length > maxFunctions) truncated = true;
+    for (const item of matched.slice(0, Math.max(0, maxFunctions - functions.length))) {
+      try {
+        const nav = await runClangdNavigation({
+          root: root, file: fileInfo.file, text: readSource(fileInfo.file).text,
+          line: item.symbol.selectionLine || item.symbol.line,
+          column: item.symbol.selectionColumn || item.symbol.column,
+          actions: ['definition', 'references', 'callHierarchy'], command: settings.command,
+          clangdArgs: settings.args, fallbackFlags: settings.fallbackFlags,
+          compileCommands: [entry], timeoutMs: args && args.timeoutMs
+        });
+        const result = nav.results || {};
+        const references = (result.references && result.references.items || []).map((ref) => Object.assign({}, ref, {
+          file: displayRelative(root, ref.file)
+        }));
+        const hierarchy = result.callHierarchy || {};
+        const incoming = (hierarchy.incoming || []).map((call) => Object.assign({}, call, {
+          file: displayRelative(root, call.file)
+        }));
+        const outgoing = (hierarchy.outgoing || []).map((call) => Object.assign({}, call, {
+          file: displayRelative(root, call.file)
+        }));
+        functions.push({
+          file: fileInfo.relative, name: item.symbol.name, kind: item.symbol.kind,
+          line: item.symbol.line, column: item.symbol.column, changedLines: item.changedLines,
+          references: { count: references.length, items: references.slice(0, 100), truncated: references.length > 100 },
+          callers: { incoming: incoming.slice(0, 100), outgoing: outgoing.slice(0, 100) },
+          affectedFiles: symbolAffectedFiles(references, incoming, outgoing)
+        });
+      } catch (e) {
+        errors.push({ file: fileInfo.relative, function: item.symbol.name,
+          error: String(e && e.message ? e.message : e) });
+      }
+    }
+  }
+  const affected = new Set();
+  for (const fn of functions) for (const file of fn.affectedFiles) affected.add(file);
+  return {
+    schema: 1,
+    readOnly: true,
+    root: root,
+    changedFiles: changed.map((item) => ({ file: item.relative, changedLines: item.lines.length })),
+    functions: functions,
+    summary: {
+      changedFiles: changed.length,
+      functions: functions.length,
+      affectedFiles: affected.size,
+      errors: errors.length
+    },
+    affectedFiles: Array.from(affected).sort(),
+    truncated: truncated,
+    errors: errors
+  };
+}
+
+/** 把绝对路径转成工程内相对路径，返回展示用文本。扩展宿主调用。 */
+function displayRelative(root, file) {
+  const abs = path.resolve(String(file || ''));
+  const rel = path.relative(path.resolve(root), abs).replace(/\\/g, '/');
+  return rel && !rel.startsWith('../') ? rel : String(file || '').replace(/\\/g, '/');
+}
+
+/** 模拟修改一个 yt_version 宏，扫描条件分支变化并返回影响文件和行。扩展宿主调用。 */
+function macroImpactTool(args) {
+  const macro = String(args && args.macro != null ? args.macro : '').trim();
+  if (!/^[A-Za-z_]\w*$/.test(macro)) throw new Error('macro 必须是合法宏名');
+  if (!args || !Object.prototype.hasOwnProperty.call(args, 'value')) throw new Error('缺少 value 参数');
+  const value = String(args.value == null ? '' : args.value).trim();
+  const root = activeRoot();
+  const opts = { flavor: args.flavor, target: args.target };
+  const config = resolveTargetConfiguration(root, opts);
+  const entries = config.built && Array.isArray(config.built.entries) ? config.built.entries : [];
+  if (!entries.length) throw new Error('当前 Target 没有源文件');
+  const variant = buildVariantContext(root, entries[0].file, opts);
+  const initial = compileInitialMacros(config, variant.detail);
+  const ytFile = variant.table.filePath || '';
+  let oldMacros = Object.assign({}, variant.table.macros || {});
+  let newMacros = Object.assign({}, oldMacros);
+  let replaced = false;
+  if (ytFile) {
+    try {
+      const text = getYtVersionText(ytFile);
+      oldMacros = parseFullMacroTable(text, initial.macros || {}).macros || oldMacros;
+      const re = new RegExp('^(\\s*#\\s*define\\s+' + macro + ')(?:\\s+.*)?$', 'gm');
+      const nextText = text.replace(re, (line) => {
+        replaced = true;
+        return line.replace(/^(\s*#\s*define\s+[A-Za-z_]\w*)(?:\s+.*)?$/, '$1 ' + value);
+      });
+      if (replaced) newMacros = parseFullMacroTable(nextText, initial.macros || {}).macros || newMacros;
+    } catch (_) { /* 读不到 yt_version 时直接在当前宏表上模拟 */ }
+  }
+  if (!replaced) newMacros[macro] = value;
+  const lists = require('./lists').loadWorkspaceLists();
+  const scan = scanMacroImpact(root, oldMacros, newMacros, {
+    scanTops: lists.scanTops, libraryDirs: lists.libraryDirNames,
+    modules: args.modules, maxBranches: args.maxBranches
+  });
+  return Object.assign({
+    schema: 1,
+    readOnly: true,
+    macro: macro,
+    oldValue: Object.prototype.hasOwnProperty.call(oldMacros, macro) ? oldMacros[macro] : null,
+    newValue: value,
+    configuration: {
+      flavor: config.flavor, target: config.target, project: config.projectFile,
+      virtual: config.virtual, ytVersion: ytFile
+    }
+  }, scan);
+}
+
 /** 经共享队列刷新编译数据库并返回实际落盘配置。 */
 async function refreshCompileCommandsTool() {
   const root = activeRoot();
@@ -1100,7 +1439,11 @@ module.exports = {
   checkImpactTool,
   startImpactJob,
   jobStatusTool,
+  jobCancelTool,
+  jobListTool,
   symbolContextTool,
+  symbolImpactTool,
+  macroImpactTool,
   refreshCompileCommandsTool,
   switchFlavorTool,
   clangdSettings,

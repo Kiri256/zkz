@@ -818,6 +818,12 @@ test('include graph finds affected sources and reports unresolved includes', () 
     const graph = affectedTranslationUnits(entries, b);
     assert.deepStrictEqual(graph.translationUnits, [main]);
     assert.strictEqual(graph.unresolved.length, 0);
+    const withDeps = affectedTranslationUnits(entries, b, { collectDependencies: true });
+    const unitKey = process.platform === 'win32' ? path.resolve(main).toLowerCase() : path.resolve(main);
+    assert.ok(withDeps.unitFingerprints[unitKey]);
+    fs.writeFileSync(b, 'int from_b = 2;\n', 'utf8');
+    const changedDeps = affectedTranslationUnits(entries, b, { collectDependencies: true });
+    assert.notStrictEqual(changedDeps.unitFingerprints[unitKey], withDeps.unitFingerprints[unitKey]);
     const macroEntries = [{ file: other, directory: path.dirname(other), arguments: ['clang'] }];
     fs.writeFileSync(other, '#include HEADER\n', 'utf8');
     const incomplete = affectedTranslationUnits(macroEntries, b);
@@ -1046,6 +1052,55 @@ test('agent store persists maps atomically and agent jobs expose progress and re
     assert.strictEqual(done.status, 'complete');
     assert.deepStrictEqual(done.result, { ok: true });
     assert.strictEqual(jobs.jobStatus('missing'), null);
+    const waiting = jobs.startJob('cancel-test', (progress, control) => {
+      progress({ phase: 'waiting' });
+      return new Promise((resolve, reject) => {
+        control.onCancel(() => {
+          const error = new Error('cancelled');
+          error.code = 'ZKZ_JOB_CANCELLED';
+          reject(error);
+        });
+      });
+    }, { root: root, extension: 'test' });
+    assert.strictEqual(jobs.jobStatus(root, waiting.jobId).status, 'running');
+    assert.strictEqual(jobs.cancelJob(root, waiting.jobId).cancelRequested, true);
+    await new Promise((resolve) => setImmediate(resolve));
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.strictEqual(jobs.jobStatus(root, waiting.jobId).status, 'cancelled');
+    fs.mkdirSync(jobs.jobDir(root), { recursive: true });
+    fs.writeFileSync(jobs.jobFile(root, 'dead-job'), JSON.stringify({
+      id: 'dead-job', kind: 'test', status: 'running', ownerPid: 2147483000,
+      startMs: Date.now(), startedAt: new Date().toISOString(), updatedAt: new Date().toISOString()
+    }), 'utf8');
+    assert.strictEqual(jobs.jobStatus(root, 'dead-job').status, 'interrupted');
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('cache administration reports metrics and prunes old entries', () => {
+  const fs = require('fs');
+  const os = require('os');
+  const path = require('path');
+  const { saveRootMap } = require('../src/agent_store');
+  const admin = require('../src/cache_admin');
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'zkz-cache-admin-'));
+  try {
+    const impact = new Map();
+    for (let i = 0; i < 10; i++) impact.set('k' + i, { i: i });
+    saveRootMap(root, 'impact-cache.json', impact);
+    const units = new Map([['u1', {}], ['u2', {}], ['u3', {}]]);
+    saveRootMap(root, 'clangd-unit-cache.json', units);
+    admin.recordMetric(root, 'zkz_check_impact', { ms: 1000, bytes: 4000, cached: true });
+    admin.recordMetric(root, 'zkz_check_impact', { ms: 500, bytes: 2000, cached: false });
+    const status = admin.cacheStatus(root);
+    const impactStatus = status.caches.find((item) => item.name === 'impact-cache');
+    assert.strictEqual(impactStatus.entries, 10);
+    assert.strictEqual(status.metrics.tools.zkz_check_impact.calls, 2);
+    assert.strictEqual(status.metrics.tools.zkz_check_impact.hitRate, 0.5);
+    const pruned = admin.pruneCaches(root, { keep: 2, keepUnits: 2 });
+    assert.strictEqual(pruned.caches.find((item) => item.name === 'impact-cache').removed, 8);
+    assert.strictEqual(pruned.caches.find((item) => item.name === 'clangd-unit-cache').removed, 1);
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }
@@ -1071,6 +1126,47 @@ test('impact planning filters modules and distributes a limited selection across
   assert.strictEqual(filtered.selection.mode, 'module-filter');
   assert.strictEqual(filtered.candidates.length, 3);
   assert.ok(filtered.candidates.every((file) => /core_motion|driver/.test(plan.relativePath(root, file))));
+});
+
+test('macro impact finds branches whose active state changes', () => {
+  const fs = require('fs');
+  const os = require('os');
+  const path = require('path');
+  const { scanMacroImpact } = require('../src/macro_condition_scan');
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'zkz-macro-impact-'));
+  try {
+    fs.mkdirSync(path.join(root, 'core', 'core_motion'), { recursive: true });
+    fs.writeFileSync(path.join(root, 'core', 'core_motion', 'a.c'),
+      '#if MODE == 1\nint one;\n#else\nint two;\n#endif\n', 'utf8');
+    const result = scanMacroImpact(root, { MODE: '0' }, { MODE: '1' }, {
+      scanTops: ['core'], libraryDirs: [], maxBranches: 20
+    });
+    assert.deepStrictEqual(result.changedFiles, ['core/core_motion/a.c']);
+    assert.strictEqual(result.changedBranches.length, 2);
+    assert.ok(result.changedBranches.some((item) => item.oldState === 'inactive' && item.newState === 'active'));
+    assert.ok(result.changedBranches.some((item) => item.oldState === 'active' && item.newState === 'inactive'));
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('symbol impact maps diff lines to containing functions and affected files', () => {
+  const impact = require('../src/symbol_impact');
+  const lines = impact.parseDiffChangedLines('@@ -1,2 +1,3 @@\n+x\n@@ -8 +9,0 @@\n-y\n', 20);
+  assert.deepStrictEqual(lines, [1, 2, 3, 9]);
+  const symbols = [
+    { name: 'ns', kind: 3, line: 1, endLine: 30, children: [
+      { name: 'run', kind: 12, line: 2, endLine: 10, selectionLine: 2, selectionColumn: 1 },
+      { name: 'other', kind: 12, line: 12, endLine: 20, selectionLine: 12, selectionColumn: 1 }
+    ] }
+  ];
+  const matched = impact.functionsForChangedLines(symbols, [3, 9, 25]);
+  assert.strictEqual(matched.length, 1);
+  assert.strictEqual(matched[0].symbol.name, 'run');
+  assert.deepStrictEqual(matched[0].changedLines, [3, 9]);
+  assert.deepStrictEqual(impact.affectedFiles(
+    [{ file: 'a.c' }, { file: 'b.c' }], [{ file: 'a.c' }], [{ file: 'c.c' }]
+  ), ['a.c', 'b.c', 'c.c']);
 });
 
 test('switching flavor refreshes compile_commands and rolls back a failed target', async () => {

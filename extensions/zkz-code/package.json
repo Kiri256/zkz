@@ -2,7 +2,7 @@
   "name": "zkz-code",
   "displayName": "zkz Code",
   "description": "Multi-configuration code context, virtual and impact clangd checks, preprocessor explanation, inactive #if folding, and compile_commands.",
-  "version": "0.0.89",
+  "version": "0.0.95",
   "publisher": "zkz",
   "icon": "media/zkz-code.png",
   "engines": {

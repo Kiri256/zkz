@@ -266,6 +266,74 @@ function buildPreflight(root, layout, nativeOn) {
   };
 }
 
+/** 返回 Keil 构建历史文件路径。扩展宿主和测试线程调用。 */
+function historyPath(root) {
+  return path.join(path.resolve(root), '.zkz', 'run', 'keil-build-history.json');
+}
+
+/** 从 Keil 构建日志统计实际编译、汇编和链接活动，返回去重后的数量与文件名。扩展宿主和测试线程调用。 */
+function summarizeBuildActivity(logText) {
+  const compiled = new Set();
+  const assembled = new Set();
+  let linked = false;
+  for (const line of String(logText || '').split(/\r?\n/)) {
+    let match = line.match(/\bcompiling\s+([^\s:]+\.(?:c|cc|cpp))\b/i);
+    if (match) compiled.add(match[1].replace(/\\/g, '/').toLowerCase());
+    match = line.match(/\bassembling\s+([^\s:]+\.(?:s|asm))\b/i);
+    if (match) assembled.add(match[1].replace(/\\/g, '/').toLowerCase());
+    if (/\blinking\b/i.test(line)) linked = true;
+  }
+  return {
+    compiledCount: compiled.size,
+    assembledCount: assembled.size,
+    linked: linked,
+    compiledFiles: Array.from(compiled).slice(0, 100),
+    assembledFiles: Array.from(assembled).slice(0, 50)
+  };
+}
+
+/** 读取最近构建历史，文件缺失或损坏时返回空数组。扩展宿主和测试线程调用。 */
+function readBuildHistory(root) {
+  try {
+    const value = JSON.parse(fs.readFileSync(historyPath(root), 'utf8'));
+    if (value && value.version === 1 && Array.isArray(value.entries)) return value.entries;
+    if (Array.isArray(value)) return value;
+    return [];
+  } catch (_) { return []; }
+}
+
+/** 追加一次构建历史并只保留最近 50 条，返回实际追加记录。扩展宿主和测试线程调用。 */
+function recordBuildHistory(root, state, limit) {
+  if (!state || !state.finishedAt) return null;
+  const result = state.result || {};
+  const record = {
+    action: state.action || '',
+    status: state.status || '',
+    success: state.status === 'success',
+    startedAt: state.startedAt || '',
+    finishedAt: state.finishedAt || '',
+    durationMs: Number(state.durationMs) || 0,
+    inputChangedCount: Array.isArray(result.inputChanges) ? result.inputChanges.length : 0,
+    compiledCount: result.activity ? Number(result.activity.compiledCount) || 0 : 0,
+    assembledCount: result.activity ? Number(result.activity.assembledCount) || 0 : 0,
+    linked: !!(result.activity && result.activity.linked),
+    errors: result.summary ? Number(result.summary.errors) || 0 : 0,
+    warnings: result.summary ? Number(result.summary.warnings) || 0 : 0,
+    verified: !!result.verified,
+    flavor: state.flavor || '',
+    target: state.target || ''
+  };
+  const entries = readBuildHistory(root);
+  const duplicate = entries.findIndex((item) => item && item.action === record.action
+    && item.startedAt === record.startedAt && item.finishedAt === record.finishedAt);
+  if (duplicate >= 0) entries[duplicate] = record;
+  else entries.push(record);
+  const max = Math.max(1, Math.min(200, Number(limit) || 50));
+  const kept = entries.slice(-max);
+  try { writeJsonAtomic(historyPath(root), { version: 1, entries: kept }); } catch (_) { /* 历史写失败不影响构建 */ }
+  return record;
+}
+
 /**
  * 判断增量构建能否直接复用上次成功结果；返回空串或 up-to-date。
  * 扩展宿主和测试线程调用。
@@ -290,5 +358,9 @@ module.exports = {
   compareArtifacts,
   compareDiagnostics,
   buildPreflight,
-  reuseBuildReason
+  reuseBuildReason,
+  historyPath,
+  readBuildHistory,
+  recordBuildHistory,
+  summarizeBuildActivity
 };

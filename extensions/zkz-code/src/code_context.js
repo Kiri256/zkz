@@ -173,6 +173,7 @@ function macroContext(root) {
 /** 生成供 agent 查询的一份只读代码上下文；revision 随配置、宏和编译数据库内容变化。 */
 function buildCodeContext(root) {
   const resolvedRoot = path.resolve(String(root || ''));
+  const revisionRoot = process.platform === 'win32' ? resolvedRoot.toLowerCase() : resolvedRoot;
   const branch = readHeadName(resolvedRoot);
   let layout = null;
   let layoutError = '';
@@ -190,7 +191,7 @@ function buildCodeContext(root) {
     cc.reasons.push('missing-project');
   }
   const revision = sha1(stableStringify({
-    root: resolvedRoot,
+    root: revisionRoot,
     branch: branch,
     flavor: layout && layout.flavor || '',
     target: layout && layout.defaultTarget || '',

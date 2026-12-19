@@ -404,7 +404,10 @@ function runClangdChecks(options) {
       };
       receivedCount += 1;
       if (typeof opts.onProgress === 'function') {
-        try { opts.onProgress({ received: receivedCount, total: docs.length, file: doc.file }); } catch (_) { /* ignore */ }
+        try { opts.onProgress({ received: receivedCount, total: docs.length, file: doc.file }); }
+        catch (e) {
+          if (e && e.code === 'ZKZ_JOB_CANCELLED') { finish(null, e); return; }
+        }
       }
       if (allReceived()) {
         const results = docs.map((item) => item.result);
@@ -487,6 +490,26 @@ function normalizeCallRanges(ranges) {
   }));
 }
 
+/** 把 LSP DocumentSymbol 转成带一基行列和子节点的紧凑对象。扩展宿主和测试线程调用。 */
+function normalizeDocumentSymbol(item) {
+  if (!item || typeof item !== 'object') return null;
+  const range = item.range || item.location && item.location.range || item.selectionRange;
+  const selection = item.selectionRange || range;
+  if (!range || !range.start) return null;
+  const end = range.end || range.start;
+  const selStart = selection && selection.start || range.start;
+  return {
+    name: String(item.name || ''), kind: item.kind == null ? null : Number(item.kind),
+    detail: item.detail == null ? '' : String(item.detail),
+    line: Number(range.start.line || 0) + 1, column: Number(range.start.character || 0) + 1,
+    endLine: Number(end.line == null ? range.start.line || 0 : end.line) + 1,
+    endColumn: Number(end.character == null ? range.start.character || 0 : end.character) + 1,
+    selectionLine: Number(selStart.line || 0) + 1,
+    selectionColumn: Number(selStart.character || 0) + 1,
+    children: (Array.isArray(item.children) ? item.children : []).map(normalizeDocumentSymbol).filter(Boolean)
+  };
+}
+
 /**
  * 启动独立 clangd，查询定义、引用、头文件链接和调用层次。
  * 返回规范化位置结果，扩展宿主调用。
@@ -498,7 +521,7 @@ function runClangdNavigation(options) {
   const text = String(opts.text == null ? '' : opts.text);
   const actions = Array.from(new Set((Array.isArray(opts.actions) ? opts.actions : [])
     .map((item) => String(item || '').trim())
-    .filter((item) => ['definition', 'references', 'callHierarchy', 'headers'].includes(item))));
+    .filter((item) => ['definition', 'references', 'callHierarchy', 'headers', 'symbols'].includes(item))));
   if (!actions.length) actions.push('definition', 'references', 'callHierarchy', 'headers');
   const uri = pathToFileURL(file).href;
   const languageId = /\.(cpp|cc|cxx|hpp|hh|hxx)$/i.test(file) ? 'cpp' : 'c';
@@ -594,6 +617,11 @@ function runClangdNavigation(options) {
             target: target.file } : null;
         });
         results.headers = { items: normalized.items, truncated: normalized.truncated, total: normalized.total };
+      }
+      if (actions.includes('symbols')) {
+        const value = await request('textDocument/documentSymbol', { textDocument: { uri: uri } });
+        const normalized = limitList(value, 500, normalizeDocumentSymbol);
+        results.symbols = { items: normalized.items, truncated: normalized.truncated, total: normalized.total };
       }
       if (actions.includes('callHierarchy')) {
         const prepared = await request('textDocument/prepareCallHierarchy', {
@@ -704,5 +732,6 @@ module.exports = {
   runClangdChecks,
   runClangdNavigation,
   normalizeLocation,
-  normalizeCallHierarchyItem
+  normalizeCallHierarchyItem,
+  normalizeDocumentSymbol
 };

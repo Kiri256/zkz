@@ -3,6 +3,7 @@
 const vscode = require('vscode');
 const ifdefFold = require('./ifdef_fold');
 const status = require('./status');
+const cacheAdmin = require('./cache_admin');
 const loadShared = require('./load_shared');
 const { resolvePair } = loadShared('pair');
 const { restoreCmsis } = require('./cmsis');
@@ -29,6 +30,18 @@ function activate(context) {
   context.subscriptions.push(vscode.workspace.onDidChangeWorkspaceFolders(ensureSettings));
   context.subscriptions.push(vscode.commands.registerCommand('zkz-code.agentContext', (args) => {
     return require('./agent_tools').getCodeContextTool(args || {});
+  }));
+  context.subscriptions.push(vscode.commands.registerCommand('zkz-code.agentImpact', (args) => {
+    return require('./agent_tools').checkImpactTool(args || {});
+  }));
+  context.subscriptions.push(vscode.commands.registerCommand('zkz-code.agentMacroImpact', (args) => {
+    return require('./agent_tools').macroImpactTool(args || {});
+  }));
+  context.subscriptions.push(vscode.commands.registerCommand('zkz-code.agentCheckCpp', (args) => {
+    return require('./agent_tools').verifyCppTool(args || {});
+  }));
+  context.subscriptions.push(vscode.commands.registerCommand('zkz-code.agentSymbolImpact', (args) => {
+    return require('./agent_tools').symbolImpactTool(args || {});
   }));
   ifdefFold.activate(context, { commandPrefix: 'zkz-code' });
   void vscode.commands.executeCommand('setContext', 'zkzCode.enabled', true);
@@ -116,7 +129,8 @@ function activate(context) {
             detail: { type: 'string', enum: ['summary', 'full'], description: '默认 summary，去重重复说明并默认只返回 warning 及以上；full 返回全部诊断' },
             minSeverity: { type: 'string', enum: ['error', 'warning', 'information', 'hint', 'all'], description: '最低返回级别；summary 默认 warning，full 默认 all' },
             maxDiagnostics: { type: 'integer', minimum: 1, maximum: 500, description: '最多返回的诊断条数；summary 默认 20，full 默认不限' },
-            showAll: { type: 'boolean', description: '默认摘要只返回相对上次基线新增的诊断；true 时返回当前全部诊断' }
+            showAll: { type: 'boolean', description: '默认摘要只返回相对上次基线新增的诊断；true 时返回当前全部诊断' },
+            seedBaseline: { type: 'boolean', description: '默认 true；没有基线且文件与 Git HEAD 不同时，用 HEAD 旧文本生成首次基线' }
           },
           required: ['file']
         },
@@ -155,6 +169,36 @@ function activate(context) {
         annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true }
       },
       {
+        name: 'zkz_job_cancel',
+        description: '请求取消一个后台任务，返回当前任务状态。',
+        inputSchema: {
+          type: 'object', properties: { jobId: { type: 'string' } }, required: ['jobId']
+        },
+        annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true }
+      },
+      {
+        name: 'zkz_job_list',
+        description: '列出当前工程最近的后台任务，包括 code 和 Keil 任务。',
+        inputSchema: { type: 'object', properties: { limit: { type: 'integer', minimum: 1, maximum: 100 } } },
+        annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true }
+      },
+      {
+        name: 'zkz_cache_status',
+        description: '只读查看影响面缓存、基线、clangd 单元缓存、后台任务和 MCP 指标。',
+        inputSchema: { type: 'object', properties: {} },
+        annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true }
+      },
+      {
+        name: 'zkz_cache_prune',
+        description: '按数量裁剪缓存并清理过期后台任务，返回每项删除数量。',
+        inputSchema: { type: 'object', properties: {
+          keep: { type: 'integer', minimum: 1, maximum: 1024 },
+          keepUnits: { type: 'integer', minimum: 1, maximum: 1024 },
+          keepBaselines: { type: 'integer', minimum: 1, maximum: 1024 }
+        } },
+        annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true }
+      },
+      {
         name: 'zkz_symbol_context',
         description: '用 clangd 查询指定位置的符号定义、引用、调用层次和当前文件的头文件链接。只读，不修改代码。',
         inputSchema: {
@@ -163,12 +207,41 @@ function activate(context) {
             file: { type: 'string' },
             line: { type: 'integer', minimum: 1 },
             column: { type: 'integer', minimum: 1 },
-            actions: { type: 'array', items: { type: 'string', enum: ['definition', 'references', 'callHierarchy', 'headers'] } },
+            actions: { type: 'array', items: { type: 'string', enum: ['definition', 'references', 'callHierarchy', 'headers', 'symbols'] } },
             flavor: { type: 'string', enum: ['F429', 'H750'] },
             target: { type: 'string' },
             timeoutMs: { type: 'integer', minimum: 1000, maximum: 60000 }
           },
           required: ['file', 'line']
+        },
+        annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true }
+      },
+      {
+        name: 'zkz_symbol_impact',
+        description: '根据 Git 改动行定位当前函数，用 clangd 查询引用、调用者和受影响文件。只读。',
+        inputSchema: { type: 'object', properties: {
+          maxFiles: { type: 'integer', minimum: 1, maximum: 20 },
+          maxFunctions: { type: 'integer', minimum: 1, maximum: 32 },
+          flavor: { type: 'string', enum: ['F429', 'H750'] },
+          target: { type: 'string' },
+          timeoutMs: { type: 'integer', minimum: 1000, maximum: 60000 }
+        } },
+        annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true }
+      },
+      {
+        name: 'zkz_macro_impact',
+        description: '只读模拟修改一个 yt_version 宏，返回条件编译分支状态发生变化的文件、行和条件。可指定机型、Target 或模块。',
+        inputSchema: {
+          type: 'object',
+          properties: {
+            macro: { type: 'string' },
+            value: { type: 'string' },
+            flavor: { type: 'string', enum: ['F429', 'H750'] },
+            target: { type: 'string' },
+            modules: { type: 'array', items: { type: 'string' } },
+            maxBranches: { type: 'integer', minimum: 1, maximum: 1000 }
+          },
+          required: ['macro', 'value']
         },
         annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true }
       }
@@ -181,6 +254,7 @@ function activate(context) {
 /** 执行 MCP 工具并把结构化结果序列化为紧凑 JSON。 */
 async function invokeAgentTool(name, args) {
   const tools = require('./agent_tools');
+  const started = Date.now();
   let value;
   if (name === 'zkz_code_context') value = tools.getCodeContextTool(args);
   else if (name === 'zkz_list_configurations') value = tools.listConfigurationsTool(args);
@@ -191,9 +265,23 @@ async function invokeAgentTool(name, args) {
   else if (name === 'zkz_check_cpp') value = await tools.verifyCppTool(args);
   else if (name === 'zkz_check_impact') value = args && args.background ? tools.startImpactJob(args) : await tools.checkImpactTool(args);
   else if (name === 'zkz_job_status') value = tools.jobStatusTool(args);
+  else if (name === 'zkz_job_cancel') value = tools.jobCancelTool(args);
+  else if (name === 'zkz_job_list') value = tools.jobListTool(args);
+  else if (name === 'zkz_cache_status') value = cacheAdmin.cacheStatus(resolvePair().root);
+  else if (name === 'zkz_cache_prune') value = cacheAdmin.pruneCaches(resolvePair().root, args);
   else if (name === 'zkz_symbol_context') value = await tools.symbolContextTool(args);
+  else if (name === 'zkz_symbol_impact') value = await tools.symbolImpactTool(args);
+  else if (name === 'zkz_macro_impact') value = tools.macroImpactTool(args);
   else throw new Error('未知工具 ' + name);
-  return JSON.stringify(value);
+  const text = JSON.stringify(value);
+  if (name !== 'zkz_cache_status') {
+    try {
+      const cached = !!(value && (value.cached === true || value.baselineSource === 'saved'
+        || value.coverage && value.coverage.unitCache && value.coverage.unitCache.hits > 0));
+      cacheAdmin.recordMetric(resolvePair().root, name, { ms: Date.now() - started, bytes: text.length, cached: cached });
+    } catch (_) { /* 指标失败不影响工具 */ }
+  }
+  return text;
 }
 
 function deactivate() {

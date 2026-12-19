@@ -21,7 +21,11 @@ MCP 协议在 `extensions/shared/agent_mcp.js`。本扩展启动时单独注册�
 | `zkz_check_cpp` | 检查一个文件；摘要默认去重重复说明并按严重级别、数量返回诊断 | 当前模式数据库落后时会写它；虚拟模式不写 |
 | `zkz_check_impact` | 找头文件影响的翻译单元；默认摘要和诊断增量，也可只发现不检查 | 否 |
 | `zkz_symbol_context` | 用 clangd 查询定义、引用、调用层次和头文件链接 | 否 |
+| `zkz_macro_impact` | 模拟修改 `yt_version.h` 宏，查找条件分支状态变化的文件和行 | 否 |
+| `zkz_symbol_impact` | 根据 Git 改动行定位函数，查询引用、调用者和受影响文件 | 否 |
 | `zkz_job_status` | 查询后台影响面任务进度，完成时返回结果 | 否 |
+| `zkz_job_cancel` / `zkz_job_list` | 取消后台任务或列出当前工程全部后台任务 | 取消会写任务状态 |
+| `zkz_cache_status` / `zkz_cache_prune` | 查看缓存、任务和调用指标，或按数量裁剪 | prune 会写运行时缓存 |
 
 配置枚举和虚拟校验只在内存里解析工程，不修改 `settings.jsonc` 或 `compile_commands.json`。文件和目标分析按以下顺序建立初始宏：Keil Target 的取消定义/定义，再追加文件级取消定义/定义，再应用 `.clangd` 的 `CompileFlags.Add`，最后解析 `yt_version.h`。来源、覆盖和同名不同值会单独列出；没有收录的宏仍是 `unknown`。
 
@@ -30,6 +34,10 @@ MCP 协议在 `extensions/shared/agent_mcp.js`。本扩展启动时单独注册�
 `zkz_check_cpp` 启动独立的 clangd，用当前文件字节发出 `didOpen(version=1)`，只接受同一版本的 `publishDiagnostics`。文件或工程配置、宏、编译数据库在检查期间变化，结果标成 `source-changed` 或 `configuration-changed`；超时、clangd 不可用或没有当前版本诊断时都返回 `verified=false`，不会把空结果当成通过。摘要模式会去掉被其他诊断 note 重复表达的 information 项，默认只返回 warning 及以上并限制 20 条；可用 `detail=full`、`minSeverity`、`maxDiagnostics` 调整。clangd 命令优先读 `clangd.path`，默认名 `clangd` 还会查找 VS Code / Cursor 的托管安装。
 
 影响面缓存、影响面基线和 `check_cpp` 基线保存在工程 `.zkz/run/`，重载窗口后仍可复用。`check_cpp` 摘要一旦有基线，默认只返回相对上次新增的诊断；`showAll=true` 返回当前全部诊断。`zkz_check_impact` 的 `modules` 可按目录或子模块筛选，截断时按模块轮转选择而不是只取路径最前面的单元；`background=true` 立即返回 `jobId`，用 `zkz_job_status` 查询 `discovered / checking-header / checking / complete` 进度和最终结果。`zkz_symbol_context` 用同一份编译参数启动独立 clangd，返回定义、引用、头文件链接和调用层次，不读取或写入 clangd 后台索引。
+
+影响面按翻译单元持久化 clangd 结果，键包含该单元的传递依赖摘要、编译参数、Target、宏表和 clangd 可执行文件版本信息；整次调用失效时，依赖未变化的单元仍可复用。`check_cpp` 首次没有基线且文件相对 Git HEAD 已修改时，会读取 `git.path` 指向的 Git 从 HEAD 旧文本建立基线，再只返回新增诊断；`seedBaseline=false` 可关闭。`zkz_macro_impact` 修改拟改宏的 `yt_version.h` 文本并重新解析依赖宏，比较修改前后各文件条件分支的 `active / inactive / unknown` 状态，返回变化文件、行号和条件。
+
+后台任务写入工程 `.zkz/run/jobs/`，code、Keil 和 native 的 `zkz_job_status` 都能查询同一任务；任务失去拥有者进程后标为 `interrupted`，支持合作式取消并自动清理超量或过期文件。每次 MCP 调用记录到 `.zkz/run/mcp-metrics.json`，包含耗时、响应大小和缓存命中；`zkz_cache_status` 汇总缓存条目、文件大小、任务数量和命中率。`zkz_symbol_impact` 从 Git diff 改动行匹配 `documentSymbol` 中的函数，再查询引用和调用层次，区分直接受影响文件并报告调用图可能漏报的置信限制。
 
 ## 宏表
 
