@@ -233,6 +233,11 @@ function endFilterOp(repoRoot) {
   filterOp.at = Date.now();
 }
 
+/** 当前进程是否正在执行启用或关闭过滤器。 */
+function filterOperationBusy(repoRoot) {
+  return !!(filterOp.busy && (!repoRoot || filterOp.root === repoRoot));
+}
+
 // 按 native.enabled 装上或卸掉过滤器。已启用时只按 native.glob 核对属性。返回启用结果。扩展宿主调用。
 async function applyFilterSwitch(repoRoot, extensionRoot) {
   if (!repoRoot) return;
@@ -374,6 +379,7 @@ module.exports = {
   applyFilterSwitch,
   beginFilterOp,
   endFilterOp,
+  filterOperationBusy,
   refresh,
   silentRefresh,
   settleEncodingTable,

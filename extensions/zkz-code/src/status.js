@@ -6,7 +6,10 @@ const fs = require('fs');
 const { showInfoAuto, withProgress, log } = require('./util');
 const loadShared = require('./load_shared');
 const { resolvePair } = loadShared('pair');
-const { refreshCompileCommands: refreshCompileCommandsFile, resolveKeilLayout } = require('./compile_commands');
+const { resolveKeilLayout } = require('./compile_commands');
+const { requestCompileCommands } = require('./refresh_controller');
+const { switchFlavor, normalizeFlavor } = require('./flavor_switch');
+const { buildCodeContext } = require('./code_context');
 const { readHeadName, isCompileCommandsBranchStale, isCompileCommandsLayoutStale } = require('./cc_stamp');
 const { startHeadWatch } = require('./head_watch');
 const {
@@ -44,10 +47,6 @@ let bar = null;
 let gLastHeadHandled = '';
 let gLastHeadAt = 0;
 let gCcPromptedBranch = '';
-let gCcRefreshInFlight = false;
-let gCcRefreshQueued = false;
-let gCcRefreshQueuedBranch = false;
-let gCcRefreshQueuedLayout = false;
 let gFlavorWatch = null;
 let gFlavorRoot = '';
 let gLayoutKey = '';
@@ -121,6 +120,38 @@ function refreshCcBadge() {
   bar.setCc(true, branch || layout, ccStaleTip(root));
 }
 
+/** 让用户选择 F429 或 H750，返回选中的内部机型名或空串。 */
+async function pickFlavor(root) {
+  let current = 'f429';
+  try { current = resolveKeilLayout(root).flavor || 'f429'; } catch (_) { /* 保持默认显示 */ }
+  const items = [
+    { label: 'F429', description: current === 'f429' ? '当前机型' : '', flavor: 'f429' },
+    { label: 'H750', description: current === 'h750' ? '当前机型' : '', flavor: 'h750' }
+  ];
+  const pick = await vscode.window.showQuickPick(items, {
+    title: 'zkz-code 切换机型',
+    placeHolder: '选择目标机型'
+  });
+  return pick ? pick.flavor : '';
+}
+
+/** 切换机型并等项目数据库就绪，返回给命令调用方的结构化结果。 */
+async function switchFlavorCommand(arg) {
+  const root = projectRoot();
+  if (!root) throw new Error('Open a workspace first');
+  const raw = typeof arg === 'string' ? arg : (arg && arg.flavor);
+  const want = raw ? normalizeFlavor(raw) : await pickFlavor(root);
+  if (!want) return null;
+  const result = await withProgress('Switch flavor', () => switchFlavor(root, want, { log: log }));
+  gLayoutKey = result.configuration.flavor + '\0' + result.configuration.target;
+  refreshStatus();
+  refreshCcBadge();
+  void showInfoAuto(result.changed
+    ? '已切换到 ' + result.label + '，compile_commands 已更新'
+    : '当前已是 ' + result.label + '，compile_commands 可用');
+  return result;
+}
+
 function maybePromptCcFail(branch, err) {
   if (branch && gCcPromptedBranch === branch) return;
   if (branch) gCcPromptedBranch = branch;
@@ -142,16 +173,9 @@ async function autoRefreshCc(root, branch, opts) {
     refreshCcBadge();
     return;
   }
-  if (gCcRefreshInFlight) {
-    gCcRefreshQueued = true;
-    if (onBranch) gCcRefreshQueuedBranch = true;
-    if (onLayout) gCcRefreshQueuedLayout = true;
-    return;
-  }
-  gCcRefreshInFlight = true;
   refreshCcBadge();
   try {
-    const run = () => refreshCompileCommandsFile(root, { force: true, log });
+    const run = () => requestCompileCommands(root, { log: log });
     if (opts && opts.notify) {
       const title = onBranch
         ? 'zkz-code：检测到分支切换，正在刷新 compile_commands'
@@ -169,20 +193,7 @@ async function autoRefreshCc(root, branch, opts) {
     log('compile_commands auto refresh failed: ' + String(e && e.message ? e.message : e));
     maybePromptCcFail(branch, e);
   } finally {
-    gCcRefreshInFlight = false;
     refreshCcBadge();
-    if (gCcRefreshQueued) {
-      const branch = gCcRefreshQueuedBranch;
-      const layout = gCcRefreshQueuedLayout;
-      gCcRefreshQueued = false;
-      gCcRefreshQueuedBranch = false;
-      gCcRefreshQueuedLayout = false;
-      const nextRoot = projectRoot() || root;
-      const nextOpts = (branch || layout)
-        ? { notify: true, branch: branch, layout: layout }
-        : opts;
-      void autoRefreshCc(nextRoot, readHeadName(nextRoot), nextOpts);
-    }
   }
 }
 
@@ -229,7 +240,7 @@ async function refreshCompileCommands() {
   if (!root) throw new Error('Open a workspace first');
   try {
     await withProgress('Refresh compile_commands', () =>
-      refreshCompileCommandsFile(root, { force: true, log })
+      requestCompileCommands(root, { log: log })
     );
     gCcPromptedBranch = '';
   } catch (e) {
@@ -447,7 +458,8 @@ function activate(context) {
   context.subscriptions.push(
     vscode.commands.registerCommand(command('invalidateMacroImpactIndex'), wrap(invalidateMacroImpact)),
     vscode.commands.registerCommand(command('restartClangd'), wrap(restartClangd)),
-    vscode.commands.registerCommand(command('refreshCompileCommands'), wrap(refreshCompileCommands))
+    vscode.commands.registerCommand(command('refreshCompileCommands'), wrap(refreshCompileCommands)),
+    vscode.commands.registerCommand(command('switchFlavor'), wrap(switchFlavorCommand))
   );
 
   let ytDiskDebounce = null;
@@ -549,6 +561,12 @@ function activate(context) {
         const key = layoutKey(current);
         if (!key || key === gLayoutKey) return;
         gLayoutKey = key;
+        try {
+          if (buildCodeContext(current).compileCommands.current) {
+            refreshCcBadge();
+            return;
+          }
+        } catch (_) { /* 无法确认时按原路径自动刷新 */ }
         void autoRefreshCc(current, readHeadName(current), { layout: true, notify: true });
       }, 400);
     };

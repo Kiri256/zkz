@@ -4,9 +4,9 @@
 
 | 包 | 命令前缀 | 做什么 |
 | --- | --- | --- |
-| [`zkz-native`](zkz-native/README.md) | `zkz-native.*` | 真源 clean/smudge、编码表、编烧树 |
-| [`zkz-code`](zkz-code/README.md) | `zkz-code.*` | 全量宏表、`#if` 折叠、clangd |
-| [`zkz-keil`](zkz-keil/README.md) | `zkz-keil.*` | UV4 编译、J-Link 烧录、Cortex-Debug 准备 |
+| [`zkz-native`](zkz-native/README.md) | `zkz-native.*` | 真源 clean/smudge、编码审计、本地配置恢复、编烧树 |
+| [`zkz-code`](zkz-code/README.md) | `zkz-code.*` | 全量宏表、`#if` 折叠、clangd、多配置 Agent 上下文与校验 |
+| [`zkz-keil`](zkz-keil/README.md) | `zkz-keil.*` | UV4 队列构建、状态与增量诊断、J-Link 安全烧录、Cortex-Debug 准备 |
 
 运行时不调用本工具箱的 `scripts/`。
 

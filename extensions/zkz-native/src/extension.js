@@ -12,6 +12,7 @@ const { withLock } = require('./lock');
 const { startHeadWatch } = require('./head_watch');
 const { applySkipWorktree, stopLocalWatch } = require('./local_filter');
 const { currentBranch } = require('./git_exec');
+const { acquireProjectOperation } = loadShared('project_operation');
 
 function tryRepo(filePath) {
   try { return commands.resolveRepo(filePath); } catch (_) { return ''; }
@@ -51,22 +52,29 @@ function activate(context) {
     stopHeadWatch();
     watchedRepo = repo;
     headSub = startHeadWatch(null, repo, async ({ from, to, branchChanged }) => {
-      if (branchChanged && isInstalled(repo)) {
-        const where = headLabel(repo, to);
-        try {
-          const r = await vscode.window.withProgress({
-            location: vscode.ProgressLocation.Notification,
-            title: '已切换到 ' + where + '，正在刷新编码表',
-            cancellable: false
-          }, () => withLock(repo, () => silentRefresh(repo, { from: from, to: to })));
-          if (r && r.errors && r.errors.length) warnActivate('刷新编码表', r.errors.join('; '));
-        } catch (e) {
-          warnActivate('刷新编码表', e);
+      let lease;
+      try { lease = await acquireProjectOperation(repo, { purpose: 'zkz-native:head-change' }); }
+      catch (e) { warnActivate('切换操作', e); return; }
+      try {
+        if (branchChanged && isInstalled(repo)) {
+          const where = headLabel(repo, to);
+          try {
+            const r = await vscode.window.withProgress({
+              location: vscode.ProgressLocation.Notification,
+              title: '已切换到 ' + where + '，正在刷新编码表',
+              cancellable: false
+            }, () => withLock(repo, () => silentRefresh(repo, { from: from, to: to })));
+            if (r && r.errors && r.errors.length) warnActivate('刷新编码表', r.errors.join('; '));
+          } catch (e) {
+            warnActivate('刷新编码表', e);
+          }
         }
-      }
-      if (isLocalInstalled(repo)) {
-        try { applySkipWorktree(repo); }
-        catch (e) { warnActivate('本地配置', e); }
+        if (isLocalInstalled(repo)) {
+          try { applySkipWorktree(repo); }
+          catch (e) { warnActivate('本地配置', e); }
+        }
+      } finally {
+        lease.release();
       }
       try { bar.refresh(); } catch (_) { /* ignore */ }
     });
@@ -84,13 +92,18 @@ function activate(context) {
     try {
       const w = vscode.workspace.createFileSystemWatcher(new vscode.RelativePattern(path.join(repo, '.zkz'), 'settings.jsonc'));
       const kick = () => {
-        void withLock(repo, async () => {
-          try { await applyFilterSwitch(repo, extensionRoot); }
-          catch (e) { warnActivate('过滤器', e); }
-          try { applyLocalSwitch(repo, extensionRoot); }
-          catch (e) { warnActivate('本地配置', e); }
-          try { bar.refresh(); } catch (_) { /* ignore */ }
-        });
+        void (async () => {
+          const lease = await acquireProjectOperation(repo, { purpose: 'zkz-native:settings-sync' });
+          try {
+            await withLock(repo, async () => {
+              try { await applyFilterSwitch(repo, extensionRoot); }
+              catch (e) { warnActivate('过滤器', e); }
+              try { applyLocalSwitch(repo, extensionRoot); }
+              catch (e) { warnActivate('本地配置', e); }
+              try { bar.refresh(); } catch (_) { /* ignore */ }
+            });
+          } finally { lease.release(); }
+        })().catch((e) => warnActivate('同步设置', e));
       };
       settingsWatch.push(w, w.onDidChange(kick), w.onDidCreate(kick));
     } catch (_) { /* ignore */ }
@@ -100,10 +113,13 @@ function activate(context) {
     const repo = tryRepo(filePath);
     if (repo) {
       try {
-        await withLock(repo, async () => {
-          try { await applyFilterSwitch(repo, extensionRoot); } catch (e) { warnActivate('过滤器', e); }
-          try { applyLocalSwitch(repo, extensionRoot); } catch (e) { warnActivate('本地配置', e); }
-        });
+        const lease = await acquireProjectOperation(repo, { purpose: 'zkz-native:settings-sync' });
+        try {
+          await withLock(repo, async () => {
+            try { await applyFilterSwitch(repo, extensionRoot); } catch (e) { warnActivate('过滤器', e); }
+            try { applyLocalSwitch(repo, extensionRoot); } catch (e) { warnActivate('本地配置', e); }
+          });
+        } finally { lease.release(); }
       } catch (e) { warnActivate('过滤器', e); }
     }
     watchSettings(repo);
@@ -183,17 +199,55 @@ function activate(context) {
     tools: [
       {
         name: 'zkz_native_status',
-        description: '读取过滤器、本地配置、工作区是否有未提交改动，以及编码不一致的文件。不改文件，不编译。',
+        description: '只读返回结构化 native 状态：编码表、编码不一致、往返失败、丢字符、提交/握手拒绝、库告警、本地恢复、Git/工程锁和编烧树差异，并带 revision。',
+        inputSchema: { type: 'object', properties: {} }
+      },
+      {
+        name: 'zkz_preflight',
+        description: '一次只读汇总 Git 改动文件、native 编辑安全、代码上下文和 Keil 构建状态，并给出下一步动作。',
+        inputSchema: { type: 'object', properties: {} },
+        annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true }
+      },
+      {
+        name: 'zkz_native_file_status',
+        description: '只读判断一个文件能否安全编辑和正常提交：过滤器覆盖、原编码、库/本地配置保护、UTF-8、往返模拟、不可表示字符和提交可见性。',
+        inputSchema: { type: 'object', properties: { file: { type: 'string', description: '仓库内绝对路径或相对路径' } }, required: ['file'] }
+      },
+      {
+        name: 'zkz_native_check_files',
+        description: '只读模拟一组文件的 clean/smudge 往返，报告无法编码字符、U+FFFD 丢失、BOM/换行变化、表更新和本地配置提交影响。detail=summary 时只列出需关注的文件并在 omittedFiles 返回省略数量。不暂存。',
+        inputSchema: {
+          type: 'object',
+          properties: {
+            files: { type: 'array', minItems: 1, items: { type: 'string' } },
+            detail: { type: 'string', enum: ['full', 'summary'], description: '默认 full；summary 只返回异常或有提示的文件' }
+          },
+          required: ['files']
+        }
+      },
+      {
+        name: 'zkz_native_sync_status',
+        description: '只读比较真源、编码表、HEAD 和 .zkz/keil-native，返回缺失、过期文件、编码变化和库链接差异。不执行同步。',
         inputSchema: { type: 'object', properties: {} }
       },
       {
         name: 'zkz_refresh_encoding_table',
-        description: '按当前提交重算编码表。过滤器未启用时会失败。不改过滤器开关，不编译。',
+        description: '在共享工程锁内按当前提交重算编码表，Git 正在操作时拒绝。返回 JSON。过滤器未启用时会失败；不编译。',
         inputSchema: { type: 'object', properties: {} }
       },
       {
         name: 'zkz_sync_keil_tree',
-        description: '把真源工作区同步到 .zkz/keil-native。过滤器未启用时会失败。不编译，不烧录。',
+        description: '在共享工程锁内把真源同步到 .zkz/keil-native，返回写入、跳过、删除、链接、库告警和缓存命中 JSON。不编译，不烧录。',
+        inputSchema: { type: 'object', properties: {} }
+      },
+      {
+        name: 'zkz_native_recovery_status',
+        description: '只读返回 .zkz/local 和 shim 快照中尚未恢复的文件、孤儿副本及是否可恢复。',
+        inputSchema: { type: 'object', properties: {} }
+      },
+      {
+        name: 'zkz_native_recover_local',
+        description: '在共享工程锁内尝试恢复未完成的本地配置快照。无法放回的文件继续保留并返回剩余状态。',
         inputSchema: { type: 'object', properties: {} }
       }
     ],
@@ -201,52 +255,62 @@ function activate(context) {
   });
 }
 
-function toolText(value) {
-  if (value == null) return '';
-  if (typeof value === 'string') return value;
-  const n = value.libWarnings && value.libWarnings.length;
-  return '已同步编烧树' + (n ? '，库编码告警 ' + n + ' 个' : '');
+/** 根据第一个文件参数选择仓库，相对路径按当前工作区解析。 */
+function auditRepo(args) {
+  let hint = args && (args.file || (Array.isArray(args.files) && args.files[0]));
+  if (hint && !path.isAbsolute(String(hint))) hint = path.resolve(commands.resolveRepo(), String(hint));
+  return commands.resolveRepo(hint || '');
 }
 
-// 读出过滤器、本地配置、工作区和工作区编码是否对得上。返回给代理的文本。扩展宿主调用。
-async function nativeStatusText(repo) {
-  const lines = [
-    isInstalled(repo) ? 'native 开' : 'native 关',
-    '本地配置 ' + (isLocalInstalled(repo) ? '开' : '关')
-  ];
+/** 把公共命令返回值统一成对象，返回 null 表示无效。扩展宿主调用。 */
+function commandObject(value) {
+  if (value && typeof value === 'object') return value;
   try {
-    lines.push(require('./git_exec').isWorktreeClean(repo) ? '工作区干净' : '工作区有未提交改动');
-  } catch (_) {
-    lines.push('工作区状态未知');
-  }
-  if (!isInstalled(repo)) return lines.join('\n');
-  const rels = await require('./bootstrap').encodingMismatchAsync(repo);
-  const list = rels || [];
-  if (!list.length) lines.push('编码不一致: 无');
-  else {
-    const shown = list.slice(0, 20);
-    lines.push('编码不一致 ' + list.length + ' 个: ' + shown.join('、') + (list.length > 20 ? '…' : ''));
-  }
-  return lines.join('\n');
+    const parsed = JSON.parse(String(value || ''));
+    return parsed && typeof parsed === 'object' ? parsed : null;
+  } catch (_) { return null; }
 }
 
-// 把刷新结果写成给代理的一句。返回文本。扩展宿主调用。
-function refreshText(value) {
-  const n = value && value.tableCount;
-  return '编码表已刷新' + (n ? '，' + n + ' 项' : '');
+/** 汇总三扩展状态，返回改动前预检 JSON。扩展宿主调用。 */
+async function preflightTool() {
+  const audit = require('./agent_audit');
+  const root = commands.resolveRepo();
+  const changed = audit.changedFiles(root);
+  const sourceFiles = (changed.sourceFiles || []).slice(0, 50);
+  const nativeCheck = sourceFiles.length
+    ? audit.checkFiles(root, sourceFiles, { detail: 'summary' })
+    : { ok: true, summary: { files: 0, blocking: 0, warnings: 0, lossless: 0, safeToEdit: 0,
+      localOnly: 0, needsRestage: 0 }, blockingFiles: [], warnings: [], files: [], omittedFiles: 0 };
+  let code = null;
+  try { code = commandObject(await vscode.commands.executeCommand('zkz-code.agentContext', {})); }
+  catch (e) { code = { available: false, error: String(e && e.message ? e.message : e) }; }
+  let keil = null;
+  try { keil = commandObject(await vscode.commands.executeCommand('zkz-keil.agentStatus', { includeFlash: false })); }
+  catch (e) { keil = { available: false, error: String(e && e.message ? e.message : e) }; }
+  return audit.preflightView(root, changed, nativeCheck, code, keil);
 }
 
 // 执行本扩展 MCP 上的工具。返回给代理的文本。扩展宿主调用。
-async function invokeAgentTool(name) {
-  const repo = commands.resolveRepo();
-  if (name === 'zkz_native_status') return nativeStatusText(repo);
+async function invokeAgentTool(name, args) {
+  const repo = auditRepo(args);
+  const audit = require('./agent_audit');
+  if (name === 'zkz_native_status') return JSON.stringify(await audit.nativeStatus(repo));
+  if (name === 'zkz_preflight') return JSON.stringify(await preflightTool());
+  if (name === 'zkz_native_file_status') return JSON.stringify(audit.fileStatus(repo, args && args.file));
+  if (name === 'zkz_native_check_files') return JSON.stringify(audit.checkFiles(repo, args && args.files, { detail: args && args.detail }));
+  if (name === 'zkz_native_sync_status') return JSON.stringify(audit.syncStatus(repo));
   if (name === 'zkz_refresh_encoding_table') {
     const result = await vscode.commands.executeCommand('zkz-native.refreshTable');
-    return refreshText(result);
+    return JSON.stringify({ schema: 1, refreshed: true, result: result });
   }
   if (name === 'zkz_sync_keil_tree') {
     const result = await vscode.commands.executeCommand('zkz-native.syncKeilTree');
-    return toolText(result) || '已同步编烧树';
+    return JSON.stringify(Object.assign({ schema: 1, synced: true }, result || {}));
+  }
+  if (name === 'zkz_native_recovery_status') return JSON.stringify(audit.recoveryStatus(repo));
+  if (name === 'zkz_native_recover_local') {
+    const result = await vscode.commands.executeCommand('zkz-native.recoverLocal');
+    return JSON.stringify(Object.assign({ schema: 1, attempted: true }, result || {}));
   }
   throw new Error('未知工具 ' + name);
 }
@@ -312,4 +376,4 @@ async function syncGitShim(extensionRoot) {
   catch (e) { warnActivate('终端 PATH', e); }
 }
 
-module.exports = { activate, deactivate };
+module.exports = { activate, deactivate, preflightTool };

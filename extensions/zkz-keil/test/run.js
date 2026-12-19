@@ -31,7 +31,7 @@ const os = require('os');
 const path = require('path');
 const { parseIntelHex, assertH750HexQspiOnly, assertF429HexSkipsBoot, jlinkGdbServerPath, createJLinkSink } = require('../src/keil_flash');
 const { discoverFlavor, resolveKeilLayout } = require('../src/keil_layout');
-const { summarizeBuild, takeCompleteGbk, buildPhaseTitles } = require('../src/keil');
+const { summarizeBuild, parseBuildDiagnostics, takeCompleteGbk, buildPhaseTitles } = require('../src/keil');
 const { flavorBarText } = require('../../shared/keil_layout');
 
 function ihex(bytes) {
@@ -622,6 +622,141 @@ test('summarizeBuild maps keil exit codes', () => {
   }
 });
 
+test('parseBuildDiagnostics returns stable file, line, code and message', () => {
+  const dir = path.resolve('diagnostic-project');
+  const text = [
+    '.\\app\\main.c(12): error:  #20: identifier "x" is undefined',
+    path.join(dir, 'app', 'main.c') + '(12): error: #20: identifier "x" is undefined',
+    '.\\app\\main.c(18): warning:  #177-D: variable "unused" was declared but never referenced',
+    '..\\inc\\head.h(7): fatal error: #5: cannot open source input file "missing.h"',
+    '.\\Flash\\Obj\\output.axf: Error: L6218E: Undefined symbol foo (referred from main.o).',
+    'Error: L6406E: No space in execution regions with .ANY selector matching main.o.'
+  ].join('\n');
+  const out = parseBuildDiagnostics(text, dir);
+  assert.strictEqual(out.length, 5);
+  assert.strictEqual(out[0].file, path.join(dir, 'app', 'main.c'));
+  assert.strictEqual(out[0].line, 12);
+  assert.strictEqual(out[0].code, '#20');
+  assert.strictEqual(out[0].severity, 'error');
+  assert.strictEqual(out[1].severity, 'warning');
+  assert.ok(/never referenced/.test(out[1].message));
+  assert.strictEqual(out[2].fatal, true);
+  assert.strictEqual(out[2].code, '#5');
+  assert.strictEqual(out[3].phase, 'link');
+  assert.strictEqual(out[3].code, 'L6218E');
+  assert.strictEqual(out[4].file, '');
+  assert.strictEqual(out[4].phase, 'link');
+});
+
+test('build state detects source and artifact changes and keeps diagnostics delta', () => {
+  const state = require('../src/build_state');
+  const { resolveKeilLayout } = require('../src/keil_layout');
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'zkz-build-state-'));
+  try {
+    const layout = resolveKeilLayout(root);
+    fs.mkdirSync(path.dirname(layout.projectFile), { recursive: true });
+    fs.mkdirSync(path.dirname(path.join(root, layout.relAxf)), { recursive: true });
+    fs.writeFileSync(layout.projectFile, '<Project />', 'utf8');
+    const source = path.join(root, 'main.c');
+    fs.writeFileSync(source, 'int main(void) { return 0; }\n', 'utf8');
+    fs.writeFileSync(path.join(root, layout.relAxf), 'axf-one', 'utf8');
+    fs.writeFileSync(path.join(root, layout.relHex), ':00000001FF\n', 'utf8');
+    const input = state.inputSnapshot(root, { layout, flavor: 'f429', target: 'Flash', nativeOn: false });
+    const artifacts = state.artifactSnapshot(root, layout);
+    state.writeBuildState(root, {
+      version: 1, status: 'success', action: 'build', flavor: 'f429', target: 'Flash',
+      input: input, artifacts: artifacts, result: { exitCode: 0, diagnostics: [], summary: { errors: 0, warnings: 0 } }
+    });
+    assert.strictEqual(state.buildPreflight(root, layout, false).fresh, true);
+    fs.writeFileSync(path.join(root, layout.relHex), ':00000002FE\n', 'utf8');
+    assert.strictEqual(state.inputSnapshot(root, { layout, flavor: 'f429', target: 'Flash', nativeOn: false }).digest, input.digest);
+    let pre = state.buildPreflight(root, layout, false);
+    assert.ok(pre.reasons.indexOf('hex-changed') >= 0);
+    fs.writeFileSync(source, 'int main(void) { return 1; }\n', 'utf8');
+    pre = state.buildPreflight(root, layout, false);
+    assert.ok(pre.reasons.indexOf('source-changed') >= 0);
+    const old = [{ file: source, line: 1, severity: 'error', code: '#20', message: 'old' }];
+    const now = [
+      old[0],
+      { file: source, line: 2, severity: 'error', code: '#20', message: 'new' }
+    ];
+    const delta = state.compareDiagnostics(old, now);
+    assert.strictEqual(delta.summary.new, 1);
+    assert.strictEqual(delta.summary.preexisting, 1);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('incremental build reuses an up-to-date verified result unless forced or busy', () => {
+  const state = require('../src/build_state');
+  const pre = {
+    fresh: true,
+    state: { status: 'success', result: { verified: true } },
+    artifacts: { hex: { exists: true } }
+  };
+  assert.strictEqual(state.reuseBuildReason('build', {}, pre, false), 'up-to-date');
+  assert.strictEqual(state.reuseBuildReason('build', { force: true }, pre, false), '');
+  assert.strictEqual(state.reuseBuildReason('build', {}, pre, true), '');
+  assert.strictEqual(state.reuseBuildReason('rebuild', {}, pre, false), '');
+  assert.strictEqual(state.reuseBuildReason('build', {}, Object.assign({}, pre, { fresh: false }), false), '');
+  assert.strictEqual(state.reuseBuildReason('build', {}, Object.assign({}, pre, {
+    state: { status: 'success', result: { verified: false } }
+  }), false), '');
+});
+
+test('build input snapshot ignores clean-file timestamp touches and detects dirty edits', () => {
+  const fs = require('fs');
+  const os = require('os');
+  const path = require('path');
+  const { spawnSync } = require('child_process');
+  const state = require('../src/build_state');
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'zkz-build-git-snapshot-'));
+  try {
+    const git = (args) => spawnSync('git', args, { cwd: root, windowsHide: true, encoding: 'utf8' });
+    git(['init']);
+    const source = path.join(root, 'main.c');
+    fs.writeFileSync(source, 'int main(void) { return 0; }\n', 'utf8');
+    git(['add', 'main.c']);
+    const layout = { relHex: 'out.hex', relAxf: 'out.axf', projectFile: path.join(root, 'b_01.uvproj') };
+    const first = state.inputSnapshot(root, { layout, flavor: 'f429', target: 'Flash', nativeOn: false });
+    assert.ok(/^b:/.test(first.files['main.c']));
+    const future = new Date(Date.now() + 5000);
+    fs.utimesSync(source, future, future);
+    const touched = state.inputSnapshot(root, { layout, flavor: 'f429', target: 'Flash', nativeOn: false });
+    assert.strictEqual(touched.digest, first.digest);
+    fs.writeFileSync(source, 'int main(void) { return 1; }\n', 'utf8');
+    const edited = state.inputSnapshot(root, { layout, flavor: 'f429', target: 'Flash', nativeOn: false });
+    assert.notStrictEqual(edited.digest, first.digest);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('shared project operation lock is nested in one call and excludes other owners', async () => {
+  const { acquireProjectOperation, readOperation, lockDir } = require('../../shared/project_operation');
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'zkz-operation-lock-'));
+  try {
+    const outer = await acquireProjectOperation(root, { purpose: 'outer' });
+    const nested = await acquireProjectOperation(root, { purpose: 'inner' });
+    assert.strictEqual(nested.nested, true);
+    nested.release();
+    const byToken = await acquireProjectOperation(root, { purpose: 'command', token: outer.token });
+    assert.strictEqual(byToken.nested, true);
+    byToken.release();
+    outer.release();
+    assert.strictEqual(readOperation(root).busy, false);
+    fs.mkdirSync(lockDir(root), { recursive: true });
+    fs.writeFileSync(path.join(lockDir(root), 'owner.json'), JSON.stringify({
+      token: 'other', pid: process.pid, purpose: 'other-operation'
+    }), 'utf8');
+    await assert.rejects(() => acquireProjectOperation(root, { purpose: 'wait', timeoutMs: 40, pollMs: 10 }),
+      (e) => e && e.code === 'ZKZ_OPERATION_BUSY');
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test('jlink sink reports stage percent and logs one line per finished bar', () => {
   const lines = [];
   const messages = [];
@@ -794,14 +929,18 @@ test('each extension registers its own mcp name', () => {
   assert.ok(native.indexOf("name: 'zkz_refresh_encoding_table'") >= 0);
   assert.ok(code.indexOf("name: 'zkz-code'") >= 0);
   assert.ok(keil.indexOf('syncKeilTree') < 0);
-  assert.ok(native.indexOf('zkz-keil') < 0);
-  assert.ok(native.indexOf('zkz-code') < 0);
+  assert.ok(native.indexOf("require('../../zkz-keil") < 0);
+  assert.ok(native.indexOf("require('../../zkz-code") < 0);
+  assert.ok(native.indexOf("'zkz-keil.agentStatus'") >= 0);
+  assert.ok(native.indexOf("'zkz-code.agentContext'") >= 0);
   assert.ok(code.indexOf('zkz-keil') < 0);
   assert.ok(code.indexOf('zkz-native') < 0);
   assert.ok(keil.indexOf('zkz-code') < 0);
   const status = keil.slice(keil.indexOf('async function keilStatusText'), keil.indexOf('function switchToFlavor'));
   assert.ok(status.indexOf("require('./keil_layout')") >= 0);
   assert.ok(status.indexOf("loadShared('keil_layout')") < 0);
+  assert.ok(status.indexOf('includeFlash && pre.artifacts.hex.exists') >= 0);
+  assert.ok(status.indexOf('checked: includeFlash') >= 0);
 });
 
 test('vscode mcp is written into the workspace mcp.json', () => {
@@ -860,6 +999,40 @@ test('vscode mcp is written into the workspace mcp.json', () => {
     assert.deepStrictEqual(left.inputs, []);
     fs.rmSync(dir, { recursive: true, force: true });
   });
+});
+
+test('vscode mcp accepts JSONC trailing commas and preserves developer fields', () => {
+  const fs = require('fs');
+  const os = require('os');
+  const path = require('path');
+  const { startAgentBridge } = require('../../shared/agent_mcp');
+  const subscriptions = [];
+  const saved = new Map();
+  const workspaceState = { get: (k, d) => saved.has(k) ? saved.get(k) : d, update: async (k, v) => { saved.set(k, v); } };
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'zkz-vscode-jsonc-'));
+  fs.mkdirSync(path.join(dir, 'Project', 'MDK-ARM(uV4)'), { recursive: true });
+  fs.writeFileSync(path.join(dir, 'Project', 'MDK-ARM(uV4)', 'b_01.uvproj'), '');
+  const file = path.join(dir, '.vscode', 'mcp.json');
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.writeFileSync(file, '{\n  "servers": {\n    "zkz-code": {\n      "dev": { "watch": "src/**/*.ts" },\n      "type": "http",\n      "url": "http://127.0.0.1:1/mcp",\n    },\n    "zkz-keil": {\n      "dev": { "watch": "keil/**/*.ts" },\n      "type": "http",\n      "url": "http://127.0.0.1:2/mcp",\n    },\n  },\n}\n', 'utf8');
+  const vscode = { workspace: { workspaceFolders: [{ uri: { fsPath: dir } }] } };
+  return startAgentBridge(vscode, { subscriptions, workspaceState }, { name: 'zkz-keil', tools: [], invoke: async () => 'ok' })
+    .then(() => {
+      const obj = JSON.parse(fs.readFileSync(file, 'utf8'));
+      assert.deepStrictEqual(obj.servers['zkz-code'].dev, { watch: 'src/**/*.ts' });
+      assert.deepStrictEqual(obj.servers['zkz-keil'].dev, { watch: 'keil/**/*.ts' });
+      assert.ok(/^http:\/\/127\.0\.0\.1:\d+\/mcp$/.test(obj.servers['zkz-keil'].url));
+      obj.servers['zkz-keil'].late = { enabled: true };
+      fs.writeFileSync(file, JSON.stringify(obj, null, 2) + '\n', 'utf8');
+      subscriptions[0].dispose();
+      assert.strictEqual(JSON.parse(fs.readFileSync(file, 'utf8')).servers['zkz-keil'], undefined);
+      return startAgentBridge(vscode, { subscriptions, workspaceState }, { name: 'zkz-keil', tools: [], invoke: async () => 'ok' });
+    }).then(() => {
+      const obj = JSON.parse(fs.readFileSync(file, 'utf8'));
+      assert.deepStrictEqual(obj.servers['zkz-keil'].dev, { watch: 'keil/**/*.ts' });
+      assert.deepStrictEqual(obj.servers['zkz-keil'].late, { enabled: true });
+      subscriptions[1].dispose();
+    }).finally(() => fs.rmSync(dir, { recursive: true, force: true }));
 });
 
 test('cursor mcp is written into the workspace mcp.json', () => {

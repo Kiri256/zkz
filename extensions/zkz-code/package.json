@@ -1,8 +1,8 @@
 {
   "name": "zkz-code",
   "displayName": "zkz Code",
-  "description": "yt_version macros, inactive #if folding, and clangd index.",
-  "version": "0.0.73",
+  "description": "Multi-configuration code context, virtual and impact clangd checks, preprocessor explanation, inactive #if folding, and compile_commands.",
+  "version": "0.0.89",
   "publisher": "zkz",
   "icon": "media/zkz-code.png",
   "engines": {
@@ -30,6 +30,10 @@
       {
         "command": "zkz-code.refreshCompileCommands",
         "title": "zkz Code: Refresh compile_commands"
+      },
+      {
+        "command": "zkz-code.switchFlavor",
+        "title": "zkz Code: Switch Flavor"
       },
       {
         "command": "zkz-code.restartClangd",

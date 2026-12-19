@@ -1,0 +1,1108 @@
+'use strict';
+
+const fs = require('fs');
+const path = require('path');
+const os = require('os');
+const crypto = require('crypto');
+const vscode = require('vscode');
+const loadShared = require('./load_shared');
+const { resolveMacroRoot } = require('./macros');
+const { buildCodeContext, readSource, compileCommandCovers } = require('./code_context');
+const { explainPreprocessor } = require('./preprocessor');
+const { requestCompileCommands } = require('./refresh_controller');
+const { runClangdCheck, runClangdChecks, runClangdNavigation } = require('./clangd_check');
+const { switchFlavor } = require('./flavor_switch');
+const { buildVariantContext, variantSignature } = require('./variant_context');
+const { listConfigurations, compileArguments, resolveTargetConfiguration } = require('./compile_commands');
+const { affectedTranslationUnits, normFile } = require('./include_graph');
+const {
+  codeContextView,
+  fileContextView,
+  preprocessorHints,
+  checkCppView,
+  dedupeDiagnosticNotes,
+  diagnosticEntriesFromList,
+  impactDiagnosticEntries,
+  diagnosticDeltaView,
+  makeImpactFollowup,
+  impactView
+} = require('./agent_context');
+const { loadRootMap, saveRootMap } = require('./agent_store');
+const { selectImpactUnits } = require('./impact_plan');
+const jobs = require('./agent_jobs');
+
+const C_EXT_RE = /\.(c|cpp|cc|cxx)$/i;
+const C_LIKE_RE = /\.(c|cpp|cc|cxx|h|hpp|hh|hxx)$/i;
+const IMPACT_CACHE_LIMIT = 16;
+const IMPACT_BASELINE_LIMIT = 32;
+const CHECK_CPP_BASELINE_LIMIT = 128;
+const impactResultCacheByRoot = new Map();
+const impactBaselineByRoot = new Map();
+const checkCppBaselineByRoot = new Map();
+const impactStoresLoaded = new Set();
+
+/** 返回指定工程的内存 Map，不存在时创建。扩展宿主调用。 */
+function rootMap(store, root) {
+  const key = path.resolve(String(root || ''));
+  if (!store.has(key)) store.set(key, new Map());
+  return store.get(key);
+}
+
+/** 把 Map 裁剪到指定条数，保留最近写入项。扩展宿主和测试线程调用。 */
+function trimMap(map, limit) {
+  while (map.size > limit) map.delete(map.keys().next().value);
+  return map;
+}
+
+/** 首次访问工程时从 .zkz/run 载入影响面缓存、影响面基线和 check_cpp 基线。扩展宿主调用。 */
+function ensureImpactStores(root) {
+  const key = path.resolve(String(root || ''));
+  if (impactStoresLoaded.has(key)) return;
+  impactStoresLoaded.add(key);
+  const cache = rootMap(impactResultCacheByRoot, key);
+  for (const pair of loadRootMap(key, 'impact-cache.json')) cache.set(pair[0], pair[1]);
+  trimMap(cache, IMPACT_CACHE_LIMIT);
+  const impact = rootMap(impactBaselineByRoot, key);
+  for (const pair of loadRootMap(key, 'impact-baseline.json')) impact.set(pair[0], pair[1]);
+  trimMap(impact, IMPACT_BASELINE_LIMIT);
+  const cpp = rootMap(checkCppBaselineByRoot, key);
+  for (const pair of loadRootMap(key, 'check-cpp-baseline.json')) cpp.set(pair[0], pair[1]);
+  trimMap(cpp, CHECK_CPP_BASELINE_LIMIT);
+}
+
+/** 把 clangd 命令绝对路径规范成平台统一形式，返回用于缓存键的设置副本。扩展宿主和测试线程调用。 */
+function cacheClangdSettings(settings) {
+  const out = Object.assign({}, settings || {});
+  if (out.command && path.isAbsolute(String(out.command))) out.command = path.resolve(String(out.command));
+  return out;
+}
+
+/** 返回当前编辑器窗口配对出的工程根。 */
+function activeRoot() {
+  return loadShared('pair').resolvePair().root;
+}
+
+/** 从文件路径解析所属 zkz 工程根，找不到时抛错。 */
+function rootForFile(file) {
+  try {
+    const root = loadShared('pair').resolvePair(file).root;
+    if (root) return root;
+  } catch (_) { /* 文件不在当前工作区时再按路径找工程 */ }
+  const found = resolveMacroRoot(file);
+  if (found) return found;
+  throw new Error('文件不在 zkz 工程中: ' + file);
+}
+
+/** 把工具参数中的绝对或相对文件路径解析成绝对路径。 */
+function resolveFileArg(args, root) {
+  const raw = args && args.file;
+  if (!raw || typeof raw !== 'string') throw new Error('缺少 file 参数');
+  if (path.isAbsolute(raw)) return path.resolve(raw);
+  return path.resolve(root || activeRoot(), raw);
+}
+
+/** 校验工具参数里的正整数行号。 */
+function lineArg(value, name) {
+  const n = Number(value);
+  if (!Number.isInteger(n) || n < 1) throw new Error(name + ' 必须是正整数');
+  return n;
+}
+
+/** 取上下文中的分支、机型、目标和工程，写入工具结果。 */
+function briefConfig(context) {
+  return {
+    branch: context.workspace.branch,
+    flavor: context.configuration.flavor,
+    target: context.configuration.target,
+    project: context.configuration.project
+  };
+}
+
+/** 执行只读上下文查询并按摘要或完整模式返回 JSON 对象。扩展宿主调用。 */
+function getCodeContextTool(args) {
+  return codeContextView(buildCodeContext(activeRoot()), args, {
+    defaultMacroNames: require('./lists').loadWorkspaceLists().macroKeys
+  });
+}
+
+/** 列出 F429、H750 的工程、Target 和当前选择，不写文件。 */
+function listConfigurationsTool() {
+  const root = activeRoot();
+  const context = buildCodeContext(root);
+  return Object.assign({
+    schema: 1,
+    readOnly: true,
+    revision: context.revision,
+    currentFlavor: context.configuration.flavor,
+    currentTarget: context.configuration.target
+  }, listConfigurations(root));
+}
+
+/** 返回某个文件对应的 Keil 参数、宏来源和冲突，不修改工作区。 */
+function fileContextTool(args) {
+  const file = resolveFileArg(args, '');
+  if (!C_LIKE_RE.test(file)) throw new Error('只能查询 C/C++ 源文件或头文件');
+  if (!readSource(file).exists) throw new Error('文件不存在: ' + file);
+  const root = rootForFile(file);
+  const context = buildCodeContext(root);
+  const variant = buildVariantContext(root, file, {
+    flavor: args && args.flavor,
+    target: args && args.target
+  });
+  const values = {};
+  const origins = {};
+  for (const name of Object.keys(variant.table.macros).sort()) {
+    values[name] = String(variant.table.macros[name] == null ? '' : variant.table.macros[name]);
+    origins[name] = variant.table.origins[name] || { kind: 'unknown', file: '', line: null };
+  }
+  return fileContextView({
+    schema: 1,
+    readOnly: true,
+    revision: context.revision,
+    file: file,
+    configuration: {
+      flavor: variant.flavor,
+      target: variant.target,
+      project: variant.projectFile,
+      virtual: variant.virtual,
+      fileCoverage: variant.fileCoverage,
+      compiler: variant.compiler,
+      unsupported: variant.unsupported,
+      ignored: variant.ignored
+    },
+    compileCommand: variant.entry ? {
+      arguments: variant.entry.arguments,
+      directory: variant.entry.directory
+    } : null,
+    targetFlags: variant.targetFlags,
+    fileFlags: variant.fileFlags,
+    macroSources: variant.macroSources,
+    macroConflicts: variant.macroConflicts,
+    effectiveMacros: { values: values, origins: origins }
+  }, args);
+}
+
+/** 解释指定文件行范围的条件编译并返回带版本的结果。 */
+function explainPreprocessorTool(args) {
+  const file = resolveFileArg(args, '');
+  if (!C_LIKE_RE.test(file)) throw new Error('只能解释 C/C++ 源文件或头文件');
+  const projectRoot = rootForFile(file);
+  const startLine = lineArg(args && args.startLine, 'startLine');
+  const endLine = args && args.endLine != null ? lineArg(args.endLine, 'endLine') : startLine;
+  if (endLine < startLine) throw new Error('endLine 不能小于 startLine');
+  const source = readSource(file);
+  if (!source.exists) throw new Error('文件不存在: ' + file);
+  const lineCount = source.text.split(/\r?\n/).length;
+  if (startLine > lineCount) throw new Error('startLine 超出文件行数 ' + lineCount);
+  const context = buildCodeContext(projectRoot);
+  const variant = buildVariantContext(projectRoot, file, {
+    flavor: args && args.flavor,
+    target: args && args.target
+  });
+  const explained = explainPreprocessor(source.text, variant.table.macros, {
+    sources: variant.table.origins,
+    filePath: file,
+    startLine: startLine,
+    endLine: Math.min(endLine, lineCount)
+  });
+  const extra = preprocessorHints(explained);
+  return {
+    schema: 1,
+    readOnly: true,
+    revision: context.revision,
+    file: file,
+    source: { kind: source.source, digest: source.digest },
+    configuration: briefConfig(context),
+    analysisConfiguration: {
+      flavor: variant.flavor,
+      target: variant.target,
+      virtual: variant.virtual,
+      fileCoverage: variant.fileCoverage,
+      compiler: variant.compiler,
+      unsupported: variant.unsupported,
+      ignored: variant.ignored
+    },
+    macroTableKey: variant.table.key,
+    macroConflicts: variant.macroConflicts,
+    range: explained.range,
+    state: explained.state,
+    segments: explained.segments,
+    unknownMacros: extra.unknownMacros,
+    hints: extra.hints
+  };
+}
+
+/** 返回 VS Code 系产品可能安装托管 clangd 的目录。 */
+function installCandidates() {
+  const roots = [];
+  const appData = process.env.APPDATA || (process.platform === 'win32' ? path.join(os.homedir(), 'AppData', 'Roaming') : '');
+  if (appData) {
+    const products = ['Code', 'Cursor', 'VSCodium'];
+    for (let i = 0; i < products.length; i++) {
+      roots.push(path.join(appData, products[i], 'User', 'globalStorage', 'llvm-vs-code-extensions.vscode-clangd', 'install'));
+    }
+  }
+  return roots;
+}
+
+/** 把目录名中的版本号转换成可比较的分数。 */
+function versionScore(name) {
+  const m = String(name || '').match(/^(\d+)(?:\.(\d+))?(?:\.(\d+))?/);
+  if (!m) return -1;
+  return Number(m[1]) * 1000000 + Number(m[2] || 0) * 1000 + Number(m[3] || 0);
+}
+
+/** 查找版本最高的已下载 clangd 可执行文件，找不到返回空串。 */
+function findManagedClangd() {
+  let best = '';
+  let bestScore = -1;
+  const roots = installCandidates();
+  for (let i = 0; i < roots.length; i++) {
+    let versions = [];
+    try { versions = fs.readdirSync(roots[i]); } catch (_) { continue; }
+    versions.sort((a, b) => versionScore(b) - versionScore(a));
+    for (let v = 0; v < versions.length; v++) {
+      const score = versionScore(versions[v]);
+      if (score <= bestScore) break;
+      const base = path.join(roots[i], versions[v]);
+      const names = process.platform === 'win32' ? ['clangd.exe'] : ['clangd'];
+      const stack = [{ dir: base, depth: 0 }];
+      let found = '';
+      while (stack.length) {
+        const item = stack.pop();
+        if (item.depth > 4) continue;
+        let children = [];
+        try { children = fs.readdirSync(item.dir, { withFileTypes: true }); } catch (_) { continue; }
+        for (let c = 0; c < children.length; c++) {
+          const child = children[c];
+          const full = path.join(item.dir, child.name);
+          if (child.isDirectory()) stack.push({ dir: full, depth: item.depth + 1 });
+          else if (names.indexOf(child.name.toLowerCase()) >= 0) {
+            found = full;
+            break;
+          }
+        }
+        if (found) break;
+      }
+      if (found) {
+        best = found;
+        bestScore = score;
+        break;
+      }
+    }
+  }
+  return best;
+}
+
+/** 读取当前工作区的 clangd 路径、参数和 fallback 标志。 */
+function clangdSettings(root) {
+  let config = null;
+  try {
+    const folder = vscode.workspace.getWorkspaceFolder && vscode.workspace.getWorkspaceFolder(vscode.Uri.file(root));
+    config = vscode.workspace.getConfiguration('clangd', folder ? folder.uri : null);
+  } catch (_) { config = vscode.workspace.getConfiguration('clangd'); }
+  const configured = String(config.get('path', 'clangd') || 'clangd').trim() || 'clangd';
+  let command = configured;
+  if (path.isAbsolute(configured)) {
+    if (fs.existsSync(configured)) command = configured;
+  } else if (configured.includes('/') || configured.includes('\\')) {
+    const resolved = path.resolve(root, configured);
+    if (fs.existsSync(resolved)) command = resolved;
+  } else if (configured === 'clangd') {
+    const managed = findManagedClangd();
+    if (managed) command = managed;
+  }
+  return {
+    command: command,
+    args: Array.isArray(config.get('arguments', [])) ? config.get('arguments', []).map(String) : [],
+    fallbackFlags: Array.isArray(config.get('fallbackFlags', [])) ? config.get('fallbackFlags', []).map(String) : []
+  };
+}
+
+/** 生成 verified=false 的统一校验失败结果。 */
+function failedVerification(state, message, extra) {
+  return Object.assign({
+    schema: 1,
+    verified: false,
+    state: state,
+    message: message,
+    diagnostics: [],
+    summary: { errors: 0, warnings: 0, information: 0, hints: 0, unknown: 0 }
+  }, extra || {});
+}
+
+/** 根据诊断确认状态及检查前后的源码和配置版本，决定结果能否算 verified。 */
+function settleVerification(checked, sourceDigest, afterSourceDigest, checkedRevision, afterRevision, common) {
+  if (!checked.confirmed) {
+    return failedVerification(checked.state === 'timeout' ? 'timeout' : 'unconfirmed', checked.message, common);
+  }
+  if (afterSourceDigest !== sourceDigest) {
+    return failedVerification('source-changed', 'clangd 检查期间文件内容发生了变化，本次诊断作废', common);
+  }
+  if (afterRevision !== checkedRevision) {
+    return failedVerification('configuration-changed', 'clangd 检查期间工程配置、宏或编译数据库发生变化，本次诊断作废', common);
+  }
+  return Object.assign({}, common, {
+    schema: 1,
+    verified: true,
+    state: checked.state,
+    message: checked.message,
+    diagnostics: checked.diagnostics,
+    summary: checked.summary
+  });
+}
+
+/** 刷新落后的数据库并用独立 clangd 校验文件，返回当前版本结果。 */
+async function verifyCppTool(args) {
+  const file = resolveFileArg(args, '');
+  if (!C_LIKE_RE.test(file)) throw new Error('只能校验 C/C++ 源文件或头文件');
+  const root = rootForFile(file);
+  const firstSource = readSource(file);
+  if (!firstSource.exists) throw new Error('文件不存在: ' + file);
+
+  if (args && (args.flavor != null || args.target != null)) {
+    let variant;
+    try { variant = buildVariantContext(root, file, { flavor: args.flavor, target: args.target }); }
+    catch (e) {
+      return failedVerification('configuration-unavailable', String(e && e.message ? e.message : e), {
+        configurationMode: 'virtual', writesWorkspace: false
+      });
+    }
+    let entry = variant.entry;
+    if (!entry && C_LIKE_RE.test(file) && variant.fileCoverage !== 'header-target-only') {
+      return failedVerification('configuration-unavailable', '目标配置里没有这个源文件的编译参数', {
+        configurationMode: 'virtual', writesWorkspace: false,
+        configuration: { flavor: variant.flavor, target: variant.target, project: variant.projectFile },
+        fileCoverage: 'missing'
+      });
+    }
+    if (!entry) {
+      entry = {
+        file: file,
+        directory: variant.mdk,
+        arguments: compileArguments(variant.targetFlags, variant.mdk)
+      };
+    }
+    const checkedSignature = variantSignature(variant);
+    const context = buildCodeContext(root);
+    const source = readSource(file);
+    const settings = clangdSettings(root);
+    let checked;
+    try {
+      checked = await runClangdCheck({
+        root: root,
+        file: file,
+        text: source.text,
+        command: settings.command,
+        clangdArgs: settings.args,
+        fallbackFlags: settings.fallbackFlags,
+        compileCommands: [entry],
+        timeoutMs: args.timeoutMs
+      });
+    } catch (e) {
+      return failedVerification('clangd-unavailable', String(e && e.message ? e.message : e), {
+        revision: context.revision,
+        checkedRevision: checkedSignature,
+        configurationMode: 'virtual', writesWorkspace: false,
+        configuration: { flavor: variant.flavor, target: variant.target, project: variant.projectFile },
+        fileCoverage: variant.fileCoverage,
+        compiler: variant.compiler,
+        unsupported: variant.unsupported,
+        ignored: variant.ignored
+      });
+    }
+    const afterSource = readSource(file);
+    let afterSignature = '';
+    try { afterSignature = variantSignature(buildVariantContext(root, file, { flavor: args.flavor, target: args.target })); }
+    catch (_) { afterSignature = ''; }
+    const common = {
+      revision: context.revision,
+      checkedRevision: checkedSignature,
+      configurationMode: 'virtual',
+      writesWorkspace: false,
+      file: file,
+      fileDigest: source.digest,
+      configuration: { flavor: variant.flavor, target: variant.target, project: variant.projectFile },
+      compileCommandsRefreshed: false,
+      fileCoverage: variant.fileCoverage,
+      compiler: variant.compiler,
+      unsupported: variant.unsupported,
+      ignored: variant.ignored,
+      clangd: { command: checked.command, state: checked.state, confirmed: !!checked.confirmed }
+    };
+    return finishCppResult(settleVerification(
+      checked, source.digest, afterSource.digest,
+      checkedSignature, afterSignature, common
+    ), args, root, file, settings);
+  }
+
+  let context = buildCodeContext(root);
+  let refreshed = false;
+  if (!context.configuration.projectExists) {
+    return failedVerification('configuration-unavailable', '找不到当前配置对应的 Keil 工程', {
+      revision: context.revision,
+      checkedRevision: context.revision,
+      configuration: briefConfig(context)
+    });
+  }
+  if (!context.compileCommands.current) {
+    try {
+      await requestCompileCommands(root, { log: () => { } });
+      refreshed = true;
+    } catch (e) {
+      return failedVerification('refresh-failed', String(e && e.message ? e.message : e), {
+        revision: context.revision,
+        checkedRevision: context.revision,
+        configuration: briefConfig(context)
+      });
+    }
+    context = buildCodeContext(root);
+  }
+  if (!context.configuration.projectExists) {
+    return failedVerification('configuration-unavailable', '找不到当前配置对应的 Keil 工程', {
+      revision: context.revision,
+      checkedRevision: context.revision,
+      configuration: briefConfig(context),
+      compileCommandsRefreshed: refreshed
+    });
+  }
+  if (!context.compileCommands.current) {
+    return failedVerification('configuration-unavailable', 'compile_commands.json 仍未跟上当前配置: ' + context.compileCommands.reasons.join(', '), {
+      revision: context.revision,
+      checkedRevision: context.revision,
+      configuration: briefConfig(context),
+      compileCommandsRefreshed: refreshed
+    });
+  }
+  const coverage = C_EXT_RE.test(file) ? compileCommandCovers(root, file) : null;
+  if (coverage === false) {
+    return failedVerification('configuration-unavailable', 'compile_commands.json 没有这个源文件的编译参数', {
+      revision: context.revision,
+      checkedRevision: context.revision,
+      configuration: briefConfig(context),
+      compileCommandsRefreshed: refreshed,
+      fileCoverage: 'missing'
+    });
+  }
+
+  const checkedRevision = context.revision;
+  const source = readSource(file);
+  const settings = clangdSettings(root);
+  let compiler = null;
+  let unsupported = [];
+  let ignored = [];
+  try {
+    const currentConfig = resolveTargetConfiguration(root, {});
+    const detail = currentConfig.built.details.find((item) => normFile(item.file) === normFile(file));
+    compiler = currentConfig.compiler;
+    unsupported = detail ? detail.unsupported : currentConfig.unsupported;
+    ignored = detail ? detail.ignored : currentConfig.ignored;
+  } catch (_) { /* 使用已经验证可用的磁盘编译数据库 */ }
+  let checked;
+  try {
+    checked = await runClangdCheck({
+      root: root,
+      file: file,
+      text: source.text,
+      command: settings.command,
+      clangdArgs: settings.args,
+      fallbackFlags: settings.fallbackFlags,
+      timeoutMs: args && args.timeoutMs
+    });
+  } catch (e) {
+    return failedVerification('clangd-unavailable', String(e && e.message ? e.message : e), {
+      revision: context.revision,
+      checkedRevision: checkedRevision,
+      configuration: briefConfig(context),
+      compileCommandsRefreshed: refreshed,
+      fileCoverage: coverage === null ? 'header' : 'direct'
+    });
+  }
+
+  const afterSource = readSource(file);
+  const afterContext = buildCodeContext(root);
+  const common = {
+    revision: afterContext.revision,
+    checkedRevision: checkedRevision,
+    file: file,
+    fileDigest: source.digest,
+    configuration: briefConfig(context),
+    configurationMode: 'workspace',
+    writesWorkspace: refreshed,
+    compiler: compiler,
+    unsupported: unsupported,
+    ignored: ignored,
+    compileCommandsRefreshed: refreshed,
+    fileCoverage: coverage === null ? 'header' : 'direct',
+    clangd: { command: checked.command, state: checked.state, confirmed: !!checked.confirmed }
+  };
+  return finishCppResult(settleVerification(
+    checked, source.digest, afterSource.digest,
+    checkedRevision, afterContext.revision, common
+  ), args, root, file, settings);
+}
+
+/** 汇总多组诊断数量。 */
+function addSummary(total, item) {
+  const keys = ['errors', 'warnings', 'information', 'hints', 'unknown'];
+  for (let i = 0; i < keys.length; i++) total[keys[i]] += Number(item && item[keys[i]] || 0);
+  return total;
+}
+
+/** 按文件规范化路径建立编译条目映射。 */
+function entryMap(entries) {
+  const map = new Map();
+  for (const entry of (entries || [])) {
+    if (entry && entry.file) map.set(normFile(entry.file), entry);
+  }
+  return map;
+}
+
+/** 读取内存编译配置和文件集合，生成用于发现并发变化的签名。 */
+function impactSignature(root, file, opts, entries) {
+  const variant = buildVariantContext(root, file, opts);
+  return JSON.stringify({
+    variant: variantSignature(variant),
+    entries: (entries || []).map((entry) => ({ file: normFile(entry.file), arguments: entry.arguments, directory: entry.directory }))
+  });
+}
+
+/** 按编译参数去重建立翻译单元宏表，返回供 include 图使用的查询函数。扩展宿主调用。 */
+function impactMacroResolver(root, config, opts) {
+  const byEntry = new Map();
+  const bySignature = new Map();
+  const entries = config && config.built && Array.isArray(config.built.entries) ? config.built.entries : [];
+  for (const entry of entries) {
+    const signature = JSON.stringify([entry.arguments || [], entry.directory || '']);
+    let info = bySignature.get(signature);
+    if (!info) {
+      try {
+        const variant = buildVariantContext(root, entry.file, opts);
+        info = { macros: variant.table.macros || {}, key: variant.table.key || '' };
+      } catch (_) {
+        info = { macros: {}, key: 'unavailable' };
+      }
+      bySignature.set(signature, info);
+    }
+    byEntry.set(entry, info);
+  }
+  return (entry) => byEntry.get(entry) || { macros: {}, key: 'unavailable' };
+}
+
+/** 生成影响面检查缓存键，返回基于目标摘要、配置、依赖指纹和 clangd 设置的 SHA-1。扩展宿主调用。 */
+function impactCacheKey(workspaceContext, file, targetDigest, beforeSignature, discovery, settings, selection) {
+  if (!discovery || !discovery.fingerprint) return '';
+  const normalized = cacheClangdSettings(settings);
+  let binary = null;
+  try {
+    const st = fs.statSync(settings.command);
+    binary = { path: normalized.command, size: st.size, mtimeMs: st.mtimeMs };
+  } catch (_) { binary = { path: normalized.command || '' }; }
+  return crypto.createHash('sha1').update(JSON.stringify({
+    revision: workspaceContext.revision,
+    file: normFile(file),
+    targetDigest: targetDigest,
+    beforeSignature: beforeSignature,
+    fingerprint: discovery.fingerprint,
+    clangd: normalized,
+    clangdBinary: binary,
+    selection: selection
+  })).digest('hex');
+}
+
+/** 把稳定的影响面结果放入有限缓存并持久化到 .zkz/run。扩展宿主调用。 */
+function rememberImpactResult(root, key, result) {
+  if (!key) return;
+  const cache = rootMap(impactResultCacheByRoot, root);
+  cache.delete(key);
+  cache.set(key, result);
+  trimMap(cache, IMPACT_CACHE_LIMIT);
+  try { saveRootMap(root, 'impact-cache.json', cache); } catch (_) { /* 缓存写失败不影响检查 */ }
+}
+
+/** 生成同一文件、配置和 clangd 设置下的影响面诊断基线键，返回 SHA-1。扩展宿主调用。 */
+function impactBaselineKey(file, config, settings) {
+  return crypto.createHash('sha1').update(JSON.stringify({
+    file: normFile(file),
+    flavor: config.flavor,
+    target: config.target,
+    clangd: settings ? cacheClangdSettings(settings) : null
+  })).digest('hex');
+}
+
+/** 按目录保存最近一次影响面诊断基线，限制数量避免长期占用内存。扩展宿主调用。 */
+function rememberImpactBaseline(root, key, entries) {
+  if (!key) return;
+  const baseline = rootMap(impactBaselineByRoot, root);
+  baseline.delete(key);
+  baseline.set(key, entries);
+  trimMap(baseline, IMPACT_BASELINE_LIMIT);
+  try { saveRootMap(root, 'impact-baseline.json', baseline); } catch (_) { /* 基线写失败不影响本次结果 */ }
+}
+
+/** 给影响面完整结果补充诊断增量、后续调用参数和摘要/完整视图，返回给 Agent 的对象。扩展宿主调用。 */
+function finishImpactResult(raw, args, options) {
+  const opts = options || {};
+  const diagnostics = raw.state === 'discovery-only' ? [] : impactDiagnosticEntries(raw);
+  const key = opts.settings ? impactBaselineKey(opts.file, opts.config, opts.settings) : '';
+  const baseline = key ? rootMap(impactBaselineByRoot, opts.root) : null;
+  const previous = key && baseline.has(key) ? baseline.get(key) : null;
+  const delta = raw.state === 'discovery-only'
+    ? { available: false, reason: 'discovery-only' }
+    : diagnosticDeltaView(previous, diagnostics, args, opts.root);
+  const coverage = raw.coverage || {};
+  const followup = makeImpactFollowup(opts.root, opts.file, opts.uniqueUnits, args, {
+    coverageComplete: !!coverage.complete,
+    truncated: !!coverage.truncated,
+    discoveryComplete: !!(coverage.discovery && coverage.discovery.complete)
+  });
+  const viewed = impactView(raw, args, {
+    root: opts.root,
+    delta: delta,
+    followup: followup,
+    cached: !!opts.cached
+  });
+  if (key && opts.canStoreBaseline) rememberImpactBaseline(opts.root, key, diagnostics);
+  return viewed;
+}
+
+/** 生成单文件诊断基线键，返回文件、配置版本和 clangd 设置的 SHA-1。扩展宿主调用。 */
+function checkCppBaselineKey(file, revision, settings) {
+  return crypto.createHash('sha1').update(JSON.stringify({
+    file: normFile(file), revision: revision || '',
+    clangd: settings ? cacheClangdSettings(settings) : null
+  })).digest('hex');
+}
+
+/** 给 check_cpp 结果补充持久化基线增量，并按需只显示新增诊断。扩展宿主调用。 */
+function finishCppResult(result, args, root, file, settings) {
+  ensureImpactStores(root);
+  const baseline = rootMap(checkCppBaselineByRoot, root);
+  const revision = result && (result.checkedRevision || result.revision) || '';
+  const key = checkCppBaselineKey(file, revision, settings);
+  const previous = baseline.has(key) ? baseline.get(key) : null;
+  const cleaned = dedupeDiagnosticNotes(result && result.diagnostics || []);
+  const current = diagnosticEntriesFromList(cleaned, result && result.file || file, 'file');
+  const delta = diagnosticDeltaView(previous, current, args, root);
+  const detail = args && args.detail != null ? String(args.detail).trim().toLowerCase() : 'summary';
+  const restrictNew = delta.available && detail !== 'full' && !(args && args.showAll);
+  let onlyNewKeys = null;
+  if (restrictNew) {
+    const old = new Set((previous || []).map((item) => item.key));
+    onlyNewKeys = new Set(current.filter((item) => !old.has(item.key)).map((item) => item.key));
+  }
+  const viewed = checkCppView(result, args, { delta: delta, onlyNewKeys: onlyNewKeys });
+  if (result && result.verified) {
+    baseline.set(key, current);
+    trimMap(baseline, CHECK_CPP_BASELINE_LIMIT);
+    try { saveRootMap(root, 'check-cpp-baseline.json', baseline); } catch (_) { /* 基线写失败不影响本次结果 */ }
+  }
+  return viewed;
+}
+
+/** 发现头文件可能影响的翻译单元，并用同一个 clangd 进程全部校验。只读工作区。 */
+async function checkImpactTool(args, onProgress) {
+  const file = resolveFileArg(args, '');
+  if (!C_LIKE_RE.test(file)) throw new Error('只能分析 C/C++ 源文件或头文件');
+  const root = rootForFile(file);
+  ensureImpactStores(root);
+  const workspaceContext = buildCodeContext(root);
+  const targetSource = readSource(file);
+  if (!targetSource.exists) throw new Error('文件不存在: ' + file);
+  const isHeader = !C_EXT_RE.test(file);
+  const opts = { flavor: args && args.flavor, target: args && args.target };
+  const discoverOnly = !!(args && args.checkDiagnostics === false);
+  let config;
+  try { config = resolveTargetConfiguration(root, opts); }
+  catch (e) {
+    return failedVerification('configuration-unavailable', String(e && e.message ? e.message : e), {
+      configurationMode: 'virtual', writesWorkspace: false
+    });
+  }
+  const byFile = entryMap(config.built.entries);
+  let units;
+  let discovery;
+  if (Array.isArray(args && args.translationUnits)) {
+    units = args.translationUnits.map((item) => path.isAbsolute(String(item)) ? path.resolve(String(item)) : path.resolve(root, String(item)));
+    discovery = { mode: 'explicit', complete: true, scannedFiles: units.length, unresolved: [], truncated: false };
+  } else if (!isHeader) {
+    units = [file];
+    discovery = { mode: 'source', complete: true, scannedFiles: 1, unresolved: [], truncated: false };
+  } else {
+    discovery = Object.assign({ mode: 'static-include-graph' }, affectedTranslationUnits(config.built.entries, file, {
+      macrosForEntry: impactMacroResolver(root, config, opts),
+      libraryDirs: require('./lists').loadWorkspaceLists().libraryDirNames
+    }));
+    units = discovery.translationUnits;
+  }
+  const defaultMaxUnits = discoverOnly ? 256 : 64;
+  const maxUnits = Math.min(256, Math.max(1, Number(args && args.maxTranslationUnits) || defaultMaxUnits));
+  const plan = selectImpactUnits(root, units, maxUnits, args && args.modules);
+  const uniqueUnits = plan.candidates;
+  const selected = plan.selected;
+  const selection = plan.selection;
+  const truncated = uniqueUnits.length > maxUnits;
+  if (typeof onProgress === 'function') {
+    try {
+      onProgress({ phase: 'discovered', discoveredUnits: units.length, requestedUnits: uniqueUnits.length,
+        selectedUnits: selected.length, truncated: truncated });
+    } catch (_) { /* 进度回调失败不影响检查 */ }
+  }
+  const unchecked = [];
+  const checkable = [];
+  const sources = new Map();
+  for (const unit of selected) {
+    const entry = byFile.get(normFile(unit));
+    const source = readSource(unit);
+    if (!entry) { unchecked.push({ file: unit, reason: 'not-in-compile-commands' }); continue; }
+    if (!source.exists) { unchecked.push({ file: unit, reason: 'source-missing' }); continue; }
+    checkable.push({ file: unit, entry: entry, source: source });
+    sources.set(normFile(unit), source);
+  }
+  const baseCoverageComplete = !truncated && !!discovery.complete && unchecked.length === 0 && checkable.length > 0;
+  const configuration = {
+    flavor: config.flavor, target: config.target, project: config.projectFile,
+    virtual: config.virtual, compiler: config.compiler,
+    unsupported: config.unsupported, ignored: config.ignored
+  };
+  if (!checkable.length) {
+    return failedVerification('no-affected-translation-units', '没有找到可校验的受影响翻译单元', {
+      configurationMode: 'virtual', writesWorkspace: false, configuration: configuration,
+      coverage: { complete: false, discovery: discovery, unchecked: unchecked, truncated: truncated }
+    });
+  }
+  if (discoverOnly) {
+    const zero = { errors: 0, warnings: 0, information: 0, hints: 0, unknown: 0 };
+    const raw = {
+      schema: 1,
+      verified: false,
+      state: 'discovery-only',
+      revision: workspaceContext.revision,
+      configurationMode: 'virtual',
+      writesWorkspace: false,
+      file: file,
+      fileDigest: targetSource.digest,
+      configuration: configuration,
+      coverage: {
+        complete: baseCoverageComplete,
+        discovery: discovery,
+        truncated: truncated,
+        selection: selection,
+        requestedUnits: uniqueUnits.length,
+        checkedUnits: 0,
+        unchecked: unchecked
+      },
+      diagnostics: zero,
+      units: checkable.map((item) => ({
+        file: item.file, verified: false, state: 'not-checked', diagnostics: [],
+        summary: Object.assign({}, zero), confirmed: false
+      })),
+      headerDiagnostics: [],
+      headerChecks: [],
+      headerVariantsTruncated: false,
+      clangd: null,
+      cached: false
+    };
+    if (typeof onProgress === 'function') {
+      try { onProgress({ phase: 'complete', requestedUnits: uniqueUnits.length, checkedUnits: 0, cached: false }); } catch (_) { /* ignore */ }
+    }
+    return finishImpactResult(raw, args, {
+      root: root, file: file, config: config, settings: null,
+      uniqueUnits: uniqueUnits, cached: false, canStoreBaseline: false
+    });
+  }
+  const entries = checkable.map((item) => item.entry);
+  let beforeSignature;
+  try { beforeSignature = impactSignature(root, file, opts, entries); }
+  catch (e) {
+    return failedVerification('configuration-changed', String(e && e.message ? e.message : e), {
+      configurationMode: 'virtual', writesWorkspace: false, configuration: configuration
+    });
+  }
+  const settings = clangdSettings(root);
+  const cacheKey = impactCacheKey(workspaceContext, file, targetSource.digest, beforeSignature, discovery, settings, selection);
+  const cache = rootMap(impactResultCacheByRoot, root);
+  if (cacheKey && cache.has(cacheKey)) {
+    const hit = cache.get(cacheKey);
+    cache.delete(cacheKey);
+    cache.set(cacheKey, hit);
+    try { saveRootMap(root, 'impact-cache.json', cache); } catch (_) { /* 缓存热更新失败不影响命中 */ }
+    if (typeof onProgress === 'function') {
+      try { onProgress({ phase: 'complete', requestedUnits: uniqueUnits.length,
+        checkedUnits: hit.coverage && hit.coverage.checkedUnits || 0, cached: true }); } catch (_) { /* ignore */ }
+    }
+    return finishImpactResult(hit, args, {
+      root: root, file: file, config: config, settings: settings,
+      uniqueUnits: uniqueUnits, cached: true, canStoreBaseline: true
+    });
+  }
+  const timeoutMs = Math.min(120000, Math.max(1000, Number(args && args.timeoutMs) || 45000));
+  const deadline = Date.now() + timeoutMs;
+  let checked;
+  const headerChecks = [];
+  let headerVariantsTruncated = false;
+  try {
+    if (isHeader) {
+      const unique = new Map();
+      for (const item of checkable) {
+        const sig = JSON.stringify(item.entry.arguments);
+        if (!unique.has(sig)) unique.set(sig, { arguments: item.entry.arguments.slice(), directory: item.entry.directory });
+      }
+      const variants = Array.from(unique.values());
+      headerVariantsTruncated = variants.length > 8;
+      for (const variant of variants.slice(0, 8)) {
+        const remaining = deadline - Date.now();
+        if (remaining <= 0) {
+          headerChecks.push({
+            state: 'timeout', confirmed: false, diagnostics: [],
+            summary: { errors: 0, warnings: 0, information: 0, hints: 0, unknown: 0 }
+          });
+          break;
+        }
+        const headerCheck = await runClangdCheck({
+          root: root, file: file, text: targetSource.text,
+          command: settings.command, clangdArgs: settings.args, fallbackFlags: settings.fallbackFlags,
+          compileCommands: [{ file: file, directory: variant.directory, arguments: variant.arguments }],
+          timeoutMs: remaining
+        });
+        headerChecks.push(headerCheck);
+        if (typeof onProgress === 'function') {
+          try {
+            onProgress({ phase: 'checking-header', headerVariantsDone: headerChecks.length,
+              headerVariantsTotal: Math.min(8, variants.length) });
+          } catch (_) { /* ignore */ }
+        }
+      }
+    }
+    if (typeof onProgress === 'function') {
+      try {
+        onProgress({ phase: 'checking', checkedUnits: 0, totalUnits: checkable.length, receivedUnits: 0 });
+      } catch (_) { /* ignore */ }
+    }
+    checked = await runClangdChecks({
+      root: root, command: settings.command, clangdArgs: settings.args,
+      fallbackFlags: settings.fallbackFlags, compileCommands: entries,
+      documents: checkable.map((item) => ({ file: item.file, text: item.source.text })),
+      timeoutMs: Math.max(1000, deadline - Date.now()),
+      onProgress: typeof onProgress === 'function' ? (item) => {
+        try {
+          onProgress({ phase: 'checking', checkedUnits: item.received, totalUnits: item.total || checkable.length,
+            receivedUnits: item.received, currentFile: item.file });
+        } catch (_) { /* ignore */ }
+      } : null
+    });
+  } catch (e) {
+    return failedVerification('clangd-unavailable', String(e && e.message ? e.message : e), {
+      configurationMode: 'virtual', writesWorkspace: false, configuration: configuration
+    });
+  }
+  const afterTarget = readSource(file);
+  const targetChanged = afterTarget.digest !== targetSource.digest;
+  let afterSignature = '';
+  let currentConfig = null;
+  try {
+    currentConfig = resolveTargetConfiguration(root, opts);
+    const currentMap = entryMap(currentConfig.built.entries);
+    const currentEntries = checkable.map((item) => currentMap.get(normFile(item.file))).filter(Boolean);
+    afterSignature = impactSignature(root, file, opts, currentEntries);
+  } catch (_) { afterSignature = ''; }
+  const configurationChanged = afterSignature !== beforeSignature;
+  const resultMap = new Map((checked.results || []).map((item) => [normFile(item.file), item]));
+  const total = { errors: 0, warnings: 0, information: 0, hints: 0, unknown: 0 };
+  const unitResults = [];
+  let sourceChanged = false;
+  for (const item of checkable) {
+    const result = resultMap.get(normFile(item.file));
+    const after = readSource(item.file);
+    const fileChanged = after.digest !== item.source.digest;
+    if (fileChanged) sourceChanged = true;
+    const unit = result || {
+      file: item.file, state: 'timeout', confirmed: false, diagnostics: [],
+      summary: { errors: 0, warnings: 0, information: 0, hints: 0, unknown: 0 }
+    };
+    const verified = !!unit.confirmed && !fileChanged && !targetChanged && !configurationChanged;
+    addSummary(total, unit.summary);
+    unitResults.push({
+      file: item.file, verified: verified, state: fileChanged ? 'source-changed' : unit.state,
+      diagnostics: unit.diagnostics || [], summary: unit.summary, confirmed: !!unit.confirmed
+    });
+  }
+  const headerDiagnostics = [];
+  const headerSeen = new Set();
+  const stable = !targetChanged && !configurationChanged;
+  const headerResults = [];
+  for (let i = 0; i < headerChecks.length; i++) {
+    const item = headerChecks[i];
+    const verifiedHeader = !!item.confirmed && stable;
+    const diagnostics = item.diagnostics || [];
+    for (const diagnostic of diagnostics) {
+      const key = [diagnostic.severity, diagnostic.line, diagnostic.column, diagnostic.code || '', diagnostic.message].join('|');
+      if (headerSeen.has(key)) continue;
+      headerSeen.add(key);
+      headerDiagnostics.push(diagnostic);
+      const bucket = diagnostic.severity === 'error' ? 'errors' : diagnostic.severity === 'warning' ? 'warnings'
+        : diagnostic.severity === 'information' ? 'information' : diagnostic.severity === 'hint' ? 'hints' : 'unknown';
+      total[bucket] += 1;
+    }
+    headerResults.push({ verified: verifiedHeader, state: item.state, confirmed: !!item.confirmed, diagnostics: diagnostics });
+  }
+  const headerCoverageComplete = !isHeader || (!headerVariantsTruncated && headerChecks.length > 0 && headerChecks.every((item) => item.confirmed));
+  const coverageComplete = baseCoverageComplete && headerCoverageComplete;
+  const allConfirmed = checked.confirmed && unitResults.every((item) => item.confirmed) && headerCoverageComplete;
+  let state = 'clean';
+  if (targetChanged || sourceChanged) state = 'source-changed';
+  else if (configurationChanged) state = 'configuration-changed';
+  else if (checked.state === 'timeout') state = 'timeout';
+  else if (!allConfirmed) state = 'unconfirmed';
+  else if (total.errors) state = 'errors';
+  else if (!coverageComplete) state = 'impact-incomplete';
+  const verified = allConfirmed && !targetChanged && !sourceChanged && !configurationChanged && coverageComplete;
+  const raw = {
+    schema: 1,
+    verified: verified,
+    state: state,
+    revision: workspaceContext.revision,
+    configurationMode: 'virtual',
+    writesWorkspace: false,
+    file: file,
+    fileDigest: targetSource.digest,
+    configuration: configuration,
+    coverage: {
+      complete: coverageComplete, discovery: discovery, truncated: truncated,
+      selection: selection,
+      requestedUnits: uniqueUnits.length, checkedUnits: checkable.length, unchecked: unchecked
+    },
+    diagnostics: total,
+    units: unitResults,
+    headerDiagnostics: headerDiagnostics,
+    headerChecks: headerResults,
+    headerVariantsTruncated: headerVariantsTruncated,
+    clangd: { command: checked.command, state: checked.state, confirmed: !!checked.confirmed },
+    cached: false
+  };
+  const canStoreBaseline = stable && allConfirmed;
+  if (cacheKey && canStoreBaseline) rememberImpactResult(root, cacheKey, raw);
+  if (typeof onProgress === 'function') {
+    try {
+      onProgress({ phase: 'complete', requestedUnits: uniqueUnits.length,
+        checkedUnits: checkable.length, cached: false });
+    } catch (_) { /* ignore */ }
+  }
+  return finishImpactResult(raw, args, {
+    root: root, file: file, config: config, settings: settings,
+    uniqueUnits: uniqueUnits, cached: false, canStoreBaseline: canStoreBaseline
+  });
+}
+
+/** 启动后台影响面检查并立即返回任务号。扩展宿主调用。 */
+function startImpactJob(args) {
+  const input = Object.assign({}, args || {});
+  delete input.background;
+  return jobs.startJob('impact', (progress) => checkImpactTool(input, progress));
+}
+
+/** 查询后台任务状态，完成时返回完整结果。扩展宿主调用。 */
+function jobStatusTool(args) {
+  const id = args && args.jobId != null ? String(args.jobId) : '';
+  if (!id) throw new Error('缺少 jobId');
+  return jobs.jobStatus(id) || { schema: 1, jobId: id, status: 'missing' };
+}
+
+/** 用 clangd 查询定义、引用、头文件链接和调用层次，返回结构化位置。扩展宿主调用。 */
+async function symbolContextTool(args) {
+  const file = resolveFileArg(args, '');
+  if (!C_LIKE_RE.test(file)) throw new Error('只能查询 C/C++ 源文件或头文件');
+  const root = rootForFile(file);
+  const source = readSource(file);
+  if (!source.exists) throw new Error('文件不存在: ' + file);
+  const line = lineArg(args && args.line, 'line');
+  const column = args && args.column != null ? lineArg(args.column, 'column') : 1;
+  const lineCount = source.text.split(/\r?\n/).length;
+  if (line > lineCount) throw new Error('line 超出文件行数 ' + lineCount);
+  const validActions = ['definition', 'references', 'callHierarchy', 'headers'];
+  let actions = args && args.actions != null ? args.actions : validActions;
+  if (!Array.isArray(actions)) throw new Error('actions 必须是字符串数组');
+  actions = Array.from(new Set(actions.map((item) => String(item || '').trim())))
+    .filter((item) => validActions.includes(item));
+  if (!actions.length) actions = validActions.slice();
+  const context = buildCodeContext(root);
+  const variantOpts = { flavor: args && args.flavor, target: args && args.target };
+  const variant = buildVariantContext(root, file, variantOpts);
+  const entry = variant.entry || {
+    file: file, directory: variant.mdk,
+    arguments: compileArguments(variant.targetFlags, variant.mdk)
+  };
+  const settings = clangdSettings(root);
+  try {
+    const nav = await runClangdNavigation({
+      root: root, file: file, text: source.text, line: line, column: column,
+      actions: actions, command: settings.command, clangdArgs: settings.args,
+      fallbackFlags: settings.fallbackFlags, compileCommands: [entry],
+      timeoutMs: args && args.timeoutMs
+    });
+    return {
+      schema: 1,
+      readOnly: true,
+      verified: true,
+      state: 'complete',
+      revision: context.revision,
+      file: file,
+      position: { line: line, column: column },
+      configuration: {
+        flavor: variant.flavor, target: variant.target, project: variant.projectFile,
+        virtual: variant.virtual, fileCoverage: variant.fileCoverage
+      },
+      actions: actions,
+      results: nav.results,
+      clangd: { command: nav.command, state: nav.state, confirmed: nav.confirmed }
+    };
+  } catch (e) {
+    return {
+      schema: 1, readOnly: true, verified: false, state: 'clangd-unavailable',
+      revision: context.revision, file: file, position: { line: line, column: column },
+      actions: actions, error: String(e && e.message ? e.message : e)
+    };
+  }
+}
+
+/** 经共享队列刷新编译数据库并返回实际落盘配置。 */
+async function refreshCompileCommandsTool() {
+  const root = activeRoot();
+  const refreshed = await requestCompileCommands(root, { log: () => { } });
+  const context = buildCodeContext(root);
+  return {
+    schema: 1,
+    refreshed: true,
+    revision: context.revision,
+    configuration: briefConfig(context),
+    compileCommands: {
+      path: context.compileCommands.path,
+      current: context.compileCommands.current,
+      reasons: context.compileCommands.reasons,
+      entries: context.compileCommands.entries,
+      digest: context.compileCommands.digest
+    },
+    result: refreshed
+  };
+}
+
+/** 切换当前工程机型，等待编译数据库同步完成并返回实际结果。 */
+async function switchFlavorTool(args) {
+  return switchFlavor(activeRoot(), args && args.flavor, { log: () => { } });
+}
+
+module.exports = {
+  getCodeContextTool,
+  listConfigurationsTool,
+  fileContextTool,
+  explainPreprocessorTool,
+  verifyCppTool,
+  checkImpactTool,
+  startImpactJob,
+  jobStatusTool,
+  symbolContextTool,
+  refreshCompileCommandsTool,
+  switchFlavorTool,
+  clangdSettings,
+  settleVerification
+};

@@ -4,9 +4,9 @@ const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
 const { XMLParser, XMLValidator } = require('fast-xml-parser');
-const { writeCompileCommandsStamp } = require('./cc_stamp');
+const { readHeadName, writeCompileCommandsStamp } = require('./cc_stamp');
 const loadShared = require('./load_shared');
-const { resolveKeilLayout: resolveShared, layoutOptionsFromGet } = loadShared('keil_layout');
+const { resolveKeilLayout: resolveShared, layoutOptionsFromGet, normalizeFlavor } = loadShared('keil_layout');
 const { get } = loadShared('zkz_settings');
 const { record: recordPerf } = loadShared('perf');
 
@@ -61,11 +61,91 @@ function pickTarget(targets, name) {
   throw err;
 }
 
-function flagsFromControls(vc) {
+function splitCompilerArgs(text) {
+  const out = [];
+  let cur = '';
+  let quote = '';
+  const raw = String(text || '');
+  for (let i = 0; i < raw.length; i++) {
+    const c = raw[i];
+    if (quote) {
+      if (c === quote) quote = '';
+      else cur += c;
+      continue;
+    }
+    if (c === '"' || c === "'") { quote = c; continue; }
+    if (/\s/.test(c)) {
+      if (cur) { out.push(cur); cur = ''; }
+      continue;
+    }
+    cur += c;
+  }
+  if (cur) out.push(cur);
+  return out;
+}
+
+/** 解析 MiscControls 中能映射到 clang 的参数，并记录被忽略或不支持的项。 */
+function analyzeMiscControls(text, mdk, scope) {
+  const tokens = splitCompilerArgs(text);
+  const out = {
+    defines: [], undefines: [], includes: [], preincludes: [], standard: [],
+    ignored: [], unsupported: []
+  };
+  const add = (kind, option, reason) => out[kind].push({ scope: scope, option: option, reason: reason });
+  for (let i = 0; i < tokens.length; i++) {
+    const token = tokens[i];
+    if (token === '-D' || token === '-U' || token === '-I' || token === '-include' || token === '--preinclude') {
+      const value = tokens[++i] || '';
+      if (!value) { add('unsupported', token, 'missing-value'); continue; }
+      if (token === '-D') out.defines.push(value);
+      else if (token === '-U') out.undefines.push(value);
+      else if (token === '-I') { const abs = absFromMdk(mdk, value); if (abs) out.includes.push(abs); }
+      else { const abs = absFromMdk(mdk, value); if (abs) out.preincludes.push(abs); }
+      continue;
+    }
+    if (token.startsWith('-D') && token.length > 2) { out.defines.push(token.slice(2)); continue; }
+    if (token.startsWith('-U') && token.length > 2) { out.undefines.push(token.slice(2)); continue; }
+    if (token.startsWith('-I') && token.length > 2) {
+      const abs = absFromMdk(mdk, token.slice(2));
+      if (abs) out.includes.push(abs);
+      continue;
+    }
+    if (token.startsWith('--define=')) { out.defines.push(token.slice(9)); continue; }
+    if (token.startsWith('--undefine=')) { out.undefines.push(token.slice(11)); continue; }
+    if (token.startsWith('--preinclude=')) {
+      const abs = absFromMdk(mdk, token.slice(13));
+      if (abs) out.preincludes.push(abs);
+      continue;
+    }
+    let std = token.match(/^(?:--c|--std=)(90|99|11)$/i);
+    if (!std) std = token.match(/^-std=(c|gnu)?(90|99|11)$/i);
+    if (std) {
+      const n = std[1] === 'c' || std[1] === 'gnu' ? std[2] : std[1];
+      const dialect = /gnu/i.test(token) ? 'gnu' : 'c';
+      out.standard.push('-std=' + dialect + n);
+      continue;
+    }
+    if (/^(--diag_|--remarks|-W|\/W)/i.test(token)) {
+      add('ignored', token, 'diagnostic-only');
+      continue;
+    }
+    add('unsupported', token, 'not-mapped-to-clang');
+  }
+  return out;
+}
+
+function flagsFromControls(vc, mdk, scope) {
+  const misc = analyzeMiscControls(tagText(vc, 'MiscControls'), mdk, scope);
+  const includes = splitList(tagText(vc, 'IncludePath'), ';')
+    .map((p) => absFromMdk(mdk, p)).filter(Boolean).concat(misc.includes);
   return {
-    defines: splitList(tagText(vc, 'Define'), ','),
-    undefines: splitList(tagText(vc, 'Undefine'), ','),
-    includes: splitList(tagText(vc, 'IncludePath'), ';')
+    defines: splitList(tagText(vc, 'Define'), ',').concat(misc.defines),
+    undefines: splitList(tagText(vc, 'Undefine'), ',').concat(misc.undefines),
+    includes: includes,
+    preincludes: misc.preincludes,
+    standard: misc.standard,
+    ignored: misc.ignored,
+    unsupported: misc.unsupported
   };
 }
 
@@ -76,16 +156,25 @@ function variousControls(node) {
 }
 
 /** 目标级宏、取消定义和头文件路径。 */
-function compilerFlags(targetXml) {
+function compilerFlags(targetXml, mdk) {
   const opt = targetXml.TargetOption || {};
-  return flagsFromControls(variousControls(opt));
+  const flags = flagsFromControls(variousControls(opt), mdk, 'target');
+  const targetArmAds = opt.TargetArmAds || {};
+  const cads = targetArmAds.Cads || opt.Cads || {};
+  if (tagText(cads, 'uC99') === '1') {
+    flags.standard.push(tagText(cads, 'uGnu') === '1' ? '-std=gnu99' : '-std=c99');
+  }
+  if (tagText(targetXml, 'uAC6') === '1' && tagText(cads, 'v6Lang')) {
+    flags.unsupported.push({ scope: 'target', option: 'v6Lang=' + tagText(cads, 'v6Lang'), reason: 'armclang-language-mode-not-mapped' });
+  }
+  return flags;
 }
 
 /** 文件自己的宏和头文件路径。追加在目标级后面，空字段不产生参数。 */
-function fileLevelFlags(fileXml) {
+function fileLevelFlags(fileXml, mdk) {
   const opt = fileXml && fileXml.FileOption;
-  if (!opt) return { defines: [], undefines: [], includes: [] };
-  return flagsFromControls(variousControls(opt));
+  if (!opt) return { defines: [], undefines: [], includes: [], preincludes: [], standard: [], ignored: [], unsupported: [] };
+  return flagsFromControls(variousControls(opt), mdk, 'file');
 }
 
 /** 这一层的源文件，加上子组里的源文件。 */
@@ -101,31 +190,69 @@ function filesInGroup(group) {
 
 function appendFlags(args, mdk, flags) {
   for (let i = 0; i < flags.includes.length; i++) {
-    const abs = absFromMdk(mdk, flags.includes[i]);
+    const abs = path.isAbsolute(flags.includes[i]) ? normPath(flags.includes[i]) : absFromMdk(mdk, flags.includes[i]);
     if (abs) args.push('-I' + abs);
+  }
+  for (let i = 0; i < (flags.preincludes || []).length; i++) {
+    const abs = path.isAbsolute(flags.preincludes[i]) ? normPath(flags.preincludes[i]) : absFromMdk(mdk, flags.preincludes[i]);
+    if (abs) args.push('-include', abs);
   }
   for (let i = 0; i < flags.undefines.length; i++) args.push('-U' + flags.undefines[i]);
   for (let i = 0; i < flags.defines.length; i++) args.push('-D' + flags.defines[i]);
+  for (let i = 0; i < (flags.standard || []).length; i++) args.push(flags.standard[i]);
   return args;
+}
+
+/** 只用一层或合并后的标志生成 clang 参数，供虚拟 header 校验使用。 */
+function compileArguments(flags, mdk) {
+  return appendFlags(['clang'], mdk, flags);
 }
 
 function isCSource(rel) {
   return /\.(c|cc|cpp|cxx)$/i.test(String(rel || ''));
 }
 
-function buildCompileCommands(xml, mdk, targetName) {
+function parseProject(xml) {
   const valid = XMLValidator.validate(xml);
   if (valid !== true) {
     const err = new Error('Invalid Keil XML: ' + valid.err.msg + ' (line ' + valid.err.line + ')');
     err.code = 'ZKZ_INVALID_XML';
     throw err;
   }
-  const project = new XMLParser({ parseTagValue: false, processEntities: true, htmlEntities: true }).parse(xml).Project || {};
+  return new XMLParser({ parseTagValue: false, processEntities: true, htmlEntities: true }).parse(xml).Project || {};
+}
+
+function compilerInfo(targetXml) {
+  const uAC6 = tagText(targetXml, 'uAC6');
+  const used = tagText(targetXml, 'pCCUsed');
+  const family = uAC6 === '1' ? 'armclang' : (used.indexOf('ARMCC') >= 0 || uAC6 === '0' ? 'armcc5' : 'keil');
+  return {
+    family: family,
+    uAC6: uAC6,
+    version: used,
+    fidelity: family === 'armclang' ? 'partial' : 'partial-armcc-builtins'
+  };
+}
+
+function buildCompileCommands(xml, mdk, targetName) {
+  const project = parseProject(xml);
   const target = pickTarget(list(project.Targets && project.Targets.Target), targetName);
-  const flags = compilerFlags(target);
-  const baseArgs = appendFlags(['clang'], mdk, flags);
+  const flags = compilerFlags(target, mdk);
+  const baseArgs = compileArguments(flags, mdk);
   const dir = normPath(mdk);
   const entries = [];
+  const details = [];
+  const unsupported = (flags.unsupported || []).map((x) => Object.assign({}, x));
+  const ignored = (flags.ignored || []).map((x) => Object.assign({}, x));
+  const compiler = compilerInfo(target);
+  if (compiler.family === 'armcc5') {
+    unsupported.push({ scope: 'compiler', option: compiler.version || 'ARMCC5', reason: 'clangd-does-not-emulate-all-armcc-builtins' });
+  } else if (compiler.family === 'armclang') {
+    unsupported.push({ scope: 'compiler', option: compiler.version || 'ARMCLANG', reason: 'clangd-uses-clang-frontend-and-may-differ-from-armclang' });
+  }
+  const targetArmAds = (target.TargetOption || {}).TargetArmAds || {};
+  const cpu = tagText(targetArmAds.ArmAdsMisc, 'AdsCpuType').replace(/^"|"$/g, '');
+  if (cpu) unsupported.push({ scope: 'target', option: cpu, reason: 'cpu-predefined-macros-not-fully-emulated' });
   const groups = list(target.Groups && target.Groups.Group);
   const files = [];
   for (let g = 0; g < groups.length; g++) {
@@ -142,13 +269,130 @@ function buildCompileCommands(xml, mdk, targetName) {
     if (!isCSource(rel)) continue;
     const file = absFromMdk(mdk, rel);
     if (!file) continue;
+    const own = fileLevelFlags(fileXml, mdk);
     entries.push({
-      arguments: appendFlags(baseArgs.slice(), mdk, fileLevelFlags(fileXml)),
+      arguments: appendFlags(baseArgs.slice(), mdk, own),
       directory: dir,
       file: file
     });
+    details.push({
+      file: file,
+      targetFlags: flags,
+      fileFlags: own,
+      unsupported: unsupported.concat(own.unsupported || []),
+      ignored: ignored.concat(own.ignored || []),
+      compiler: compiler
+    });
   }
-  return { target: tagText(target, 'TargetName'), entries: entries };
+  return {
+    target: tagText(target, 'TargetName'),
+    entries: entries,
+    details: details,
+    targetFlags: flags,
+    unsupported: unsupported,
+    ignored: ignored,
+    compiler: compiler
+  };
+}
+
+/** 按指定机型用共享布局算出工程、目录和目标，不改设置。 */
+function resolveKeilLayoutForFlavor(root, flavor) {
+  const want = normalizeFlavor(flavor);
+  return resolveShared(root, layoutOptionsFromGet(function (key, fallback) {
+    if (key === 'flavor') return want;
+    return get(root, 'keil', key, fallback);
+  }));
+}
+
+/** 读取一个 Keil 工程里的全部 Target，不写任何文件。 */
+function projectTargets(layout) {
+  if (!layout || !layout.projectFile || !fs.existsSync(layout.projectFile)) return [];
+  const xml = fs.readFileSync(layout.projectFile, 'utf8').replace(/^\uFEFF/, '');
+  const project = parseProject(xml);
+  const targets = list(project.Targets && project.Targets.Target);
+  const mdk = layout.mdk || layout.projectDir || path.dirname(layout.projectFile);
+  return targets.map((target) => {
+    const name = tagText(target, 'TargetName');
+    const built = buildCompileCommands(xml, mdk, name);
+    return {
+      name: name,
+      sourceCount: built.entries.length,
+      compiler: built.compiler,
+      defines: splitList(tagText(variousControls(target.TargetOption || {}), 'Define'), ','),
+      undefines: splitList(tagText(variousControls(target.TargetOption || {}), 'Undefine'), ','),
+      includeCount: splitList(tagText(variousControls(target.TargetOption || {}), 'IncludePath'), ';').length,
+      ignored: built.ignored,
+      unsupported: built.unsupported
+    };
+  });
+}
+
+/** 列出 F429、H750 的工程和可用 Target；只读文件。 */
+function listConfigurations(root) {
+  const current = resolveKeilLayout(root);
+  const configurations = [];
+  for (const flavor of ['f429', 'h750']) {
+    const layout = flavor === current.flavor ? current : resolveKeilLayoutForFlavor(root, flavor);
+    const exists = !!(layout && layout.projectFile && fs.existsSync(layout.projectFile));
+    const item = {
+      flavor: flavor,
+      label: flavor === 'h750' ? 'H750' : 'F429',
+      current: flavor === current.flavor,
+      project: layout && layout.projectFile || '',
+      exists: exists,
+      selectedTarget: layout && layout.defaultTarget || '',
+      targets: [],
+      error: null
+    };
+    if (exists) {
+      try { item.targets = projectTargets(layout); }
+      catch (e) { item.error = String(e && e.message ? e.message : e); }
+    }
+    configurations.push(item);
+  }
+  return { current: { flavor: current.flavor, target: current.defaultTarget || '' }, configurations: configurations };
+}
+
+/** 读取指定机型和目标的完整编译参数；只在内存中生成，不写工作区。 */
+function resolveTargetConfiguration(root, opts) {
+  const options = opts || {};
+  const current = resolveKeilLayout(root);
+  const flavor = options.flavor ? normalizeFlavor(options.flavor) : current.flavor;
+  const layout = flavor === current.flavor ? current : resolveKeilLayoutForFlavor(root, flavor);
+  if (!layout.projectFile || !fs.existsSync(layout.projectFile)) {
+    throw new Error('找不到 ' + (flavor === 'h750' ? 'H750' : 'F429') + ' 的 Keil 工程');
+  }
+  const targetName = options.target != null && String(options.target).trim()
+    ? String(options.target).trim() : (layout.defaultTarget || '');
+  const xml = fs.readFileSync(layout.projectFile, 'utf8').replace(/^\uFEFF/, '');
+  const mdk = layout.mdk || layout.projectDir || path.dirname(layout.projectFile);
+  const built = buildCompileCommands(xml, mdk, targetName);
+  return {
+    flavor: flavor,
+    requestedTarget: targetName,
+    target: built.target,
+    layout: layout,
+    projectFile: layout.projectFile,
+    mdk: mdk,
+    xml: xml,
+    built: built,
+    compiler: built.compiler,
+    unsupported: built.unsupported,
+    ignored: built.ignored,
+    virtual: !!(options.flavor && flavor !== current.flavor) || !!(options.target && targetName !== current.defaultTarget)
+  };
+}
+
+/** 在内存编译配置里找某个源文件的详细参数，没找到返回 null。 */
+function compileDetailForFile(config, file) {
+  if (!config || !config.built) return null;
+  const want = process.platform === 'win32' ? path.resolve(file).toLowerCase() : path.resolve(file);
+  const details = config.built.details || [];
+  for (let i = 0; i < details.length; i++) {
+    const got = process.platform === 'win32' ? path.resolve(details[i].file).toLowerCase() : path.resolve(details[i].file);
+    if (got === want) return details[i];
+  }
+  return null;
 }
 
 function projectFileOf(layout) {
@@ -162,13 +406,23 @@ function projectFileOf(layout) {
   return '';
 }
 
+/** 内容有变化时先写同目录临时文件再替换，返回是否改写过。 */
 function writeIfChanged(file, text) {
   try {
-    if (fs.readFileSync(file, 'utf8') === text) return;
+    if (fs.readFileSync(file, 'utf8') === text) return false;
   } catch (err) {
     if (err.code !== 'ENOENT') throw err;
   }
-  fs.writeFileSync(file, text, 'utf8');
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  const temp = file + '.tmp-' + process.pid + '-' + crypto.randomBytes(6).toString('hex');
+  try {
+    fs.writeFileSync(temp, text, 'utf8');
+    fs.renameSync(temp, file);
+  } catch (err) {
+    try { fs.unlinkSync(temp); } catch (_) { /* 临时文件可能还没建出来 */ }
+    throw err;
+  }
+  return true;
 }
 
 let compileCache = null;
@@ -180,7 +434,7 @@ function compileCommandsCachePath(root) {
 /** 这次工程内容的摘要。生成规则变了就换版本前缀，避免用上旧结果。扩展宿主线程调用。 */
 function compileCommandsCacheKey(mdk, xml, flavor, targetName) {
   return crypto.createHash('sha1')
-    .update('v4\0' + path.resolve(mdk))
+    .update('v5\0' + path.resolve(mdk))
     .update('\0' + xml)
     .update('\0' + (flavor || ''))
     .update('\0' + targetName)
@@ -207,12 +461,11 @@ function readPersistedCompileCommands(file, key) {
 /** 把这次解析结果写到磁盘。写失败不影响编译数据库。扩展宿主线程调用。 */
 function writePersistedCompileCommands(file, cached) {
   try {
-    fs.mkdirSync(path.dirname(file), { recursive: true });
-    fs.writeFileSync(file, JSON.stringify({
+    writeIfChanged(file, JSON.stringify({
       key: cached.key,
       text: cached.text,
       target: cached.target
-    }, null, 2) + '\n', 'utf8');
+    }, null, 2) + '\n');
   } catch (_) { /* 持久化失败仍继续写出 compile_commands */ }
 }
 
@@ -232,6 +485,7 @@ async function generateOnRoot(root, log) {
   const flavor = layout.flavor || '';
   if (log) log('generate compile_commands flavor=' + flavor + ' uvproj=' + path.basename(proj) + ' target=' + targetName);
   const xml = fs.readFileSync(proj, 'utf8').replace(/^\uFEFF/, '');
+  const projectDigest = crypto.createHash('sha1').update(xml, 'utf8').digest('hex');
   const cacheKey = compileCommandsCacheKey(mdk, xml, flavor, targetName);
   const cacheFile = compileCommandsCachePath(root);
   let memoryHit = false;
@@ -263,9 +517,18 @@ async function generateOnRoot(root, log) {
   const text = cached.text;
   const src = path.join(mdk, 'compile_commands.json');
   const dst = path.join(root, 'compile_commands.json');
-  writeIfChanged(src, text);
-  if (path.resolve(src) !== path.resolve(dst)) writeIfChanged(dst, text);
-  try { writeCompileCommandsStamp(root, { flavor: flavor, target: targetName }); } catch (_) { /* ignore */ }
+  const files = [];
+  if (writeIfChanged(src, text)) files.push(src);
+  if (path.resolve(src) !== path.resolve(dst) && writeIfChanged(dst, text)) files.push(dst);
+  try {
+    writeCompileCommandsStamp(root, {
+      flavor: flavor,
+      target: cached.target || targetName,
+      projectFile: proj,
+      projectDigest: projectDigest,
+      outputDigest: crypto.createHash('sha1').update(text, 'utf8').digest('hex')
+    });
+  } catch (_) { /* ignore */ }
   if (log) log('compile_commands.json ready: ' + dst + ' (' + cached.entries.length + ')');
   recordPerf(root, 'zkz-code.generateCompileCommands', {
     ms: Number(process.hrtime.bigint() - perfStart) / 1e6,
@@ -275,7 +538,18 @@ async function generateOnRoot(root, log) {
     cacheHit: cacheHit,
     memoryHit: memoryHit
   });
-  return 'generated';
+  return {
+    status: 'generated',
+    root: root,
+    file: dst,
+    files: files,
+    branch: readHeadName(root),
+    flavor: flavor,
+    target: cached.target || targetName,
+    entries: cached.entries.length,
+    cacheHit: cacheHit,
+    memoryHit: memoryHit
+  };
 }
 
 async function refreshCompileCommands(root, opts) {
@@ -285,7 +559,29 @@ async function refreshCompileCommands(root, opts) {
   if (force || !fs.existsSync(cc)) {
     return generateOnRoot(root, log);
   }
-  return 'exists';
+  const layout = resolveKeilLayout(root);
+  return {
+    status: 'exists',
+    root: root,
+    file: cc,
+    files: [],
+    branch: readHeadName(root),
+    flavor: layout.flavor || '',
+    target: layout.defaultTarget || '',
+    entries: null,
+    cacheHit: true,
+    memoryHit: false
+  };
 }
 
-module.exports = { resolveKeilLayout, refreshCompileCommands, buildCompileCommands };
+module.exports = {
+  resolveKeilLayout,
+  resolveKeilLayoutForFlavor,
+  refreshCompileCommands,
+  buildCompileCommands,
+  listConfigurations,
+  resolveTargetConfiguration,
+  compileDetailForFile,
+  analyzeMiscControls,
+  compileArguments
+};

@@ -2,6 +2,7 @@
 
 const fs = require('fs');
 const path = require('path');
+const crypto = require('crypto');
 
 function isOid(s) {
   return /^[0-9a-f]{40}$/i.test(s);
@@ -47,16 +48,29 @@ function readCompileCommandsStamp(root) {
   }
 }
 
+/** 原子写入编译数据库对应的分支、机型、工程和内容摘要。 */
 function writeCompileCommandsStamp(root, layout) {
   if (!root) return;
   const info = layout || {};
-  fs.mkdirSync(path.dirname(compileCommandsStampPath(root)), { recursive: true });
-  fs.writeFileSync(compileCommandsStampPath(root), JSON.stringify({
-    version: 1,
+  const file = compileCommandsStampPath(root);
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  const temp = file + '.tmp-' + process.pid + '-' + crypto.randomBytes(6).toString('hex');
+  const text = JSON.stringify({
+    version: 2,
     branch: readHeadName(root),
     flavor: info.flavor || '',
-    target: info.target || ''
-  }, null, 2) + '\n', 'utf8');
+    target: info.target || '',
+    project: info.projectFile || '',
+    projectDigest: info.projectDigest || '',
+    outputDigest: info.outputDigest || ''
+  }, null, 2) + '\n';
+  try {
+    fs.writeFileSync(temp, text, 'utf8');
+    fs.renameSync(temp, file);
+  } catch (err) {
+    try { fs.unlinkSync(temp); } catch (_) { /* ignore */ }
+    throw err;
+  }
 }
 
 /**

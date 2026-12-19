@@ -19,17 +19,25 @@ UV4 / J-Link / FLM / GDB / SVD / 设备名 / 速度 / QSPI 窗口的默认值在
 
 `launch.json` 的 `serverpath` 写 `${command:zkz-keil.jlinkGdbServerPath}`。启动调试时按顶层 `flavor` 读取当前机型的 `jlinkGdbServerPath`。该项为空时，用同机型 `jlinkPath` 旁边的 `JLinkGDBServerCL.exe`；`jlinkPath` 本身若已是 `JLinkGDBServer*.exe` 则直接用。
 
+## 构建状态与操作锁
+
+构建、重建、烧录、准备调试、切换机型、`zkz-code` 切换机型和 `zkz-native` 同步编烧树共用 `.zkz/run/project-operation.lock`。同一调用内的嵌套步骤复用外层锁；其他窗口或操作排队等待。锁的 `owner.json` 记录进程、用途、开始时间和随机令牌；进程退出后的死锁会自动清理。
+
+每次构建开始写 `.zkz/run/keil-build-state.json`，完成后更新为 `success`、`failed`、`inputs-changed`、`timeout` 或 `error`。状态包含机型、Target、工程、native 模式、Git HEAD、工程摘要、源码/头文件/库/链接脚本的元数据快照、退出码、诊断、诊断增量、HEX/AXF 大小和 SHA-256。构建前后快照不一致或产物被替换时，不会把产物当成当前源码对应版本。
+
+默认构建超时 10 分钟，可用 `.zkz/settings.jsonc` 的 `keil.buildTimeoutMs` 调整；Agent 调用还可单独传 `timeoutMs`。超时会终止 UV4 并写入 `timeout` 状态。MCP 调用会等待同工程的其他独占操作，锁等待和构建都受超时限制。
+
 ## 命令
 
 | 命令 | 说明 |
 | --- | --- |
 | `zkz-keil.keilBuild` | 增量编译，跑任务 Keil Build |
 | `zkz-keil.keilRebuild` | 重新编译 |
-| `zkz-keil.keilFlash` | 烧录。状态栏直接开始，不确认机型。调试还开着时在右下角问是否断开 |
+| `zkz-keil.keilFlash` | 烧录。先核对成功构建状态、源码/工程变化、HEX/AXF 摘要和地址范围；旧产物默认拒绝。调试还开着时在右下角问是否断开 |
 | `zkz-keil.prepareCortexDebug` | 准备 axf / gdb map，跑任务 Prepare Cortex Debug |
 | `zkz-keil.configureLaunch` | 配置调试，写入 `.vscode/launch.json` |
 
-MCP 协议在 `extensions/shared/agent_mcp.js`。本扩展启动时单独注册服务 `zkz-keil`。工具是查机型、按名称切换机型、编译、重新编译、烧录。状态会说明这次编译走真源，还是先同步编烧树。烧录走原来的 J-Link 路径：F429 只烧应用区，不整片擦除；调试还开着时先问是否断开。Cursor 写在该工程的 `.cursor/mcp.json`。VS Code 写在 `.vscode/mcp.json`。同一地址同步写入项目 `.codex/config.toml` 的 `[mcp_servers.zkz-keil]` 托管块，端口变化重写，停用删除。没有 Keil 工程时不启动。每个窗口按工作区听自己的端口，多个窗口可以同时用。过滤器开着时，编译会调用已安装的 `zkz-native` 去同步编烧树；没装那个扩展就直接报错，不会把真源当编烧树来编。过滤器关着时，只编真源，不需要另外两个扩展。
+MCP 协议在 `extensions/shared/agent_mcp.js`。本扩展启动时单独注册服务 `zkz-keil`。工具是查状态、按名称切换机型、编译、重新编译、烧录。`zkz_keil_status` 返回 JSON：当前工程、锁、上次构建、源码变化和 HEX/AXF 状态，并给出 `needsBuild`。默认不启动 J-Link 探测，`flash.checked=false`、`flash.ready=null`；传 `includeFlash=true` 才检查地址范围和调试占用并计算 `flash.ready`。`zkz_build` 和 `zkz_rebuild` 返回成败、输入是否变化、结构化诊断、`new / preexisting / resolved` 增量、产物和下一次建议动作；编译失败、超时和锁冲突也返回结构化结果。`zkz_build` 在源码、配置和产物均未变化时直接复用上次成功结果，返回 `skipped: "up-to-date"` 和 `requestDurationMs`，不启动 UV4；需要强制校验实际编译时传 `force=true`。诊断区分编译、汇编、链接阶段。烧录默认要求成功且未过期的构建产物；`allowStale=true` 才能强制烧旧产物，地址安全检查始终生效。Cursor 写在该工程的 `.cursor/mcp.json`。VS Code 写在 `.vscode/mcp.json`。同一地址同步写入项目 `.codex/config.toml` 的 `[mcp_servers.zkz-keil]` 托管块，端口变化重写，停用删除。没有 Keil 工程时不启动。每个窗口按工作区听自己的端口，多个窗口可以同时用。过滤器开着时，编译会调用已安装的 `zkz-native` 去同步编烧树；没装那个扩展就直接报错，不会把真源当编烧树来编。过滤器关着时，只编真源，不需要另外两个扩展。
 
 打开真源工程时，状态栏显示 `zkz-keil F429` 或 `zkz-keil H750`，机型来自 `.zkz/settings.jsonc` 顶层 `flavor`。点击可选编译、重新编译、烧录、准备调试、配置调试、切换机型。切换机型只对调顶层那一行和注释掉的另一行。日志在任务终端。过滤器已启用时，编译通知先是「同步编烧树」，同步完才是「Keil 编译」；重新编译的第二段是「Keil 重新编译」。
 

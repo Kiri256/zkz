@@ -41,10 +41,13 @@ native 覆盖编码识别、clean/smudge、真实 Git 过滤集成、编码表�
 | `restartClangd` | 状态栏菜单软重启 clangd，不删索引 |
 | `invalidateMacroImpactIndex` | 点了就清空 `index` 目录并保留预编译头 |
 | `restoreCmsisInclude` | 固定基线的 Include 恢复，已有文件跳过，恢复结果未暂存 |
+| `switchFlavor` | 切到 F429 / H750 后数据库跟上新目标；目标工程或生成失败时回滚原机型 |
 
 以上前缀为 `zkz-code.`。状态栏宏清单点击能跳到定义。`showCommandMenu` 的项目和执行结果应与命令一致。
 
 自动事件：启动时刷新徽章并折叠已打开源文件；保存或外部修改 `yt_version.h`、`.clangd` 后宏表、折叠与徽章更新。保存、外部修改或换分支后，`yt_version.h` 的宏有变化会在右下角提示是否清空 clangd 索引；点「清空索引」才整份删除并重启，预编译头保留，连续保存合并成一次。点「稍后」或关掉提示不删索引。普通源文件打开/切换只套用折叠。修改折叠设置后重新折叠；工作区文件夹变化刷新徽章。换分支后宏与编译数据库更新。`.zkz/settings.jsonc` 顶层 `flavor` 或当前机型的 target 变化后重写编译数据库；折叠开关等其它设置不触发。编译数据库没跟上当前分支或机型时 zkz-code 状态栏变黄，重载窗口后仍变黄并再刷一次。同分支提交/撤销不触发，也不把状态栏标黄。标记里还没有机型时，不因启动而整份重写。
+
+Agent MCP：`zkz_code_context` 返回当前配置、宏值及来源、编译数据库状态和 `revision`；修改工程 XML、宏或编目内容后版本应变化。`zkz_list_configurations` 列出两机型的全部 Target 和选项；`zkz_file_context` 显示 Target、文件、`.clangd`、`yt_version.h` 四层宏及冲突；不能映射的 `MiscControls` 和 ARMCC 内置宏差异进入 `unsupported`。`zkz_explain_preprocessor` 对嵌套 `#if` 给出 `active` / `inactive` / `unknown`，未知宏保持 `defined=null`，后续 `#else` 也能追溯到先前的未知宏；指定其他机型或 Target 时不改当前配置。`zkz_refresh_compile_commands`、自动刷新和手动命令并发时只串行落盘，最终文件与最后配置一致。`zkz_code_switch_flavor` 在目标工程有效时同时更新设置、标记和编译数据库；目标缺失或 XML 损坏时设置回到原机型，旧数据库仍可用，成功后不因文件监视再重复刷新。`zkz_check_cpp` 必须收到该文件 `didOpen(version=1)` 的 `publishDiagnostics` 才可返回 `verified=true`；指定机型或 Target 时通过内存编译参数校验，不写设置或编目。超时、文件变化、配置变化或没有当前版本诊断都返回 `verified=false`。真实 clangd 至少验证一个故意写错标识符的源文件返回 `errors`，一个正确文件返回 `clean`。`zkz_check_impact` 对头文件列出静态发现的翻译单元，在一个 clangd 进程内批量检查源文件，并按不同的源文件编译参数分别检查头文件；宏 include、缺失引号 include、截断或未检查文件不能标成完整。`zkz_build` / `zkz_rebuild` 的 JSON 对同一文件、行号、级别和消息去重，并保留 Keil 错误码、阶段和 `new / preexisting / resolved` 增量；构建前后源码快照变化时 `verified=false`。构建、重建、烧录、准备调试、两处切换机型和 native 同步编烧树共用工程操作锁。`zkz_keil_status` 在源码变化、产物差异、失败状态和调试占用后返回 `needsBuild` / `flash.ready=false`；`zkz_flash` 默认拒绝旧产物，只有 `allowStale=true` 才跳过时效检查。`zkz_native_file_status` / `zkz_native_check_files` 对普通 GBK 真源、emoji 不可编码、U+FFFD、库路径和本地配置路径给出稳定结果；查询不写文件。`zkz_native_status` 暴露全部拒绝和恢复记录且 revision 稳定；`zkz_native_sync_status` 不执行同步就能发现真源、编码、目标和库链接差异；`zkz_native_recover_local` 恢复可放回的快照并保留孤儿副本。启用、关闭、刷新、同步、本地配置和恢复都在共享工程操作锁内，Git 锁存在时刷新编码表失败。
 
 ## zkz-keil 命令和任务
 

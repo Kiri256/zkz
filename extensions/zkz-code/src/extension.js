@@ -27,15 +27,150 @@ function activate(context) {
   };
   ensureSettings();
   context.subscriptions.push(vscode.workspace.onDidChangeWorkspaceFolders(ensureSettings));
+  context.subscriptions.push(vscode.commands.registerCommand('zkz-code.agentContext', (args) => {
+    return require('./agent_tools').getCodeContextTool(args || {});
+  }));
   ifdefFold.activate(context, { commandPrefix: 'zkz-code' });
   void vscode.commands.executeCommand('setContext', 'zkzCode.enabled', true);
   loadShared('agent_mcp').startAgentBridge(vscode, context, {
     name: 'zkz-code',
     tools: [
       {
+        name: 'zkz_code_context',
+        description: '只读查询当前工程的分支、机型、Keil 目标和 compile_commands 状态。默认摘要自动包含 lists.macroKeys 常用宏；macroNames 可覆盖选择，detail=full 返回完整宏表。不改文件。',
+        inputSchema: {
+          type: 'object',
+          properties: {
+            detail: { type: 'string', enum: ['summary', 'full'], description: '默认 summary；full 返回原有完整结果' },
+            macroNames: { type: 'array', items: { type: 'string' }, description: '只返回这些宏的值和来源' }
+          }
+        },
+        annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true }
+      },
+      {
+        name: 'zkz_list_configurations',
+        description: '只读列出 F429、H750 的工程、全部 Keil Target、源文件数、原始宏和未转换的编译选项。不切换机型，不改文件。',
+        inputSchema: { type: 'object', properties: {} },
+        annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true }
+      },
+      {
+        name: 'zkz_file_context',
+        description: '只读返回指定 C/C++ 文件在某个机型或 Target 下的编译上下文。默认返回摘要；可用 macroNames 取指定宏，detail=full 返回完整参数和来源。不切换配置。',
+        inputSchema: {
+          type: 'object',
+          properties: {
+            file: { type: 'string', description: 'C/C++ 源文件或头文件' },
+            flavor: { type: 'string', enum: ['F429', 'H750'], description: '省略时分析当前机型' },
+            target: { type: 'string', description: '省略时使用该机型在设置中选定的 Target' },
+            detail: { type: 'string', enum: ['summary', 'full'], description: '默认 summary；full 返回完整编译参数和宏来源' },
+            macroNames: { type: 'array', items: { type: 'string' }, description: '只返回这些宏的值、来源和冲突' }
+          },
+          required: ['file']
+        },
+        annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true }
+      },
+      {
+        name: 'zkz_explain_preprocessor',
+        description: '只读解释 C/C++ 文件指定行范围经过的条件编译。可指定其他机型和 Target，在内存中合入对应目标的宏和文件级宏。返回 active、inactive、unknown、来源、未知原因和使用提示；不把未收录的宏当成 0。',
+        inputSchema: {
+          type: 'object',
+          properties: {
+            file: { type: 'string', description: '绝对路径；也可以用相对当前工程根的路径' },
+            startLine: { type: 'integer', minimum: 1, description: '起始行，从 1 开始' },
+            endLine: { type: 'integer', minimum: 1, description: '结束行；省略时只检查起始行' },
+            flavor: { type: 'string', enum: ['F429', 'H750'], description: '省略时分析当前机型' },
+            target: { type: 'string', description: '省略时使用对应机型的默认 Target' }
+          },
+          required: ['file', 'startLine']
+        },
+        annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true }
+      },
+      {
         name: 'zkz_refresh_compile_commands',
-        description: '按当前机型和工程重新生成 compile_commands.json。不编译，不烧录。',
-        inputSchema: { type: 'object', properties: {} }
+        description: '按当前分支、机型和工程重新生成 compile_commands.json，并返回实际结果和 revision。多个刷新会串行合并。会写工作区文件；不编译，不烧录。',
+        inputSchema: { type: 'object', properties: {} },
+        annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true }
+      },
+      {
+        name: 'zkz_code_switch_flavor',
+        description: '把当前工程切换到 F429 或 H750，等待 compile_commands.json 同步到新机型。目标工程缺失、生成失败或结果不一致时回滚原机型。会写 settings.jsonc 和 compile_commands.json；不编译，不烧录。',
+        inputSchema: {
+          type: 'object',
+          properties: {
+            flavor: { type: 'string', enum: ['F429', 'H750'], description: '目标机型' }
+          },
+          required: ['flavor']
+        },
+        annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true }
+      },
+      {
+        name: 'zkz_check_cpp',
+        description: '用独立 clangd 校验一个文件。指定 flavor 或 target 时只在内存中生成该配置的编译参数，不改设置和 compile_commands.json；都省略时使用当前配置。只有收到当前版本诊断且配置未变化才返回 verified=true。不编译，不烧录。',
+        inputSchema: {
+          type: 'object',
+          properties: {
+            file: { type: 'string', description: '要校验的 C/C++ 源文件或头文件' },
+            timeoutMs: { type: 'integer', minimum: 1000, maximum: 120000, description: '等待 clangd 返回当前版本诊断的最长时间，默认 45000 毫秒' },
+            flavor: { type: 'string', enum: ['F429', 'H750'], description: '虚拟校验的机型；会避开修改当前设置' },
+            target: { type: 'string', description: '虚拟校验的 Keil Target' },
+            detail: { type: 'string', enum: ['summary', 'full'], description: '默认 summary，去重重复说明并默认只返回 warning 及以上；full 返回全部诊断' },
+            minSeverity: { type: 'string', enum: ['error', 'warning', 'information', 'hint', 'all'], description: '最低返回级别；summary 默认 warning，full 默认 all' },
+            maxDiagnostics: { type: 'integer', minimum: 1, maximum: 500, description: '最多返回的诊断条数；summary 默认 20，full 默认不限' },
+            showAll: { type: 'boolean', description: '默认摘要只返回相对上次基线新增的诊断；true 时返回当前全部诊断' }
+          },
+          required: ['file']
+        },
+        annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true }
+      },
+      {
+        name: 'zkz_check_impact',
+        description: '只读查找头文件可能影响的翻译单元并批量校验。默认返回摘要、诊断增量、受影响单元和精确后续调用参数；detail=full 返回完整诊断。checkDiagnostics=false 只发现不启动 clangd。可指定其他机型或 Target，不切配置、不写工作区。',
+        inputSchema: {
+          type: 'object',
+          properties: {
+            file: { type: 'string', description: '源文件或头文件' },
+            flavor: { type: 'string', enum: ['F429', 'H750'] },
+            target: { type: 'string' },
+            translationUnits: { type: 'array', items: { type: 'string' }, description: '显式指定翻译单元，跳过静态 include 发现' },
+            maxTranslationUnits: { type: 'integer', minimum: 1, maximum: 256, description: '最多检查多少个翻译单元，默认 64；截断时 verified=false' },
+            timeoutMs: { type: 'integer', minimum: 1000, maximum: 120000 },
+            detail: { type: 'string', enum: ['summary', 'full'], description: '默认 summary；full 返回全部单元和完整诊断' },
+            checkDiagnostics: { type: 'boolean', description: '默认 true；false 时只发现受影响单元，不启动 clangd' },
+            includeWarnings: { type: 'boolean', description: '摘要默认只带错误单元；true 时也把警告单元和警告诊断放进摘要' },
+            modules: { type: 'array', items: { type: 'string' }, description: '只分析和分层选择这些模块或目录，如 core_motion、core/core_process、driver' },
+            background: { type: 'boolean', description: 'true 时立即返回 jobId，用 zkz_job_status 查询进度和结果' }
+          },
+          required: ['file']
+        },
+        annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true }
+      },
+      {
+        name: 'zkz_job_status',
+        description: '查询后台任务状态。任务完成时返回 result，失败时返回 error。',
+        inputSchema: {
+          type: 'object',
+          properties: { jobId: { type: 'string', description: 'zkz_check_impact background=true 返回的任务号' } },
+          required: ['jobId']
+        },
+        annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true }
+      },
+      {
+        name: 'zkz_symbol_context',
+        description: '用 clangd 查询指定位置的符号定义、引用、调用层次和当前文件的头文件链接。只读，不修改代码。',
+        inputSchema: {
+          type: 'object',
+          properties: {
+            file: { type: 'string' },
+            line: { type: 'integer', minimum: 1 },
+            column: { type: 'integer', minimum: 1 },
+            actions: { type: 'array', items: { type: 'string', enum: ['definition', 'references', 'callHierarchy', 'headers'] } },
+            flavor: { type: 'string', enum: ['F429', 'H750'] },
+            target: { type: 'string' },
+            timeoutMs: { type: 'integer', minimum: 1000, maximum: 60000 }
+          },
+          required: ['file', 'line']
+        },
+        annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true }
       }
     ],
     invoke: invokeAgentTool
@@ -43,10 +178,22 @@ function activate(context) {
 }
 
 // 执行本扩展 MCP 上的工具。返回给代理的文本。扩展宿主调用。
-async function invokeAgentTool(name) {
-  if (name !== 'zkz_refresh_compile_commands') throw new Error('未知工具 ' + name);
-  await require('./status').refreshCompileCommands();
-  return 'compile_commands 已刷新';
+/** 执行 MCP 工具并把结构化结果序列化为紧凑 JSON。 */
+async function invokeAgentTool(name, args) {
+  const tools = require('./agent_tools');
+  let value;
+  if (name === 'zkz_code_context') value = tools.getCodeContextTool(args);
+  else if (name === 'zkz_list_configurations') value = tools.listConfigurationsTool(args);
+  else if (name === 'zkz_file_context') value = tools.fileContextTool(args);
+  else if (name === 'zkz_explain_preprocessor') value = tools.explainPreprocessorTool(args);
+  else if (name === 'zkz_refresh_compile_commands') value = await tools.refreshCompileCommandsTool(args);
+  else if (name === 'zkz_code_switch_flavor') value = await tools.switchFlavorTool(args);
+  else if (name === 'zkz_check_cpp') value = await tools.verifyCppTool(args);
+  else if (name === 'zkz_check_impact') value = args && args.background ? tools.startImpactJob(args) : await tools.checkImpactTool(args);
+  else if (name === 'zkz_job_status') value = tools.jobStatusTool(args);
+  else if (name === 'zkz_symbol_context') value = await tools.symbolContextTool(args);
+  else throw new Error('未知工具 ' + name);
+  return JSON.stringify(value);
 }
 
 function deactivate() {

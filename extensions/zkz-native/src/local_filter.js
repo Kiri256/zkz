@@ -667,6 +667,71 @@ function stopLocalWatch(repoRoot) {
   } catch (_) { /* ignore */ }
 }
 
+/** 列出本地配置临时副本目录中的普通文件。 */
+function listLocalKeepFiles(repoRoot) {
+  const root = path.resolve(localKeepRoot(repoRoot));
+  const out = [];
+  const walk = (dir) => {
+    let entries = [];
+    try { entries = fs.readdirSync(dir, { withFileTypes: true }); } catch (_) { return; }
+    for (const ent of entries) {
+      const abs = path.join(dir, ent.name);
+      if (ent.isDirectory()) walk(abs);
+      else if (ent.isFile()) out.push(slashRel(path.relative(root, abs)));
+    }
+  };
+  walk(root);
+  out.sort();
+  return out;
+}
+
+/** 返回尚未恢复的本地配置快照和副本，不修改任何文件。 */
+function pendingLocalState(repoRoot) {
+  const dir = runDir(repoRoot);
+  const snapshots = [];
+  let names = [];
+  try { names = fs.readdirSync(dir); } catch (_) { names = []; }
+  for (const name of names.sort()) {
+    if (name.indexOf('shim-snap-') !== 0 && name.indexOf('shim-hold-') !== 0) continue;
+    const file = path.join(dir, name);
+    let text = '';
+    let ageMs = null;
+    try {
+      text = fs.readFileSync(file, 'utf8');
+      ageMs = Math.max(0, Date.now() - fs.statSync(file).mtimeMs);
+    } catch (_) { continue; }
+    const parsed = parseSnap(text);
+    snapshots.push({
+      file: name, ageMs: ageMs,
+      moved: parsed.moved.slice(), copied: parsed.copied.slice(),
+      pendingCount: parsed.moved.length + parsed.copied.length
+    });
+  }
+  const keepFiles = listLocalKeepFiles(repoRoot);
+  const snapshotFiles = new Set();
+  for (const snap of snapshots) {
+    for (const rel of snap.moved) snapshotFiles.add(slashRel(rel));
+    for (const rel of snap.copied) snapshotFiles.add(slashRel(rel));
+  }
+  const orphanFiles = keepFiles.filter((rel) => !snapshotFiles.has(rel));
+  return {
+    pending: snapshots.length > 0 || keepFiles.length > 0,
+    snapshots: snapshots,
+    keepFiles: keepFiles,
+    orphanFiles: orphanFiles,
+    recoverable: snapshots.length > 0
+  };
+}
+
+/** 尝试恢复全部本地配置快照；无法放回的文件继续保留并返回剩余状态。 */
+function recoverLocal(repoRoot) {
+  const before = pendingLocalState(repoRoot);
+  const dir = runDir(repoRoot);
+  for (const snap of before.snapshots) forgetSnapList(repoRoot, path.join(dir, snap.file));
+  const after = pendingLocalState(repoRoot);
+  return { before: before, after: after, recovered: !after.pending, remaining: after.pending };
+}
+
 if (require.main === module) {
   const shimCmd = process.argv[2];
   if (shimCmd === 'shim-prepare' || shimCmd === 'shim-restore') {
@@ -691,5 +756,7 @@ module.exports = {
   stopLocalWatch,
   shimPrepare,
   shimRestore,
+  pendingLocalState,
+  recoverLocal,
   LOCAL_FLAG
 };

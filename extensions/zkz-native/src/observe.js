@@ -201,6 +201,11 @@ function recordHandshakeReject(repoRoot, first) {
   } catch (_) { /* ignore */ }
 }
 
+/** 读取最近一次 filter 握手失败记录；不存在返回 null。 */
+function loadHandshakeReject(repoRoot) {
+  return readJson(handshakeRejectPath(repoRoot), null);
+}
+
 function recordFilterFail(repoRoot, msg) {
   if (!repoRoot) return loadFilterFail('');
   try {
@@ -313,6 +318,7 @@ module.exports = {
   resetFilterFail,
   markFilterFailNotified,
   recordHandshakeReject,
+  loadHandshakeReject,
   loadCommitRejects,
   recordCommitReject,
   clearCommitReject,

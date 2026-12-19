@@ -19,7 +19,7 @@
 
 `native.enabled`、`native.glob`、`native.local` 写在 `.zkz/settings.jsonc`。`native.enabled` 是过滤器开关，扩展把它同步到仓库的 `filter.zkznative`。没有这项时沿用当前 Git 开关并写回，不因为补上默认值而打开或关掉。菜单「过滤器 开 / 关」改这一项。工作区不干净时不能启用。`native.glob` 是逗号分隔的属性模式，默认 `*.c,*.h`。过滤规则、clean/smudge、编码表、启用和关闭时改写工作区、编码对不上的检查、提交检查和编烧树都用它。库目录仍由 `lists.libraryDirNames` 排除。`native.enabled` 和 `native.local` 的默认是关。设置文件里没有这两项时，包括第一次生成这个文件，都沿用当前 Git 开关并写回，不会因为补默认值而打开或关掉。
 
-MCP 协议在 `extensions/shared/agent_mcp.js`。本扩展启动时单独注册服务 `zkz-native`。工具是看状态、刷新编码表、同步编烧树。状态包含过滤器、本地配置、工作区是否有未提交改动，以及编码不一致的文件。刷新编码表不改过滤器开关。Cursor 写在该工程的 `.cursor/mcp.json`。VS Code 写在 `.vscode/mcp.json`。同一地址同步写入项目 `.codex/config.toml` 的 `[mcp_servers.zkz-native]` 托管块，端口变化重写，停用删除。每个窗口按工作区听自己的端口，多个窗口可以同时用。不依赖 `zkz-keil` 或 `zkz-code`。
+MCP 协议在 `extensions/shared/agent_mcp.js`。本扩展启动时单独注册服务 `zkz-native`。`zkz_native_status` 返回带 `revision` 的 JSON：过滤器、本地配置、编码表、不一致文件、往返失败、丢字符、提交和握手拒绝、库告警、Git/工程锁、本地恢复和编烧树差异。`zkz_native_file_status` 判断单个文件能否安全编辑和提交；`zkz_native_check_files` 模拟 clean/smudge 往返，默认返回每个文件，传 `detail=summary` 时只列出阻断、警告或需要处理的文件，并用 `omittedFiles` 记录省略数量；`zkz_native_sync_status` 只读比较编烧树；`zkz_native_recovery_status` / `zkz_native_recover_local` 查询和恢复中断快照。`zkz_preflight` 一次汇总 Git 改动、native 编辑安全、代码上下文和 Keil 构建状态；跨扩展信息只通过 `zkz-code.agentContext` 和 `zkz-keil.agentStatus` 公共命令读取。刷新编码表和同步编烧树返回结构化 JSON。Cursor 写在该工程的 `.cursor/mcp.json`。VS Code 写在 `.vscode/mcp.json`。同一地址同步写入项目 `.codex/config.toml` 的 `[mcp_servers.zkz-native]` 托管块，端口变化重写，停用删除。每个窗口按工作区听自己的端口，多个窗口可以同时用。
 
 ## 命令
 
@@ -30,6 +30,11 @@ MCP 协议在 `extensions/shared/agent_mcp.js`。本扩展启动时单独注册�
 | `zkz-native.refreshTable` | 按 HEAD 重建编码表 |
 | `zkz-native.syncKeilTree` | 把工作区 clean 到 `.zkz/keil-native/` |
 | `zkz-native.toggleLocalConfig` | 开关本地配置。开着时，给 `.zkz/settings.jsonc` 里 `native.paths` 的已跟踪路径打上 `skip-worktree`，更改里不出现工作区修改。替身在检出、拉取、合并、变基、拣选、还原，以及 `reset --hard`、`--merge`、`--keep` 开始时把这些路径改名挪进 `.zkz/local`，结束后删掉 Git 写出的再挪回来。改名失败才逐个复制。目录正在被占用、列不全时不删工作区，副本留在 `.zkz/local`。`pre-commit` 把这些路径的索引收回 HEAD 的 blob，不改工作区 |
+| `zkz-native.recoverLocal` | 在工程操作锁内恢复 `.zkz/run/shim-snap-*` 对应的本地配置副本；无法放回的文件和没有快照的孤儿副本继续保留并报告 |
+
+启用、关闭、刷新编码表、同步编烧树、切换本地配置和恢复本地配置都使用共享工程操作锁，不会在 Keil 编译、烧录或切换机型期间改写源码、索引或编烧树。由 Keil 构建调用 `syncKeilTree` 时会识别外层令牌并作为同一次操作执行。写操作前还会检查 `.git/index.lock`、`HEAD.lock` 和 `packed-refs.lock`，Git 正在操作时拒绝刷新编码表。
+
+文件审计不写工作区。它区分普通真源、库目录、本地配置保护路径和未跟踪文件，按现有编码表模拟写回原编码与再次检出；GBK 无法表示的字符、会丢弃的 U+FFFD、BOM 和换行变化都会在提交前报告。库文件不经过过滤器，不会被判成可安全按 UTF-8 编辑；本地配置路径的修改会被标记为仅本地保留。
 
 `.zkz/settings.jsonc` 的 `native.paths` 是本地配置名单。开关记在本机 `zkz.localconfig`。开着时提交这些路径交出的是 HEAD 里的 blob，本机修改留在工作区。关掉之后，去掉 `skip-worktree`，差异重新出现在更改里。
 

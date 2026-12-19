@@ -387,4 +387,19 @@ function takeDirective(line, state) {
   return { body: taking ? body.trim() : '' };
 }
 
-module.exports = { evalPpExpr, evalPpExprResult, parseCInt, takeDirective };
+/**
+ * 快速跳过不含指令且不会改变块注释状态的行，返回该行真正的预处理指令。
+ * 扩展宿主和测试线程都调用。
+ */
+function directiveOfLine(line, state) {
+  const text = String(line || '');
+  const hold = state || { inBlock: false };
+  if (hold.inBlock) {
+    if (text.indexOf('*/') < 0) return '';
+  } else if (text.indexOf('/*') < 0 && !/^[ \t\r\f\v]*#/.test(text)) {
+    return '';
+  }
+  return takeDirective(text, hold).body;
+}
+
+module.exports = { evalPpExpr, evalPpExprResult, parseCInt, takeDirective, directiveOfLine };

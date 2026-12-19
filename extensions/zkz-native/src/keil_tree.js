@@ -30,6 +30,7 @@ function syncFingerprint(table, libraries) {
 
 function skipSyncPath(rel) {
   const parts = slashRel(rel).split('/');
+  if (/^build_output\.txt$/i.test(parts[parts.length - 1] || '')) return true;
   const inProject = parts[0] === 'Project' || parts.slice(0, 3).join('/') === 'H750/Projects/MDK-ARM';
   return parts.slice(0, -1).some(skipDirName) && !(inProject && keepProjectFile(rel));
 }
@@ -802,8 +803,82 @@ function syncKeilTree(repoRoot, emit) {
   };
 }
 
+/** 只读比较真源、编码表、仓库提交和当前编烧树，返回哪些文件或链接需要同步。 */
+function keilTreeStatus(repoRoot) {
+  const stamp = readJson(keilStampPath(repoRoot), null) || {};
+  const kn = keilNativeRoot(repoRoot);
+  const table = loadTable(repoRoot);
+  const head = currentHead(repoRoot) || '';
+  const listed = listWorktreeChanges(repoRoot);
+  const dirty = listed ? listed.dirty : null;
+  const untracked = listed ? listed.untracked : [];
+  const skipped = skipWorktreeSet(repoRoot);
+  const topDirList = libTopNames(repoRoot);
+  const libSet = new Set(topDirList.map((name) => name.toLowerCase()));
+  const isLibraryPath = (rel) => libSet.has(slashRel(rel).split('/')[0].toLowerCase());
+  const tops = new Set(listTopDirs(repoRoot, topDirList));
+  const paths = new Set([
+    ...Object.keys(stamp.files || {}),
+    ...Object.keys(stamp.targets || {}),
+    ...Object.keys(table || {}),
+    ...Array.from(dirty || []),
+    ...untracked,
+    ...collectProjectRels(repoRoot)
+  ]);
+  const staged = git(repoRoot, ['diff', '--name-only', '--no-renames', '-z', 'HEAD'], { allowFail: true });
+  if (staged && staged.status === 0) {
+    String(staged.stdout || '').split('\0').filter(Boolean).forEach((rel) => paths.add(slashRel(rel)));
+  }
+  const changed = [];
+  const reasons = new Set();
+  if (!stamp.files || stamp.version !== SYNC_VERSION) reasons.add('no-complete-stamp');
+  if (stamp.head && head && stamp.head !== head) reasons.add('head-changed');
+  if (!fs.existsSync(kn)) reasons.add('tree-missing');
+  for (const rel0 of Array.from(paths).sort()) {
+    const rel = slashRel(rel0);
+    if (!rel || isLibraryPath(rel) || skipSyncPath(rel)) continue;
+    if (!acceptSyncedRel(rel, stamp, isLibraryPath, tops, repoRoot)) continue;
+    const currentSource = sourceStamp(repoRoot, rel, dirty, skipped && skipped.has(rel));
+    const previousSource = stamp.files ? stamp.files[rel] || '' : '';
+    const target = path.join(kn, rel);
+    const targetStamp = fileStamp(target);
+    const previousTarget = stamp.targets ? stamp.targets[rel] || '' : '';
+    const previousKind = stamp.kinds ? stamp.kinds[rel] || '' : '';
+    const currentKind = isSourceExt(rel, repoRoot) ? (table[rel] || '') : '';
+    let reason = '';
+    if (currentSource && !previousSource) reason = 'new-source';
+    else if (!currentSource && previousSource) reason = 'source-removed';
+    else if (currentSource !== previousSource) reason = 'source-changed';
+    else if (currentKind !== previousKind) reason = 'encoding-changed';
+    else if (currentSource && !targetStamp) reason = 'target-missing';
+    else if (currentSource && targetStamp !== previousTarget) reason = 'target-changed';
+    if (reason) {
+      reasons.add(reason);
+      changed.push({ file: rel, reason: reason, expectedEncoding: currentKind || null });
+    }
+  }
+  const junctions = [];
+  for (const name of libTops(repoRoot)) {
+    const dst = path.join(kn, name);
+    const src = path.join(repoRoot, name);
+    try { if (!fs.statSync(src).isDirectory()) continue; } catch (_) { continue; }
+    if (!fs.existsSync(dst) || !isReparse(dst)) {
+      reasons.add('library-junction-changed');
+      junctions.push(name);
+    }
+  }
+  return {
+    fresh: reasons.size === 0, reasons: Array.from(reasons), head: head,
+    stampHead: stamp.head || '', stampVersion: stamp.version || null,
+    tableCount: Object.keys(table || {}).length,
+    changedFiles: changed.slice(0, 200), changedCount: changed.length, changedTruncated: changed.length > 200,
+    missingJunctions: junctions
+  };
+}
+
 module.exports = {
   syncKeilTree,
+  keilTreeStatus,
   keilNativeRoot,
   ensureRealParent,
   pruneMissing,

@@ -1320,6 +1320,19 @@ async function runAsync() {
   }
 
   try {
+    {
+      const audit = require('../src/agent_audit');
+      const root = fs.mkdtempSync(path.join(os.tmpdir(), 'zkz-native-status-json-'));
+      try {
+        fs.mkdirSync(path.join(root, '.zkz', 'run'), { recursive: true });
+        const first = await audit.nativeStatus(root);
+        const second = await audit.nativeStatus(root);
+        assert.strictEqual(first.schema, 1);
+        assert.strictEqual(first.revision, second.revision);
+        assert.ok(first.localRecovery && first.keilSync && first.filter);
+        ok('native status JSON keeps a stable revision without writing');
+      } finally { fs.rmSync(root, { recursive: true, force: true }); }
+    }
     const { PktReader } = require('../src/pktline');
     const stream = new Readable({ read() { } });
     const reader = new PktReader(stream);
@@ -3385,6 +3398,186 @@ test('same-branch encoding table records the new commit without rewriting files'
     noteTableHead(root, next);
     assert.strictEqual(loadMeta(root).head, next);
   } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});
+
+test('encoding simulation preserves GBK text and reports emoji and replacement loss', () => {
+  const audit = require('../src/agent_audit');
+  const mapped = { kind: 'Gbk', crlf: false };
+  const good = audit.simulateManaged(Buffer.from('int x = "中文";\n', 'utf8'), mapped);
+  assert.strictEqual(good.lossless, true);
+  assert.strictEqual(decodeCp936(good.blob), 'int x = "中文";\n');
+  const emoji = audit.simulateManaged(Buffer.from('int x = "中文😀";\n', 'utf8'), mapped);
+  assert.strictEqual(emoji.lossless, false);
+  assert.ok(/U\+1F600/.test(emoji.unencodable));
+  const replacement = audit.simulateManaged(Buffer.from('a\uFFFDb\n', 'utf8'), mapped);
+  assert.strictEqual(replacement.lossless, false);
+  assert.deepStrictEqual(replacement.drops, [1]);
+});
+
+test('file audit reports managed encoding, local-only paths, libraries and blocking edits', () => {
+  const fs = require('fs');
+  const os = require('os');
+  const path = require('path');
+  const { spawnSync } = require('child_process');
+  const audit = require('../src/agent_audit');
+  const { saveTable } = require('../src/enc_table');
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'zkz-native-audit-'));
+  try {
+    const git = (args) => spawnSync('git', args, { cwd: root, windowsHide: true, encoding: 'utf8' });
+    git(['init']);
+    git(['config', 'filter.zkznative.process', 'dummy']);
+    fs.mkdirSync(path.join(root, '.git', 'info'), { recursive: true });
+    fs.writeFileSync(path.join(root, '.git', 'info', 'attributes'), '*.c filter=zkznative\n', 'utf8');
+    fs.mkdirSync(path.join(root, 'User'), { recursive: true });
+    fs.mkdirSync(path.join(root, 'Libraries'), { recursive: true });
+    const file = path.join(root, 'User', 'a.c');
+    const lib = path.join(root, 'Libraries', 'x.c');
+    fs.writeFileSync(file, 'int x = "中文";\n', 'utf8');
+    fs.writeFileSync(lib, encodeCp936('int x = "库";\n'));
+    fs.mkdirSync(path.join(root, '.zkz'), { recursive: true });
+    fs.writeFileSync(path.join(root, '.zkz', 'settings.jsonc'), JSON.stringify({ native: { paths: ['User/a.c'] } }), 'utf8');
+    saveTable(root, { 'User/a.c': 'Gbk' });
+    let item = audit.fileStatus(root, file);
+    assert.strictEqual(item.filter.managed, true);
+    assert.strictEqual(item.encoding.storedKind, 'Gbk');
+    assert.strictEqual(item.edit.lossless, true);
+    assert.strictEqual(item.edit.commitMode, 'local-only');
+    const library = audit.fileStatus(root, lib);
+    assert.strictEqual(library.library, true);
+    assert.strictEqual(library.filter.managed, false);
+    assert.strictEqual(library.edit.safe, false);
+    fs.writeFileSync(file, 'int x = "中文😀";\n', 'utf8');
+    item = audit.fileStatus(root, file);
+    assert.strictEqual(item.edit.lossless, false);
+    assert.strictEqual(item.edit.blocking, true);
+    const checked = audit.checkFiles(root, [file, lib]);
+    assert.strictEqual(checked.ok, false);
+    assert.ok(checked.blockingFiles.indexOf('User/a.c') >= 0);
+    const good = path.join(root, 'User', 'good.c');
+    fs.writeFileSync(good, 'int ok;\n', 'utf8');
+    const compact = audit.checkFiles(root, [file, lib, good], { detail: 'summary' });
+    assert.strictEqual(compact.detail, 'summary');
+    assert.strictEqual(compact.files.length, 2);
+    assert.strictEqual(compact.omittedFiles, 1);
+    assert.ok(!compact.files.some((entry) => entry.rel === 'User/good.c'));
+    assert.throws(() => audit.checkFiles(root, [good], { detail: 'other' }), /full 或 summary/);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('preflight combines git changes, native safety, code context and build need', () => {
+  const fs = require('fs');
+  const os = require('os');
+  const path = require('path');
+  const { spawnSync } = require('child_process');
+  const audit = require('../src/agent_audit');
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'zkz-preflight-'));
+  try {
+    spawnSync('git', ['init'], { cwd: root, windowsHide: true, encoding: 'utf8' });
+    fs.writeFileSync(path.join(root, 'main.c'), 'int main(void) { return 0; }\n', 'utf8');
+    const changed = audit.changedFiles(root);
+    assert.strictEqual(changed.available, true);
+    assert.ok(changed.files.some((item) => item.path === 'main.c' && item.status === '??'));
+    assert.deepStrictEqual(changed.sourceFiles, ['main.c']);
+    const result = audit.preflightView(root, changed, {
+      ok: false, summary: { files: 1, blocking: 1 }, blockingFiles: ['main.c'], warnings: [], omittedFiles: 0
+    }, {
+      revision: 'r1', configuration: { flavor: 'f429', target: 'Flash' },
+      compileCommands: { current: false, reasons: ['branch-mismatch'], entries: 369 },
+      macros: { values: { MACHINE_VALUE: 'MLS' } }
+    }, {
+      flavor: 'f429', target: 'Flash', busy: false, needsBuild: true,
+      lastBuild: { status: 'success', verified: true, summary: { errors: 0, warnings: 0 } }
+    });
+    assert.strictEqual(result.git.clean, false);
+    assert.strictEqual(result.code.macros.MACHINE_VALUE, 'MLS');
+    assert.strictEqual(result.keil.needsBuild, true);
+    const tools = result.nextActions.map((item) => item.tool);
+    assert.ok(tools.includes('zkz_refresh_compile_commands'));
+    assert.ok(tools.includes('zkz_native_check_files'));
+    assert.ok(tools.includes('zkz_build'));
+    assert.ok(tools.includes('zkz_check_impact'));
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('local recovery restores snapshot files and leaves orphan copies visible', () => {
+  const fs = require('fs');
+  const os = require('os');
+  const path = require('path');
+  const { pendingLocalState, recoverLocal } = require('../src/local_filter');
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'zkz-local-recover-'));
+  try {
+    fs.mkdirSync(path.join(root, '.zkz', 'run'), { recursive: true });
+    fs.mkdirSync(path.join(root, '.zkz', 'local', 'User'), { recursive: true });
+    fs.writeFileSync(path.join(root, '.zkz', 'local', 'User', 'a.c'), 'saved', 'utf8');
+    fs.writeFileSync(path.join(root, '.zkz', 'local', 'User', 'orphan.txt'), 'orphan', 'utf8');
+    fs.writeFileSync(path.join(root, '.zkz', 'run', 'shim-snap-test'), 'F User/a.c\n', 'utf8');
+    const before = pendingLocalState(root);
+    assert.strictEqual(before.pending, true);
+    assert.deepStrictEqual(before.orphanFiles, ['User/orphan.txt']);
+    const recovered = recoverLocal(root);
+    assert.strictEqual(fs.readFileSync(path.join(root, 'User', 'a.c'), 'utf8'), 'saved');
+    assert.strictEqual(recovered.after.keepFiles.indexOf('User/a.c'), -1);
+    assert.ok(recovered.after.keepFiles.indexOf('User/orphan.txt') >= 0);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('keil tree status detects current, changed source and missing target without syncing', () => {
+  const fs = require('fs');
+  const os = require('os');
+  const path = require('path');
+  const { keilTreeStatus } = require('../src/keil_tree');
+  const { keilStampPath, keilNativeRoot } = require('../src/paths');
+  const { saveTable } = require('../src/enc_table');
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'zkz-sync-status-'));
+  const statStamp = (file) => {
+    const st = fs.statSync(file);
+    return [st.size, st.mtimeMs, st.ctimeMs, st.ino].join('|');
+  };
+  try {
+    fs.mkdirSync(path.join(root, '.zkz', 'run'), { recursive: true });
+    fs.mkdirSync(path.join(root, '.zkz', 'keil-native'), { recursive: true });
+    const src = path.join(root, 'a.c');
+    const dst = path.join(keilNativeRoot(root), 'a.c');
+    fs.writeFileSync(src, 'int a;\n', 'utf8');
+    fs.writeFileSync(dst, 'int a;\n', 'utf8');
+    const artifact = path.join(root, 'artifact.bin');
+    fs.writeFileSync(artifact, 'hex', 'utf8');
+    fs.symlinkSync(artifact, path.join(root, 'output.hex'), 'file');
+    const logRel = 'Project/MDK-ARM(uV4)/build_output.txt';
+    fs.mkdirSync(path.dirname(path.join(root, logRel)), { recursive: true });
+    fs.mkdirSync(path.dirname(path.join(keilNativeRoot(root), logRel)), { recursive: true });
+    fs.writeFileSync(path.join(root, logRel), 'new log', 'utf8');
+    fs.writeFileSync(path.join(keilNativeRoot(root), logRel), 'old log', 'utf8');
+    saveTable(root, { 'a.c': 'Utf8' });
+    fs.writeFileSync(keilStampPath(root), JSON.stringify({
+      version: 5, head: '', files: { 'a.c': statStamp(src) }, targets: { 'a.c': statStamp(dst) }, kinds: { 'a.c': 'Utf8' }
+    }), 'utf8');
+    const seededStamp = JSON.parse(fs.readFileSync(keilStampPath(root), 'utf8'));
+    seededStamp.files[logRel] = 'old-source';
+    seededStamp.targets[logRel] = 'old-target';
+    seededStamp.kinds[logRel] = '';
+    fs.writeFileSync(keilStampPath(root), JSON.stringify(seededStamp), 'utf8');
+    assert.strictEqual(keilTreeStatus(root).fresh, true);
+    fs.writeFileSync(src, 'int a = 1;\n', 'utf8');
+    let status = keilTreeStatus(root);
+    assert.strictEqual(status.fresh, false);
+    assert.ok(status.reasons.indexOf('source-changed') >= 0);
+    const stamp = JSON.parse(fs.readFileSync(keilStampPath(root), 'utf8'));
+    stamp.files['a.c'] = statStamp(src);
+    fs.writeFileSync(keilStampPath(root), JSON.stringify(stamp), 'utf8');
+    assert.strictEqual(keilTreeStatus(root).fresh, true);
+    fs.rmSync(dst);
+    status = keilTreeStatus(root);
+    assert.ok(status.changedFiles.some((item) => item.reason === 'target-missing'));
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
 });
 
 runAsync();

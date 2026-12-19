@@ -2,7 +2,7 @@
   "name": "zkz-native",
   "displayName": "zkz Native",
   "description": "Open the true-source tree as UTF-8 via git clean/smudge. Keeps repo blobs in original GBK/ASCII/UTF-8.",
-  "version": "0.0.111",
+  "version": "0.0.122",
   "publisher": "zkz",
   "engines": {
     "vscode": "^1.80.0"
@@ -35,6 +35,10 @@
       {
         "command": "zkz-native.toggleLocalConfig",
         "title": "zkz Native: Toggle local config"
+      },
+      {
+        "command": "zkz-native.recoverLocal",
+        "title": "zkz Native: Recover local config snapshots"
       }
     ]
   },

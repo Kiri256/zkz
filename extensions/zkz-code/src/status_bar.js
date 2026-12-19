@@ -3,6 +3,7 @@
 const vscode = require('vscode');
 const ifdefFold = require('./ifdef_fold');
 const loadShared = require('./load_shared');
+const { resolveKeilLayout } = require('./compile_commands');
 
 const PREFIX = 'zkz-code';
 // 左侧状态栏，数字越大越靠左。clangd 扩展自己是 10，后面依次 code、keil、native。
@@ -13,13 +14,25 @@ function command(name) {
 }
 
 function codeMenu() {
+  let switchItem = { label: '切换机型', command: 'switchFlavor' };
+  try {
+    const root = loadShared('pair').resolvePair().root;
+    const current = resolveKeilLayout(root).flavor;
+    const next = current === 'h750' ? 'f429' : 'h750';
+    switchItem = {
+      label: '切换到 ' + (next === 'h750' ? 'H750' : 'F429'),
+      command: 'switchFlavor',
+      args: [{ flavor: next }]
+    };
+  } catch (_) { /* 没有工程时保留泛化入口 */ }
   const items = [
     { label: ifdefFold.foldToggleLabel(), command: 'toggleIfdefFolds' },
     { label: '刷新折叠', command: 'refreshIfdefFolds' },
     { label: '恢复 CMSIS Include（仅工作区）', command: 'restoreCmsisInclude' },
     { label: '刷新 compile_commands', command: 'refreshCompileCommands' },
     { label: '重启 clangd', command: 'restartClangd' },
-    { label: '清空 index 目录', command: 'invalidateMacroImpactIndex' }
+    { label: '清空 index 目录', command: 'invalidateMacroImpactIndex' },
+    switchItem
   ];
   return items;
 }
@@ -62,7 +75,7 @@ function showCommandMenu(hooks) {
     if (!pick) return;
     try {
       if (pick.command) {
-        await vscode.commands.executeCommand(command(pick.command));
+        await vscode.commands.executeCommand(command(pick.command), ...(pick.args || []));
         return;
       }
       if (hooks && hooks.openMacro) await hooks.openMacro(pick);

@@ -8,7 +8,12 @@ const loadShared = require('./load_shared');
 const { resolvePair } = loadShared('pair');
 const { resolveKeilLayout } = require('./keil_layout');
 const { isNativeInstalled } = loadShared('native_installed');
-const { getJLinkFlashTool, jlinkGdbServerPath, invokeJLinkHexFlash } = require('./keil_flash');
+const { acquireProjectOperation } = loadShared('project_operation');
+const {
+  getJLinkFlashTool, jlinkGdbServerPath, invokeJLinkHexFlash,
+  assertF429HexSkipsBoot, assertH750HexQspiOnly
+} = require('./keil_flash');
+const buildState = require('./build_state');
 
 let iconv = null;
 try { iconv = require('iconv-lite'); } catch (_) { iconv = null; }
@@ -31,6 +36,12 @@ function getUv4Path(root) {
   const p = String(cfg.get(root, 'uv4Path', '') || '').trim().replace(/^["']|["']$/g, '');
   if (p && fs.existsSync(p)) return path.resolve(p);
   throw new Error('找不到 Keil UV4.exe，请在 .zkz/settings.jsonc 设置 keil.uv4Path。');
+}
+
+/** 读取构建超时，未配置时为 10 分钟。 */
+function buildTimeoutMs(root) {
+  const n = Number(require('./keil_config').getNumber(root, 'buildTimeoutMs', 600000));
+  return Number.isFinite(n) && n > 0 ? Math.floor(n) : 600000;
 }
 
 function resolveTarget(layout) {
@@ -156,7 +167,7 @@ async function nativeSyncCommandReady() {
   }
 }
 
-async function prepareBuildTree(pair, emit) {
+async function prepareBuildTree(pair, emit, operationToken) {
   if (!isNativeInstalled(pair.root)) {
     emit('zkz-native off; build true source');
     return { native: false };
@@ -166,7 +177,7 @@ async function prepareBuildTree(pair, emit) {
   }
   emit('zkz-native: sync keil-native from worktree');
   emit('zkz-native.syncKeilTree');
-  await vscode.commands.executeCommand('zkz-native.syncKeilTree');
+  await vscode.commands.executeCommand('zkz-native.syncKeilTree', { operationToken: operationToken });
   return { native: true };
 }
 
@@ -196,7 +207,7 @@ function copyBuildArtifacts(root, layout, emit) {
   }
 }
 
-function spawnUv4(keilExe, args, logFile, projectDir, token, emit) {
+function spawnUv4(keilExe, args, logFile, projectDir, token, emit, timeoutMs) {
   return new Promise((resolve, reject) => {
     try { if (fs.existsSync(logFile)) fs.unlinkSync(logFile); } catch (_) { /* ignore */ }
     fs.mkdirSync(path.dirname(logFile), { recursive: true });
@@ -205,6 +216,7 @@ function spawnUv4(keilExe, args, logFile, projectDir, token, emit) {
     let pos = 0;
     let stopped = false;
     let cancelled = false;
+    let timedOut = false;
     let pending = Buffer.alloc(0);
     const readTail = (final) => {
       try {
@@ -231,6 +243,15 @@ function spawnUv4(keilExe, args, logFile, projectDir, token, emit) {
       cancelled = true;
       try { child.kill(); } catch (_) { /* ignore */ }
     };
+    const timerLimit = Number(timeoutMs) > 0 ? setTimeout(() => {
+      if (stopped) return;
+      timedOut = true;
+      cancelled = true;
+      try { child.kill(); } catch (_) { /* 仍按超时返回 */ }
+      const err = new Error('Keil 编译超过 ' + Math.floor(Number(timeoutMs) / 1000) + ' 秒，已终止');
+      err.code = 'ZKZ_BUILD_TIMEOUT';
+      settle(function () { reject(err); });
+    }, Math.floor(Number(timeoutMs))) : null;
     if (token) {
       if (token.isCancellationRequested) cancel();
       else token.onCancellationRequested(cancel);
@@ -239,6 +260,7 @@ function spawnUv4(keilExe, args, logFile, projectDir, token, emit) {
       if (stopped) return;
       stopped = true;
       clearInterval(timer);
+      if (timerLimit) clearTimeout(timerLimit);
       fn();
     };
     child.on('error', (e) => {
@@ -247,6 +269,12 @@ function spawnUv4(keilExe, args, logFile, projectDir, token, emit) {
     child.on('close', (code) => {
       settle(() => {
         readTail(true);
+        if (timedOut) {
+          const err = new Error('Keil 编译超过 ' + Math.floor(Number(timeoutMs) / 1000) + ' 秒，已终止');
+          err.code = 'ZKZ_BUILD_TIMEOUT';
+          reject(err);
+          return;
+        }
         if (cancelled || (token && token.isCancellationRequested)) {
           reject(new Error('\u5df2\u53d6\u6d88'));
           return;
@@ -295,6 +323,65 @@ function summarizeBuild(logFile, projectDir, keilCode, emit) {
   else if (hasWarnings) emit(' 编译成功（有警告）');
   else emit(' 编译结束，退出码 ' + keilCode);
   return exitCode;
+}
+
+/** 把 Keil 日志中的编译错误和警告解析成文件、行号、代码和消息；相同项只留一次。 */
+function parseBuildDiagnostics(text, projectDir) {
+  const out = [];
+  const seen = new Set();
+  const lines = String(text || '').split(/\r?\n/);
+  const used = new Set();
+  const phaseOf = (code, message) => {
+    if (/^L/i.test(code || '') || /output\.axf|scatter|\.sct\b/i.test(message || '')) return 'link';
+    if (/^A/i.test(code || '')) return 'assemble';
+    if (/^(?:#|C)/i.test(code || '')) return 'compile';
+    return 'build';
+  };
+  const add = (item) => {
+    item.phase = phaseOf(item.code, item.message);
+    const key = [item.file.toLowerCase(), item.line, item.severity, item.code || '', item.message].join('|');
+    if (seen.has(key)) return;
+    seen.add(key);
+    out.push(item);
+  };
+  for (let i = 0; i < lines.length; i++) {
+    const m = lines[i].match(/^(.*?)\((\d+)\):\s*(fatal error|error|warning)\b\s*:?\s*(.*)$/i);
+    if (!m) continue;
+    const rawFile = m[1].trim().replace(/^[ "']+|[ "']+$/g, '');
+    if (!rawFile) continue;
+    const file = path.isAbsolute(rawFile) ? path.normalize(rawFile) : path.resolve(projectDir || '.', rawFile);
+    let rest = m[4].trim();
+    let code = null;
+    const coded = rest.match(/^(#[A-Za-z0-9_.-]+|[A-Z]+[-_]?\d+)\s*:\s*(.*)$/);
+    if (coded) { code = coded[1]; rest = coded[2].trim(); }
+    const severity = /^fatal/i.test(m[3]) ? 'error' : m[3].toLowerCase();
+    const item = {
+      file: file, line: Number(m[2]), severity: severity,
+      fatal: /^fatal/i.test(m[3]), code: code, message: rest || m[4].trim()
+    };
+    used.add(i);
+    add(item);
+  }
+  for (let i = 0; i < lines.length; i++) {
+    if (used.has(i)) continue;
+    const m = lines[i].match(/^(?:(.+?):\s*)?(fatal error|error|warning):\s*(?:([A-Za-z]+\d+[A-Za-z]?)\s*:\s*)?(.*)$/i);
+    if (!m) continue;
+    const rawFile = String(m[1] || '').trim().replace(/^[ "']+|[ "']+$/g, '');
+    const file = rawFile
+      ? (path.isAbsolute(rawFile) ? path.normalize(rawFile) : path.resolve(projectDir || '.', rawFile))
+      : '';
+    add({
+      file: file, line: 0, severity: /^fatal/i.test(m[2]) ? 'error' : m[2].toLowerCase(),
+      fatal: /^fatal/i.test(m[2]), code: m[3] || null, message: (m[4] || '').trim()
+    });
+  }
+  return out;
+}
+
+/** 读取 UV4 日志并按真实源路径解码。 */
+function readBuildLog(logFile, projectDir) {
+  try { return absLogText(decodeGbk(fs.readFileSync(logFile)), projectDir); }
+  catch (_) { return ''; }
 }
 
 function writeText(file, text) {
@@ -355,58 +442,162 @@ async function publishDebugArtifacts(root, emit) {
   else emit('  gdb map true source only (native filter off)');
 }
 
-async function runBuild(pair, mode, token, emit, cancel) {
+/** 汇总诊断数量。 */
+function diagnosticCounts(diagnostics) {
+  let errors = 0;
+  let warnings = 0;
+  for (const item of diagnostics || []) {
+    if (item.severity === 'error') errors += 1;
+    else if (item.severity === 'warning') warnings += 1;
+  }
+  return { errors: errors, warnings: warnings };
+}
+
+/** 根据构建状态给出下一次建议动作。 */
+function buildRecommendation(mode, status, diagnostics) {
+  if (status === 'success') return 'none';
+  if (status === 'inputs-changed') return 'build';
+  if (mode === 'build' && (!diagnostics || !diagnostics.length ||
+    diagnostics.some((d) => /missing target|project.*out of date|target.*not found|未能打开工程/i.test(d.message || '')))) return 'rebuild';
+  return 'build';
+}
+
+async function runBuild(pair, mode, token, emit, cancel, options) {
   throwIfCancelled(token);
   const nativeOn = isNativeInstalled(pair.root);
   const titles = buildPhaseTitles(mode, nativeOn);
-  let prep = { native: false };
-  if (nativeOn) {
-    await withPhase(titles[0], token, cancel, async () => {
-      throwIfCancelled(token);
-      prep = await prepareBuildTree(pair, emit);
-    });
-  } else {
-    prep = await prepareBuildTree(pair, emit);
-  }
-  throwIfCancelled(token);
-  return withPhase(titles[titles.length - 1], token, cancel, async (progress) => {
-    const layout = resolveBuildLayout(pair.root, !!(prep && prep.native));
-    if (!fs.existsSync(layout.projectFile)) {
-      throw new Error('找不到 Keil 工程：' + layout.projectFile);
-    }
-    const keilExe = getUv4Path(pair.root);
-    const target = resolveTarget(layout);
-    const logFile = path.join(layout.projectDir, 'build_output.txt');
-    const flag = mode === 'rebuild' ? '-r' : '-b';
-    const args = [flag, layout.projectFile];
-    if (target) args.push('-t', target);
-    args.push('-j0', '-o', logFile);
-    emit('============================================');
-    emit(' ' + (mode === 'rebuild' ? '重新编译' : '编译') + (target ? ('  目标: ' + target) : '  （Keil 当前目标）'));
-    emit(' 工程: ' + pair.root);
-    if (prep && prep.native) emit(' 编烧树: ' + layout.buildRoot);
-    emit(' UV4: ' + keilExe);
-    emit('============================================');
-    emit('');
-    const keilCode = await spawnUv4(keilExe, args, logFile, layout.projectDir, token, emit);
-    emit('');
-    emit('============================================');
-    const exitCode = summarizeBuild(logFile, layout.projectDir, keilCode, emit);
-    if (!exitCode && prep && prep.native) copyBuildArtifacts(pair.root, layout, emit);
-    emit(' 编译结束: ' + new Date().toISOString().replace('T', ' ').slice(0, 19));
-    return exitCode;
+  const startedAt = new Date().toISOString();
+  const startMs = Date.now();
+  const initialLayout = resolveKeilLayout(pair.root);
+  const previous = buildState.readBuildState(pair.root);
+  const baseline = previous && previous.status === 'running'
+    ? (previous.baselineDiagnostics || []) : (previous && previous.result && previous.result.diagnostics || []);
+  const before = buildState.inputSnapshot(pair.root, {
+    layout: initialLayout, flavor: initialLayout.flavor, target: initialLayout.defaultTarget, nativeOn: nativeOn
   });
+  let finalized = false;
+  const writeFailure = (error, timedOut) => {
+    if (finalized) return;
+    finalized = true;
+    const finishedAt = new Date().toISOString();
+    buildState.writeBuildState(pair.root, {
+      version: 1, updatedAt: finishedAt, status: timedOut ? 'timeout' : 'error', action: mode,
+      flavor: initialLayout.flavor, target: initialLayout.defaultTarget,
+      projectFile: initialLayout.projectFile, nativeOn: nativeOn,
+      startedAt: startedAt, finishedAt: finishedAt, durationMs: Date.now() - startMs, pid: process.pid,
+      input: before, baselineDiagnostics: baseline,
+      error: String(error && error.message ? error.message : error),
+      result: { exitCode: timedOut ? 124 : 1, diagnostics: [], summary: { errors: timedOut ? 1 : 0, warnings: 0 } },
+      artifacts: null
+    });
+  };
+  buildState.writeBuildState(pair.root, {
+    version: 1, updatedAt: startedAt, status: 'running', action: mode,
+    flavor: initialLayout.flavor, target: initialLayout.defaultTarget,
+    projectFile: initialLayout.projectFile, nativeOn: nativeOn,
+    startedAt: startedAt, pid: process.pid, input: before, baselineDiagnostics: baseline
+  });
+  let prep = { native: false };
+  try {
+    if (nativeOn) {
+      await withPhase(titles[0], token, cancel, async () => {
+        throwIfCancelled(token);
+        prep = await prepareBuildTree(pair, emit, options && options.operationToken);
+      });
+    } else {
+      prep = await prepareBuildTree(pair, emit, options && options.operationToken);
+    }
+    throwIfCancelled(token);
+    return await withPhase(titles[titles.length - 1], token, cancel, async (progress) => {
+      const layout = resolveBuildLayout(pair.root, !!(prep && prep.native));
+      if (!fs.existsSync(layout.projectFile)) throw new Error('找不到 Keil 工程：' + layout.projectFile);
+      const keilExe = getUv4Path(pair.root);
+      const target = resolveTarget(layout);
+      const logFile = path.join(layout.projectDir, 'build_output.txt');
+      const flag = mode === 'rebuild' ? '-r' : '-b';
+      const args = [flag, layout.projectFile];
+      if (target) args.push('-t', target);
+      args.push('-j0', '-o', logFile);
+      emit('============================================');
+      emit(' ' + (mode === 'rebuild' ? '重新编译' : '编译') + (target ? ('  目标: ' + target) : '  （Keil 当前目标）'));
+      emit(' 工程: ' + pair.root);
+      if (prep && prep.native) emit(' 编烧树: ' + layout.buildRoot);
+      emit(' UV4: ' + keilExe);
+      emit('============================================');
+      emit('');
+      let keilCode;
+      try {
+        keilCode = await spawnUv4(keilExe, args, logFile, layout.projectDir, token, emit,
+          (options && options.timeoutMs) || buildTimeoutMs(pair.root));
+      } catch (e) {
+        writeFailure(e, e && e.code === 'ZKZ_BUILD_TIMEOUT');
+        throw e;
+      }
+      emit('');
+      emit('============================================');
+      const exitCode = summarizeBuild(logFile, layout.projectDir, keilCode, emit);
+      if (!exitCode && prep && prep.native) copyBuildArtifacts(pair.root, layout, emit);
+      const trueLayout = resolveKeilLayout(pair.root);
+      const after = buildState.inputSnapshot(pair.root, {
+        layout: trueLayout, flavor: trueLayout.flavor, target: trueLayout.defaultTarget, nativeOn: nativeOn
+      });
+      const inputCompare = buildState.compareSnapshots(before, after);
+      const diagnostics = parseBuildDiagnostics(readBuildLog(logFile, layout.projectDir), layout.projectDir);
+      const delta = buildState.compareDiagnostics(baseline, diagnostics);
+      const artifacts = buildState.artifactSnapshot(pair.root, trueLayout);
+      const status = exitCode ? 'failed' : (inputCompare.same ? 'success' : 'inputs-changed');
+      const counts = diagnosticCounts(diagnostics);
+      const finishedAt = new Date().toISOString();
+      const state = {
+        version: 1, updatedAt: finishedAt, status: status, action: mode,
+        flavor: trueLayout.flavor, target: trueLayout.defaultTarget,
+        projectFile: trueLayout.projectFile, nativeOn: nativeOn,
+        startedAt: startedAt, finishedAt: finishedAt, durationMs: Date.now() - startMs, pid: process.pid,
+        input: before, baselineDiagnostics: baseline,
+        result: {
+          exitCode: exitCode, diagnostics: diagnostics, summary: counts,
+          deltaSummary: delta.summary, delta: delta, verified: inputCompare.same,
+          inputChanges: inputCompare.changedFiles.slice(0, 100), inputReasons: inputCompare.reasons
+        },
+        artifacts: artifacts,
+        recommendedAction: buildRecommendation(mode, status, diagnostics)
+      };
+      buildState.writeBuildState(pair.root, state);
+      finalized = true;
+      emit(' 构建输入: ' + (inputCompare.same ? '未变化' : ('已变化 ' + inputCompare.changedFiles.length + ' 项')));
+      emit(' 诊断增量: 新增 ' + delta.summary.new + '，原有 ' + delta.summary.preexisting + '，消失 ' + delta.summary.resolved);
+      emit(' 编译结束: ' + new Date().toISOString().replace('T', ' ').slice(0, 19));
+      return exitCode;
+    });
+  } catch (e) {
+    writeFailure(e, e && e.code === 'ZKZ_BUILD_TIMEOUT');
+    throw e;
+  }
+}
+
+/** 烧录前核对构建记录、输入变化、HEX/AXF 和地址范围，返回预检结果。 */
+function flashPreflight(root, layout, tool) {
+  const pre = buildState.buildPreflight(root, layout, isNativeInstalled(root));
+  if (layout.flavor === 'f429') assertF429HexSkipsBoot(path.join(root, layout.relHex), () => { });
+  else if (layout.flavor === 'h750') assertH750HexQspiOnly(path.join(root, layout.relHex), () => { }, tool);
+  return pre;
 }
 
 /** 用 J-Link 烧录当前 hex。调试还开着时先问是否断开，不确认机型。扩展宿主线程调用。 */
-async function performFlash(pair, token, emit, progress, confirmDebug) {
+async function performFlash(pair, token, emit, progress, confirmDebug, allowStale) {
   throwIfCancelled(token);
-  if (confirmDebug) await confirmDebugDisconnect();
-  report(progress, '烧录中');
   const layout = resolveKeilLayout(pair.root);
   const hexPath = path.join(pair.root, layout.relHex);
   if (!fs.existsSync(hexPath)) throw new Error('还没有 hex，请先编译：' + hexPath);
   const tool = getJLinkFlashTool(pair.root, layout.flavor);
+  const preflight = flashPreflight(pair.root, layout, tool);
+  if (!preflight.fresh && !allowStale) {
+    throw new Error('HEX 不是当前源码和配置对应的成功构建产物，已拒绝烧录：' + preflight.reasons.join(', ') +
+      '。请先编译；确实要烧录旧产物时显式允许 allowStale。');
+  }
+  if (!preflight.fresh) emit(' 警告: 烧录旧产物，来源校验未通过: ' + preflight.reasons.join(', '));
+  if (confirmDebug) await confirmDebugDisconnect();
+  report(progress, '烧录中');
   const logFile = path.join(pair.root, '.zkz', 'jlink_flash', 'flash_output.txt');
   emit('============================================');
   emit(' 烧录  机型: ' + layout.flavor);
@@ -459,18 +650,25 @@ async function runKeilAction(action, opts) {
   const progress = opts && opts.progress;
   const cancel = opts && opts.cancel;
   const pair = resolvePair();
-  if (action === 'build') return runBuild(pair, 'build', token, emit, cancel);
-  if (action === 'rebuild') return runBuild(pair, 'rebuild', token, emit, cancel);
-  if (action === 'flash') return performFlash(pair, token, emit, progress, true);
-  if (action === 'prepare') return runPrepare(pair, emit);
-  if (action === 'buildFlashPrepare') {
-    const b = await runBuild(pair, 'build', token, emit, cancel);
-    if (b) return b;
-    const f = await withPhase('烧录', token, cancel, (phase) => performFlash(pair, token, emit, phase, true));
-    if (f) return f;
-    return withPhase('准备调试', token, cancel, () => runPrepare(pair, emit));
+  const waitTimeout = opts && Number(opts.timeoutMs) > 0 ? Number(opts.timeoutMs) : buildTimeoutMs(pair.root);
+  const lease = await acquireProjectOperation(pair.root, { purpose: 'zkz-keil:' + action, timeoutMs: waitTimeout });
+  const runtimeOpts = Object.assign({}, opts || {}, { operationToken: lease.token });
+  try {
+    if (action === 'build') return await runBuild(pair, 'build', token, emit, cancel, runtimeOpts);
+    if (action === 'rebuild') return await runBuild(pair, 'rebuild', token, emit, cancel, runtimeOpts);
+    if (action === 'flash') return await performFlash(pair, token, emit, progress, true, runtimeOpts.allowStale);
+    if (action === 'prepare') return await runPrepare(pair, emit);
+    if (action === 'buildFlashPrepare') {
+      const b = await runBuild(pair, 'build', token, emit, cancel, runtimeOpts);
+      if (b) return b;
+      const f = await withPhase('烧录', token, cancel, (phase) => performFlash(pair, token, emit, phase, true));
+      if (f) return f;
+      return withPhase('准备调试', token, cancel, () => runPrepare(pair, emit));
+    }
+    throw new Error('未知的 Keil 动作：' + action);
+  } finally {
+    lease.release();
   }
-  throw new Error('未知的 Keil 动作：' + action);
 }
 
 function currentJlinkGdbServerPath() {
@@ -514,12 +712,19 @@ function activate(context) {
     vscode.commands.registerCommand('zkz-keil.keilRebuild', safe(() => tasks().runTask('rebuild'))),
     vscode.commands.registerCommand('zkz-keil.keilFlash', safe(() => tasks().runTask('flash'))),
     vscode.commands.registerCommand('zkz-keil.prepareCortexDebug', safe(() => tasks().runTask('prepare'))),
-    vscode.commands.registerCommand('zkz-keil.switchFlavor', safe(() => {
+    vscode.commands.registerCommand('zkz-keil.switchFlavor', safe(async () => {
       const root = resolvePair().root;
-      const flavor = loadShared('zkz_settings').switchFlavor(root);
-      require('./status_bar').refresh();
-      const mark = flavor === 'h750' ? 'H750' : 'F429';
-      void loadShared('notice').showNotice('已切换到 ' + mark);
+      const lease = await acquireProjectOperation(root, {
+        purpose: 'zkz-keil:switch-flavor', timeoutMs: buildTimeoutMs(root)
+      });
+      try {
+        const flavor = loadShared('zkz_settings').switchFlavor(root);
+        require('./status_bar').refresh();
+        const mark = flavor === 'h750' ? 'H750' : 'F429';
+        void loadShared('notice').showNotice('已切换到 ' + mark);
+      } finally {
+        lease.release();
+      }
     })),
     vscode.commands.registerCommand('zkz-keil.configureLaunch', safe(async () => {
       const info = require('./keil_launch').writeLaunchJson(resolvePair().root);
@@ -543,4 +748,7 @@ function activate(context) {
   );
 }
 
-module.exports = { activate, runKeilAction, summarizeBuild, normalizeEmitText, takeCompleteGbk, buildPhaseTitles, nativeSyncCommandReady };
+module.exports = {
+  activate, runKeilAction, summarizeBuild, parseBuildDiagnostics, flashPreflight,
+  normalizeEmitText, takeCompleteGbk, buildPhaseTitles, nativeSyncCommandReady
+};

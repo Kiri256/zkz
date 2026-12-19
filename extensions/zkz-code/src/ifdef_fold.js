@@ -16,7 +16,7 @@ const {
   resolveMacroRoot
 } = require('./macros');
 const loadShared = require('./load_shared');
-const { evalPpExprResult, takeDirective } = require('./pp_expr');
+const { collectPpBranches } = require('./preprocessor');
 
 const LANGS = ['c', 'cpp', 'cuda-cpp'];
 const SRC_EXT_RE = /\.(c|cpp|cc|cxx)$/i;
@@ -30,6 +30,7 @@ const gByUri = new Map();
 const gFoldEditors = [];
 let gApplyTimer = null;
 let gPendingRetry = 0;
+let gApplySequence = 0;
 /** 启动时宏表可能还没就绪，失败后最多重试这么多次。 */
 const MAX_PENDING_RETRY = 4;
 /** 等宏表就绪后再折一次。 */
@@ -85,42 +86,6 @@ function loadMacroEnv(workspaceRoot) {
   return { macros: table.macros, ready: table.ready, key: table.key };
 }
 
-function isKnownMacro(name, known) {
-  return !!(name && known && known.has(name));
-}
-
-/** 表达式里有宏表没有的名字时为真。字符常量里的字母不算宏名。 */
-function ppExprHasUnknown(expr, known) {
-  let e = String(expr || '');
-  e = e.replace(/\/\*.*?\*\//g, ' ');
-  e = e.replace(/\/\/.*$/, '').trim();
-  e = e.replace(/'(?:\\.|[^'\\])*'/g, ' ');
-  if (!e) return false;
-  const re = /[A-Za-z_]\w*/g;
-  let m;
-  while ((m = re.exec(e)) !== null) {
-    if (m[0] === 'defined') continue;
-    if (!isKnownMacro(m[0], known)) return true;
-  }
-  return false;
-}
-
-/**
- * Ancestor frames: known-dead wins; otherwise any unknown makes the nest unknown.
- * @returns {{ live: boolean, unknown: boolean, dead: boolean }}
- */
-function framesState(frames) {
-  let unknown = false;
-  let dead = false;
-  for (const f of frames || []) {
-    if (f.unknown) unknown = true;
-    else if (!f.active) dead = true;
-  }
-  if (dead) return { live: false, unknown: false, dead: true };
-  if (unknown) return { live: false, unknown: true, dead: false };
-  return { live: true, unknown: false, dead: false };
-}
-
 let gRootCache = { at: 0, root: '' };
 const gBranchCache = new Map();
 
@@ -153,205 +118,6 @@ function clearFoldCache() {
 /**
  * @returns {{ startLine: number, endLine: number, active: boolean, unknown: boolean, kind: string }[]}
  */
-function collectPpBranches(text, macros) {
-  const env = Object.assign({}, macros || {});
-  const known = new Set(Object.keys(env));
-  /** @type {{ active: boolean, unknown: boolean, seenTrue: boolean, seenUnknown: boolean, dirLine: number, kind: string }[]} */
-  const stack = [];
-  /** @type {{ startLine: number, endLine: number, active: boolean, unknown: boolean, kind: string }[]} */
-  const out = [];
-
-  const closeArm = (endLineExclusive) => {
-    if (!stack.length) return;
-    const top = stack[stack.length - 1];
-    const start = top.dirLine;
-    const end = endLineExclusive - 1;
-    if (end >= start) {
-      out.push({
-        startLine: start,
-        endLine: end,
-        active: !!top.active,
-        unknown: !!top.unknown,
-        kind: top.kind
-      });
-    }
-  };
-
-  const pushCond = (startLi, kind, condUnknown, condVal) => {
-    const p = framesState(stack);
-    if (p.dead) {
-      stack.push({
-        active: false, unknown: false, seenTrue: false, seenUnknown: false,
-        dirLine: startLi, kind
-      });
-      return;
-    }
-    if (condUnknown) {
-      stack.push({
-        active: false, unknown: true, seenTrue: false, seenUnknown: true,
-        dirLine: startLi, kind
-      });
-      return;
-    }
-    if (p.unknown) {
-      // Parent not scanned: only a known-false child is dead enough to fold.
-      stack.push({
-        active: false,
-        unknown: !!condVal,
-        seenTrue: !!condVal,
-        seenUnknown: !!condVal,
-        dirLine: startLi,
-        kind
-      });
-      return;
-    }
-    stack.push({
-      active: !!condVal,
-      unknown: false,
-      seenTrue: !!condVal,
-      seenUnknown: false,
-      dirLine: startLi,
-      kind
-    });
-  };
-
-  const condOf = (expr) => {
-    if (ppExprHasUnknown(expr, known)) return { unknown: true, value: false };
-    const r = evalPpExprResult(expr, env);
-    if (!r.ok) return { unknown: true, value: false };
-    return { unknown: false, value: !!r.value };
-  };
-
-  const lines = String(text || '').split(/\r?\n/);
-  const comment = { inBlock: false };
-  let li = 0;
-  while (li < lines.length) {
-    let line = lines[li];
-    const startLi = li;
-    while (/\\\s*$/.test(line) && li + 1 < lines.length) {
-      li += 1;
-      line = line.replace(/\\\s*$/, '') + lines[li];
-    }
-    const body = takeDirective(line, comment).body;
-    if (!body) {
-      li += 1;
-      continue;
-    }
-
-    if (/^if\b/.test(body) && !/^ifdef\b/.test(body) && !/^ifndef\b/.test(body)) {
-      const c = condOf(body.replace(/^if\b/, '').trim());
-      pushCond(startLi, 'if', c.unknown, c.value);
-      li += 1;
-      continue;
-    }
-    if (/^ifdef\b/.test(body)) {
-      const name = body.replace(/^ifdef\b/, '').trim().split(/\s+/)[0];
-      const seen = isKnownMacro(name, known);
-      pushCond(startLi, 'ifdef', !seen, seen && (name in env));
-      li += 1;
-      continue;
-    }
-    if (/^ifndef\b/.test(body)) {
-      const name = body.replace(/^ifndef\b/, '').trim().split(/\s+/)[0];
-      const seen = isKnownMacro(name, known);
-      pushCond(startLi, 'ifndef', !seen, seen && !(name in env));
-      li += 1;
-      continue;
-    }
-    if (/^elif\b/.test(body)) {
-      closeArm(startLi);
-      if (stack.length) {
-        const top = stack[stack.length - 1];
-        const p = framesState(stack.slice(0, -1));
-        const expr = body.replace(/^elif\b/, '').trim();
-        const taken = top.seenTrue && !top.seenUnknown && !p.unknown;
-        if (p.dead || taken) {
-          top.active = false;
-          top.unknown = false;
-        } else {
-          const c = condOf(expr);
-          // 已知为假的分支到不到都不会进，可以折。已知为真但前面还有未知，则不能折。
-          if (!c.unknown && !c.value) {
-            top.active = false;
-            top.unknown = false;
-          } else if (!c.unknown && c.value && !p.unknown && !top.seenUnknown) {
-            top.active = true;
-            top.unknown = false;
-            top.seenTrue = true;
-          } else {
-            top.active = false;
-            top.unknown = true;
-            top.seenUnknown = true;
-          }
-        }
-        top.dirLine = startLi;
-        top.kind = 'elif';
-      }
-      li += 1;
-      continue;
-    }
-    if (/^else\b/.test(body)) {
-      closeArm(startLi);
-      if (stack.length) {
-        const top = stack[stack.length - 1];
-        const p = framesState(stack.slice(0, -1));
-        if (p.dead || (top.seenTrue && !top.seenUnknown && !p.unknown)) {
-          top.active = false;
-          top.unknown = false;
-        } else if (p.unknown || top.seenUnknown) {
-          top.active = false;
-          top.unknown = true;
-        } else {
-          top.active = true;
-          top.unknown = false;
-          top.seenTrue = true;
-        }
-        top.dirLine = startLi;
-        top.kind = 'else';
-      }
-      li += 1;
-      continue;
-    }
-    if (/^endif\b/.test(body)) {
-      closeArm(startLi);
-      if (stack.length) stack.pop();
-      li += 1;
-      continue;
-    }
-    const st = framesState(stack);
-    const def = body.match(/^define\s+([A-Za-z_]\w*)(\()?/);
-    if (def && (st.live || st.unknown)) {
-      const name = def[1];
-      if (st.unknown) {
-        // 未知分支里的定义可能生效，后面不能再沿用表里的旧值
-        delete env[name];
-        known.delete(name);
-      } else if (!def[2]) {
-        let val = body.replace(/^define\s+[A-Za-z_]\w*/, '').trim();
-        val = val.replace(/\/\*.*?\*\//g, ' ').replace(/\/\/.*$/, '').trim();
-        env[name] = val;
-        known.add(name);
-      }
-    }
-    if ((st.live || st.unknown) && /^undef\b/.test(body)) {
-      const name = body.replace(/^undef\b/, '').trim().split(/\s+/)[0];
-      if (name && st.unknown) {
-        delete env[name];
-        known.delete(name);
-      } else if (name) {
-        delete env[name];
-        known.add(name);
-      }
-    }
-    li += 1;
-  }
-  while (stack.length) {
-    closeArm(lines.length);
-    stack.pop();
-  }
-  return out;
-}
-
 function passesFoldSize(b, minLines) {
   return b.endLine > b.startLine && (b.endLine - b.startLine + 1) >= minLines;
 }
@@ -557,6 +323,7 @@ function linesToReopen(editor) {
   }
 }
 
+/** 等待编辑器稳定后应用折叠，旧任务、文档变更或宏变化时放弃本次结果。 */
 async function applyFoldsToEditor(editor, reason) {
   if (!cfgEnabled()) {
     if (editor && editor === vscode.window.activeTextEditor) {
@@ -576,12 +343,14 @@ async function applyFoldsToEditor(editor, reason) {
   }
   // editor.fold 只作用于当前编辑器。对其他可见编辑器下折会把别人的行号折进当前文件。
   if (editor !== vscode.window.activeTextEditor) return true;
+  const sequence = ++gApplySequence;
   const root = resolveWorkspaceRoot();
   if (!root) return false;
   const env = loadMacroEnv(root);
   if (!env.ready) return false;
 
   const doc = editor.document;
+  const docVersion = doc.version;
   const branches = cachedBranches(doc, env.macros, env.key);
   const { inactive } = selectFoldTargets(branches);
 
@@ -604,7 +373,17 @@ async function applyFoldsToEditor(editor, reason) {
 
   fireFoldingChanged();
   await new Promise((r) => setTimeout(r, reason === 'init' || reason === 'open' ? 120 : 40));
+  if (sequence !== gApplySequence) return true;
   if (vscode.window.activeTextEditor !== editor) return true;
+  if (doc.version !== docVersion) {
+    scheduleApplyVisible('edit');
+    return true;
+  }
+  const latest = loadMacroEnv(root);
+  if (!latest.ready || latest.key !== env.key) {
+    scheduleApplyVisible('macros');
+    return true;
+  }
 
   const delta = foldDelta(prev && prev.inactive, inactive, reason === 'force');
   if (delta.reopen.length) {
@@ -635,8 +414,10 @@ function onFoldStatus(fn) {
   gFoldListener = fn;
 }
 
+/** 防抖安排当前编辑器重折，并让此前尚未完成的异步折叠失效。 */
 function scheduleApplyVisible(reason) {
   if (gApplyTimer) clearTimeout(gApplyTimer);
+  gApplySequence += 1;
   const delay = reason === 'force' ? 50 : (reason === 'init' ? 400 : 250);
   gApplyTimer = setTimeout(() => {
     gApplyTimer = null;
@@ -735,6 +516,7 @@ function activate(context, options) {
       dispose: () => {
         if (gApplyTimer) clearTimeout(gApplyTimer);
         gApplyTimer = null;
+        gApplySequence += 1;
         gPendingRetry = 0;
         gByUri.clear();
         gFoldEditors.length = 0;

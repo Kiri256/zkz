@@ -25,6 +25,7 @@ if __name__ == "__main__":
         "precommit.js",
         "bootstrap.js",
         "commands.js",
+        "agent_audit.js",
         "status_bar.js",
         "observe.js",
         "lock.js",

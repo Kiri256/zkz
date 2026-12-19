@@ -70,15 +70,9 @@ function findClangdConfig(root) {
   return fs.existsSync(p) ? p : null;
 }
 
-/**
- * CompileFlags.Add 里的 -D/-U（与 clangd 命令行宏一致）。
- * 只解析第一个 CompileFlags 块（遇到 --- 结束），不依赖 YAML 库。
- * @param {string} text
- * @returns {Object<string,string>}
- */
-function parseClangdCompileDefines(text) {
-  /** @type {Object<string,string>} */
-  const macros = {};
+/** 按出现顺序取出 CompileFlags.Add 的 -D/-U，不依赖 YAML 库。 */
+function parseClangdCompileOps(text) {
+  const ops = [];
   let inCompile = false;
   let inAdd = false;
   const lines = String(text || '').split(/\r?\n/);
@@ -116,12 +110,27 @@ function parseClangdCompileDefines(text) {
       const body = flag.slice(2);
       if (!body) continue;
       const eq = body.indexOf('=');
-      if (eq < 0) macros[body] = '';
-      else macros[body.slice(0, eq)] = body.slice(eq + 1);
+      ops.push({ kind: 'define', name: eq < 0 ? body : body.slice(0, eq), value: eq < 0 ? '' : body.slice(eq + 1) });
     } else if (flag.startsWith('-U')) {
       const name = flag.slice(2).trim();
-      if (name) delete macros[name];
+      if (name) ops.push({ kind: 'undefine', name: name, value: null });
     }
+  }
+  return ops;
+}
+
+/**
+ * CompileFlags.Add 里的 -D/-U 最终值。
+ * @param {string} text
+ * @returns {Object<string,string>}
+ */
+function parseClangdCompileDefines(text) {
+  /** @type {Object<string,string>} */
+  const macros = {};
+  const ops = parseClangdCompileOps(text);
+  for (let i = 0; i < ops.length; i++) {
+    if (ops[i].kind === 'define') macros[ops[i].name] = ops[i].value;
+    else delete macros[ops[i].name];
   }
   return macros;
 }
@@ -387,7 +396,7 @@ function isMacroEnvReady(macros) {
 }
 
 function emptyMacroTable() {
-  return { key: '', macros: {}, locs: {}, ready: false, filePath: '' };
+  return { key: '', macros: {}, locs: {}, origins: {}, ready: false, filePath: '' };
 }
 
 /** 单槽缓存。调用方共用 resolveMacroRoot 后，root 不再来回变、缓存不再抖动。
@@ -434,14 +443,81 @@ function loadMacroTable(opts) {
   const clangd = loadClangdLayer(root);
   const parsed = parseFullMacroTable(text, clangd.macros);
   const ready = isMacroEnvReady(parsed.macros);
+  const clangdFile = findClangdConfig(root) || '';
+  const origins = {};
+  const names = Object.keys(parsed.macros);
+  for (let i = 0; i < names.length; i++) {
+    const name = names[i];
+    if (Object.prototype.hasOwnProperty.call(parsed.locs, name)) {
+      origins[name] = { kind: 'yt_version', file: ver || '', line: parsed.locs[name] };
+    } else if (Object.prototype.hasOwnProperty.call(clangd.macros, name)) {
+      origins[name] = { kind: 'clangd', file: clangdFile, line: null };
+    } else {
+      origins[name] = { kind: 'initial', file: '', line: null };
+    }
+  }
   gTableCache = {
     key,
     macros: parsed.macros,
     locs: parsed.locs,
+    origins: origins,
     ready,
     filePath: ver || ''
   };
   return gTableCache;
+}
+
+/**
+ * 用指定编译参数作为初始宏，再应用 .clangd 和 yt_version.h；不写全局单槽缓存。
+ * 用于虚拟机和目标分析。
+ */
+function loadVariantMacroTable(opts) {
+  const options = opts || {};
+  const root = options.workspaceRoot || resolveMacroRoot(options.filePath || '');
+  const ver = root ? findYtVersion(root) : null;
+  const text = options.text != null ? String(options.text) : (ver ? getYtVersionText(ver) : '');
+  const clangdFile = root ? findClangdConfig(root) || '' : '';
+  const ops = clangdFile ? parseClangdCompileOps(getClangdText(clangdFile)) : [];
+  const macros = Object.assign({}, options.initialMacros || {});
+  const origins = {};
+  const initialOrigins = options.initialSources || {};
+  for (const name of Object.keys(initialOrigins)) {
+    if (Object.prototype.hasOwnProperty.call(macros, name)) origins[name] = Object.assign({}, initialOrigins[name]);
+  }
+  for (let i = 0; i < ops.length; i++) {
+    const op = ops[i];
+    if (op.kind === 'define') {
+      macros[op.name] = op.value;
+      origins[op.name] = { kind: 'clangd', file: clangdFile, line: null };
+    } else {
+      delete macros[op.name];
+      delete origins[op.name];
+    }
+  }
+  const parsed = parseFullMacroTable(text, macros);
+  const finalOrigins = {};
+  const names = Object.keys(parsed.macros);
+  for (let i = 0; i < names.length; i++) {
+    const name = names[i];
+    if (Object.prototype.hasOwnProperty.call(parsed.locs, name)) {
+      finalOrigins[name] = { kind: 'yt_version', file: ver || '', line: parsed.locs[name] };
+    } else if (origins[name]) {
+      finalOrigins[name] = origins[name];
+    } else {
+      finalOrigins[name] = { kind: 'unknown', file: '', line: null };
+    }
+  }
+  return {
+    key: 'variant|' + macroTextHash(JSON.stringify(options.initialMacros || {})) + '|' + macroTextHash(text) +
+      '|' + macroTextHash(JSON.stringify(ops)) + '|' + clangdFile,
+    macros: parsed.macros,
+    locs: parsed.locs,
+    origins: finalOrigins,
+    clangdOps: ops,
+    clangdFile: clangdFile,
+    ready: isMacroEnvReady(parsed.macros),
+    filePath: ver || ''
+  };
 }
 
 async function revealMacroInYtVersion(filePath, line1) {
@@ -544,9 +620,11 @@ module.exports = {
   findClangdConfig,
   resolveMacroRoot,
   parseClangdCompileDefines,
+  parseClangdCompileOps,
   getClangdText,
   parseFullMacroTable,
   loadMacroTable,
+  loadVariantMacroTable,
   invalidateMacroTable,
   getMacroTable,
   isMacroEnvReady,

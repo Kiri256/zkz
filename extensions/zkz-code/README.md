@@ -1,14 +1,41 @@
 # zkz Code
 
-`yt_version.h` 宏、未激活 `#if` 折叠、clangd 索引。源码全在本包，也不调 `zkz\scripts`。
+`yt_version.h` 宏、未激活 `#if` 折叠、clangd 索引，以及供 Agent 查询和校验的代码上下文。源码全在本包，也不调 `zkz\scripts`。
 
 真源启用 `zkz-native` 后工作区 `.c/.h` 已是 UTF-8，clangd 和折叠直接用当前工作区即可。未转码的真源仍按内容探测编码。没装另外两个扩展时，宏表、折叠和 `compile_commands` 仍然可用。
 
-MCP 协议在 `extensions/shared/agent_mcp.js`。本扩展启动时单独注册服务 `zkz-code`，工具是刷新 `compile_commands.json`。Cursor 写在该工程的 `.cursor/mcp.json`。VS Code 写在 `.vscode/mcp.json`。同一地址同步写入项目 `.codex/config.toml` 的 `[mcp_servers.zkz-code]` 托管块，端口变化重写，停用删除。每个窗口按工作区听自己的端口，多个窗口可以同时用。
+MCP 协议在 `extensions/shared/agent_mcp.js`。本扩展启动时单独注册服务 `zkz-code`。Cursor 写在该工程的 `.cursor/mcp.json`。VS Code 写在 `.vscode/mcp.json`。同一地址同步写入项目 `.codex/config.toml` 的 `[mcp_servers.zkz-code]` 托管块，端口变化重写，停用删除。每个窗口按工作区听自己的端口，多个窗口可以同时用。
+
+## Agent 工具
+
+返回给 Agent 的工具结果是紧凑 JSON，查询和结果都带当前 `revision`。`revision` 包含分支、机型、Keil 目标、宏值及来源和 `compile_commands.json` 内容；任一变化都会换版本。
+
+| 工具 | 用途 | 是否改工作区 |
+| --- | --- | --- |
+| `zkz_code_context` | 查询当前分支、机型、目标和编译数据库状态；默认摘要带 `lists.macroKeys` 常用宏，可按宏名覆盖或返回完整结果 | 否 |
+| `zkz_list_configurations` | 列出 F429、H750 的工程、全部 Target、源文件数、原始宏和未转换选项 | 否 |
+| `zkz_file_context` | 按文件返回编译上下文；默认摘要，可按宏名取值和来源，或返回完整参数 | 否 |
+| `zkz_explain_preprocessor` | 按当前或指定机型、Target 解释行范围的 `active` / `inactive` / `unknown`、条件路径、宏依据和未知宏提示 | 否 |
+| `zkz_refresh_compile_commands` | 按当前配置重建编译数据库，返回实际分支、机型、目标和版本 | 会写 `compile_commands.json` |
+| `zkz_code_switch_flavor` | 切换 F429 / H750，等待编译数据库同步；失败时回滚原机型 | 会写设置和 `compile_commands.json` |
+| `zkz_check_cpp` | 检查一个文件；摘要默认去重重复说明并按严重级别、数量返回诊断 | 当前模式数据库落后时会写它；虚拟模式不写 |
+| `zkz_check_impact` | 找头文件影响的翻译单元；默认摘要和诊断增量，也可只发现不检查 | 否 |
+| `zkz_symbol_context` | 用 clangd 查询定义、引用、调用层次和头文件链接 | 否 |
+| `zkz_job_status` | 查询后台影响面任务进度，完成时返回结果 | 否 |
+
+配置枚举和虚拟校验只在内存里解析工程，不修改 `settings.jsonc` 或 `compile_commands.json`。文件和目标分析按以下顺序建立初始宏：Keil Target 的取消定义/定义，再追加文件级取消定义/定义，再应用 `.clangd` 的 `CompileFlags.Add`，最后解析 `yt_version.h`。来源、覆盖和同名不同值会单独列出；没有收录的宏仍是 `unknown`。
+
+`zkz_code_context`、`zkz_file_context` 默认返回 `detail=summary` 的精简结果。代码上下文摘要自动带 `lists.macroKeys` 中的常用宏；`macroNames` 可覆盖或指定要取回值、来源和冲突的宏，未命中的名字列在 `missingMacros`，需要完整宏表时传 `detail=full`。`zkz_check_impact` 用当前 Target 的编译参数建立宏表，跳过确定未激活条件里的 include；标准头和库目录里未解析的 include 单独计入 `ignoredUnresolved`，不阻断覆盖，阻断项按名字聚合。宏 include、项目内缺失的引号 include 等无法确定的项仍会使覆盖不完整。默认摘要只带错误单元和截断诊断，并用计数字段保留警告数量；传 `includeWarnings=true` 才把警告单元和警告诊断放进摘要。发现截断或未解析项时生成 `followup.nextArgs`；`checkDiagnostics=false` 只做发现。`detail=full` 返回全部结果，同一文件再次检查或修改后复查会在 `delta` 返回新增、原有和消失数量。受影响的翻译单元在一个独立 clangd 进程中批量检查；头文件按这些翻译单元里不同的编译参数分别检查，最多 8 组，诊断去重。默认检查 64 个翻译单元、最多 256 个，截断、未确认或检查期间变化都返回 `verified=false`。
+
+`zkz_check_cpp` 启动独立的 clangd，用当前文件字节发出 `didOpen(version=1)`，只接受同一版本的 `publishDiagnostics`。文件或工程配置、宏、编译数据库在检查期间变化，结果标成 `source-changed` 或 `configuration-changed`；超时、clangd 不可用或没有当前版本诊断时都返回 `verified=false`，不会把空结果当成通过。摘要模式会去掉被其他诊断 note 重复表达的 information 项，默认只返回 warning 及以上并限制 20 条；可用 `detail=full`、`minSeverity`、`maxDiagnostics` 调整。clangd 命令优先读 `clangd.path`，默认名 `clangd` 还会查找 VS Code / Cursor 的托管安装。
+
+影响面缓存、影响面基线和 `check_cpp` 基线保存在工程 `.zkz/run/`，重载窗口后仍可复用。`check_cpp` 摘要一旦有基线，默认只返回相对上次新增的诊断；`showAll=true` 返回当前全部诊断。`zkz_check_impact` 的 `modules` 可按目录或子模块筛选，截断时按模块轮转选择而不是只取路径最前面的单元；`background=true` 立即返回 `jobId`，用 `zkz_job_status` 查询 `discovered / checking-header / checking / complete` 进度和最终结果。`zkz_symbol_context` 用同一份编译参数启动独立 clangd，返回定义、引用、头文件链接和调用层次，不读取或写入 clangd 后台索引。
 
 ## 宏表
 
 只有一张表，留在内存里：`.clangd` 的 `-D/-U` 先入，再解析整个 `yt_version.h`（含表达式宏、芯片宏）。
+
+Agent 的指定机型分析和虚拟校验另建临时表，不替换这张表，也不改折叠状态。
 
 - 状态栏预览按 `macroKeys` 的顺序显示，`=0` 仍隐藏。点宏名跳到定义。清空 `index` 的确认仍认 `MALL_*` / `MLS_*` 等前缀。
 - 折叠直接读这张表。条件里出现表里没有的宏时不折（不当成 0）。
@@ -36,6 +63,7 @@ MCP 协议在 `extensions/shared/agent_mcp.js`。本扩展启动时单独注册�
 | `zkz-code.refreshIfdefFolds` | 清缓存并重折当前编辑器 |
 | `zkz-code.toggleIfdefFolds` | 切换 `code.ifdefFold.enabled`。关闭时展开当前文件已折的死分支 |
 | `zkz-code.refreshCompileCommands` | 刷新 `compile_commands.json` |
+| `zkz-code.switchFlavor` | 切换到 F429 或 H750，并等待 `compile_commands.json` 跟到新机型；失败时回滚 |
 | `zkz-code.restartClangd` | 软重启 clangd，不删索引 |
 | `zkz-code.invalidateMacroImpactIndex` | 点了就清空 `.cache/clangd/index` 并重启；预编译头保留 |
 | `zkz-code.restoreCmsisInclude` | 从固定基线恢复 CMSIS Include 到工作区；不暂存、不提交，目录已有文件时跳过 |
@@ -44,8 +72,14 @@ MCP 协议在 `extensions/shared/agent_mcp.js`。本扩展启动时单独注册�
 
 折叠开关在 `.zkz/settings.jsonc` 的 `code.ifdefFold.enabled`、`code.ifdefFold.minLines`。`enabled` 默认关闭。只折 `.c/.cpp`，不折头文件。块注释和行注释里的 `#` 不当成指令。第一次打开折上未激活分支，之后只动从活变死或从死变活的行。编辑会平移已折的行号。点「刷新折叠」把当前文件的死分支重新折上。
 
-状态栏只有 zkz-code 一条。菜单里是打开或关闭折叠、刷新折叠、恢复 CMSIS Include、刷新 `compile_commands`、重启 clangd、清空 `index` 目录，以及当前启用的宏。点宏名直接跳到定义。编译数据库没跟上当前分支或机型时这条变黄，提示里会写明是分支、机型，还是还没有文件。重载窗口后也还在。找不到 Keil 工程时刷新会报错，不当成已经刷新。都不出现在编辑器标题栏或右键菜单。
+状态栏只有 zkz-code 一条。菜单里是打开或关闭折叠、刷新折叠、恢复 CMSIS Include、刷新 `compile_commands`、切换到另一机型、重启 clangd、清空 `index` 目录，以及当前启用的宏。点宏名直接跳到定义。编译数据库没跟上当前分支或机型时这条变黄，提示里会写明是分支、机型，还是还没有文件。重载窗口后也还在。找不到 Keil 工程时刷新会报错，不当成已经刷新。都不出现在编辑器标题栏或右键菜单。
 
 `macroKeys` 读真源 `.zkz/settings.jsonc` 的 `lists`。同一节的 `libraryDirNames` 给 zkz-native 决定编烧树里哪些目录做成链接。
 
 `compile_commands` 使用 `fast-xml-parser` 校验并解析工程 XML，支持属性、注释、CDATA、自闭合节点和数字实体；只从 `Project/Targets/Target` 选择编译目标，忽略调试选项中的嵌套 Target。Cads 支持实际工程的 `TargetArmAds` 层级。格式损坏时报告行号，避免生成部分数据库。工程 XML、目录、机型和目标没变时，先用内存里的结果，没有再读 `.zkz/run/compile-commands-cache.json`。两边都没有才解析，并写回内存和这个文件。内容和现有 `compile_commands.json` 相同时不改写。
+
+`MiscControls` 中能确定的 `-D`、`-U`、`-I`、预包含、C 标准和诊断类参数会转换或标记为仅诊断；`uC99/uGnu` 会转成 clang 语言标准。不能可靠映射的参数、CPU 预定义宏和 ARMCC/ARMCLANG 完整内置宏差异会写入 `unsupported`，不会静默当成完全等价。编译数据库标记已升级到 v2，旧标记会触发一次重建。
+
+自动刷新、手动刷新和 MCP 刷新共用一条串行队列。正在执行的一版完成后，队列只保留期间收到的最后一次请求；同一工程的其他等待调用共用这一版结果。文件先写同目录临时文件再替换，避免并发入口同时写入，或较旧结果晚完成覆盖新配置。
+
+切换机型先在内存里确认目标的 Keil 工程存在，再改 `.zkz/settings.jsonc` 顶层 `flavor`，经同一个队列刷新编译数据库，并核对生成结果的机型、目标、工程摘要和文件摘要。任一步失败时把 `flavor` 改回原机型并恢复旧数据库；Agent 只有在整个流程完成后才收到成功结果。

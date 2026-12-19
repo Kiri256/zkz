@@ -1,0 +1,294 @@
+'use strict';
+
+const fs = require('fs');
+const path = require('path');
+const crypto = require('crypto');
+const { execFileSync } = require('child_process');
+
+const INPUT_EXT_RE = /\.(?:c|h|cc|cpp|cxx|hpp|hh|hxx|inc|s|asm|a|lib|sct|scf|icf|ld|uvproj|uvprojx)$/i;
+const SKIP_DIR_RE = /^(?:\.git|\.zkz|\.cache|node_modules)$/i;
+const STATE_REL = path.join('.zkz', 'run', 'keil-build-state.json');
+
+/** 构建状态文件路径。 */
+function statePath(root) {
+  return path.join(path.resolve(root), STATE_REL);
+}
+
+/** 计算一段文本或缓冲区的 SHA-256。 */
+function sha256(data) {
+  return crypto.createHash('sha256').update(data).digest('hex');
+}
+
+/** 原子写入 JSON，先写同目录临时文件再替换。 */
+function writeJsonAtomic(file, value) {
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  const temp = file + '.tmp-' + process.pid + '-' + crypto.randomBytes(5).toString('hex');
+  try {
+    fs.writeFileSync(temp, JSON.stringify(value, null, 2) + '\n', 'utf8');
+    fs.renameSync(temp, file);
+  } catch (e) {
+    try { fs.unlinkSync(temp); } catch (_) { /* ignore */ }
+    throw e;
+  }
+}
+
+/** 读取上次构建状态；不存在或损坏返回 null。 */
+function readBuildState(root) {
+  try {
+    const value = JSON.parse(fs.readFileSync(statePath(root), 'utf8'));
+    if (!value || value.version !== 1) return null;
+    return value;
+  } catch (_) { return null; }
+}
+
+/** 写入构建状态。 */
+function writeBuildState(root, value) {
+  writeJsonAtomic(statePath(root), value);
+}
+
+/** 读取 Git HEAD，失败返回空串。 */
+function gitHead(root) {
+  try {
+    return String(execFileSync('git', ['-C', root, 'rev-parse', 'HEAD'], {
+      windowsHide: true, timeout: 3000, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore']
+    }) || '').trim();
+  } catch (_) { return ''; }
+}
+
+/** 读取索引 blob 和工作区脏文件集合；Git 不可用返回 null，调用方退回元数据。 */
+function gitInputState(root) {
+  try {
+    const raw = execFileSync('git', ['-C', root, 'ls-files', '--stage', '-z'], {
+      windowsHide: true, timeout: 5000, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], maxBuffer: 64 * 1024 * 1024
+    });
+    const oids = new Map();
+    for (const rec of String(raw || '').split('\0')) {
+      const tab = rec.indexOf('\t');
+      if (tab < 0) continue;
+      const parts = rec.slice(0, tab).trim().split(/\s+/);
+      if (parts.length >= 3 && parts[2] === '0') oids.set(rec.slice(tab + 1).replace(/\\/g, '/'), parts[1]);
+    }
+    const status = execFileSync('git', ['-C', root, 'status', '--porcelain=v1', '-z', '--untracked-files=all', '--no-renames'], {
+      windowsHide: true, timeout: 5000, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], maxBuffer: 16 * 1024 * 1024
+    });
+    const worktreeDirty = new Set();
+    const untracked = new Set();
+    for (const rec of String(status || '').split('\0')) {
+      if (rec.length < 4) continue;
+      const x = rec.charAt(0);
+      const y = rec.charAt(1);
+      const rel = rec.slice(3).replace(/\\/g, '/');
+      if (x === '?' && y === '?') untracked.add(rel);
+      else if (y !== ' ') worktreeDirty.add(rel);
+    }
+    return { oids: oids, worktreeDirty: worktreeDirty, untracked: untracked };
+  } catch (_) { return null; }
+}
+
+/** 计算文件元数据和内容摘要，缺失文件返回 exists=false。 */
+function fileArtifact(file) {
+  try {
+    const st = fs.statSync(file);
+    const digest = sha256(fs.readFileSync(file));
+    return { path: path.resolve(file), exists: true, size: st.size, mtimeMs: st.mtimeMs, digest: digest };
+  } catch (_) {
+    return { path: path.resolve(file), exists: false, size: 0, mtimeMs: 0, digest: '' };
+  }
+}
+
+/** 返回 HEX 和 AXF 的当前状态。 */
+function artifactSnapshot(root, layout) {
+  const resolved = path.resolve(root);
+  return {
+    hex: fileArtifact(path.join(resolved, layout.relHex)),
+    axf: fileArtifact(path.join(resolved, layout.relAxf))
+  };
+}
+
+/** 扫描影响 Keil 构建的源文件、头文件、库、链接脚本和工程文件元数据。 */
+function inputSnapshot(root, context) {
+  const resolved = path.resolve(root);
+  const layout = context.layout || {};
+  const excluded = new Set();
+  for (const rel of [layout.relHex, layout.relAxf]) {
+    if (rel) {
+      const outputDir = path.dirname(path.resolve(resolved, rel));
+      if (outputDir.toLowerCase() !== resolved.toLowerCase()) excluded.add(outputDir.toLowerCase());
+      if (path.basename(outputDir).toLowerCase() === 'obj' && outputDir.toLowerCase() !== resolved.toLowerCase()) {
+        excluded.add(path.join(path.dirname(outputDir), 'List').toLowerCase());
+      }
+    }
+  }
+  const files = {};
+  const visited = new Set();
+  const gitState = gitInputState(resolved);
+  let overflow = false;
+  const walk = (dir, relDir, depth) => {
+    if (depth > 32 || overflow) { overflow = true; return; }
+    let real = '';
+    try { real = fs.realpathSync(dir).toLowerCase(); } catch (_) { return; }
+    if (visited.has(real)) return;
+    visited.add(real);
+    let entries = [];
+    try { entries = fs.readdirSync(dir, { withFileTypes: true }); } catch (_) { return; }
+    entries.sort((a, b) => a.name.localeCompare(b.name));
+    for (const entry of entries) {
+      if (SKIP_DIR_RE.test(entry.name)) continue;
+      const abs = path.join(dir, entry.name);
+      const rel = relDir ? relDir + '/' + entry.name : entry.name;
+      const lowAbs = abs.toLowerCase();
+      let inOutput = false;
+      for (const dir of excluded) {
+        if (lowAbs === dir || lowAbs.startsWith(dir + path.sep)) { inOutput = true; break; }
+      }
+      if (inOutput && lowAbs !== path.resolve(resolved).toLowerCase()) continue;
+      let isDir = entry.isDirectory();
+      if (entry.isSymbolicLink()) {
+        try { isDir = fs.statSync(abs).isDirectory(); } catch (_) { continue; }
+      }
+      if (isDir) { walk(abs, rel, depth + 1); continue; }
+      if (!INPUT_EXT_RE.test(entry.name)) continue;
+      if (Object.keys(files).length >= 30000) { overflow = true; return; }
+      if (gitState && gitState.oids.has(rel) && !gitState.worktreeDirty.has(rel) && !gitState.untracked.has(rel)) {
+        files[rel] = 'b:' + gitState.oids.get(rel);
+        continue;
+      }
+      try {
+        const st = fs.statSync(abs);
+        files[rel] = [st.size, Math.trunc(st.mtimeMs), Math.trunc(st.ctimeMs)];
+      } catch (_) { /* 文件在扫描中消失 */ }
+    }
+  };
+  walk(resolved, '', 0);
+  const head = gitHead(resolved);
+  const projectFile = layout.projectFile || '';
+  const project = fileArtifact(projectFile);
+  const value = {
+    version: 1,
+    flavor: context.flavor || layout.flavor || '',
+    target: context.target || layout.defaultTarget || '',
+    nativeOn: !!context.nativeOn,
+    head: head,
+    projectFile: projectFile ? path.resolve(projectFile) : '',
+    projectDigest: project.digest,
+    fileCount: Object.keys(files).length,
+    overflow: overflow,
+    files: files
+  };
+  value.digest = sha256(JSON.stringify({ flavor: value.flavor, target: value.target, nativeOn: value.nativeOn, head: value.head,
+    projectFile: value.projectFile, projectDigest: value.projectDigest, overflow: value.overflow, files: value.files }));
+  return value;
+}
+
+/** 比较两次输入快照，返回配置和文件变化原因。 */
+function compareSnapshots(previous, current) {
+  const reasons = [];
+  const changed = [];
+  if (!previous || !current) return { same: false, reasons: ['missing-snapshot'], changedFiles: changed };
+  for (const key of ['flavor', 'target', 'nativeOn', 'head', 'projectFile', 'projectDigest']) {
+    if (previous[key] !== current[key]) reasons.push(key + '-changed');
+  }
+  if (previous.overflow || current.overflow) reasons.push('snapshot-overflow');
+  const a = previous.files || {};
+  const b = current.files || {};
+  const names = new Set(Object.keys(a).concat(Object.keys(b)));
+  for (const name of Array.from(names).sort()) {
+    const av = a[name];
+    const bv = b[name];
+    if (!av) changed.push({ file: name, change: 'added' });
+    else if (!bv) changed.push({ file: name, change: 'removed' });
+    else if (JSON.stringify(av) !== JSON.stringify(bv)) changed.push({ file: name, change: 'modified' });
+  }
+  if (changed.length) reasons.push('source-changed');
+  return { same: previous.digest === current.digest && reasons.length === 0, reasons: Array.from(new Set(reasons)), changedFiles: changed };
+}
+
+/** 比较产物当前状态和构建时记录，返回是否一致和原因。 */
+function compareArtifacts(recorded, current) {
+  const reasons = [];
+  for (const name of ['hex', 'axf']) {
+    const a = recorded && recorded[name];
+    const b = current && current[name];
+    if (!a || !a.exists) reasons.push(name + '-missing-at-build');
+    else if (!b || !b.exists) reasons.push(name + '-missing');
+    else if (a.size !== b.size || a.digest !== b.digest) reasons.push(name + '-changed');
+  }
+  return { same: reasons.length === 0, reasons: reasons };
+}
+
+/** 比较本次和上次诊断，找出新增、原有和已消失项。 */
+function compareDiagnostics(previous, current) {
+  const oldList = Array.isArray(previous) ? previous : [];
+  const nextList = Array.isArray(current) ? current : [];
+  const key = (d) => [d.file ? path.resolve(d.file).toLowerCase() : '', d.line || 0, d.severity || '', d.code || '', d.message || ''].join('|');
+  const oldMap = new Map();
+  const nextMap = new Map();
+  for (const d of oldList) oldMap.set(key(d), d);
+  for (const d of nextList) nextMap.set(key(d), d);
+  const added = nextList.filter((d) => !oldMap.has(key(d)));
+  const resolved = oldList.filter((d) => !nextMap.has(key(d)));
+  return {
+    new: added,
+    preexisting: nextList.filter((d) => oldMap.has(key(d))),
+    resolved: resolved,
+    summary: { new: added.length, preexisting: nextList.length - added.length, resolved: resolved.length }
+  };
+}
+
+/**
+ * 生成烧录和状态查询用的只读预检：构建是否成功、输入是否变化、HEX/AXF 是否仍一致。
+ */
+function buildPreflight(root, layout, nativeOn) {
+  const state = readBuildState(root);
+  const currentInput = inputSnapshot(root, { layout: layout, flavor: layout.flavor, target: layout.defaultTarget, nativeOn: nativeOn });
+  const artifacts = artifactSnapshot(root, layout);
+  const reasons = [];
+  let inputCompare = { same: false, reasons: ['no-build-state'], changedFiles: [] };
+  let artifactCompare = { same: false, reasons: ['no-build-state'] };
+  if (!state) reasons.push('no-build-state');
+  else {
+    inputCompare = compareSnapshots(state.input, currentInput);
+    artifactCompare = compareArtifacts(state.artifacts, artifacts);
+    if (state.status !== 'success') reasons.push('last-build-not-success');
+    reasons.push.apply(reasons, inputCompare.reasons);
+    reasons.push.apply(reasons, artifactCompare.reasons);
+  }
+  const unique = Array.from(new Set(reasons));
+  return {
+    fresh: unique.length === 0,
+    reasons: unique,
+    state: state,
+    currentInput: currentInput,
+    artifacts: artifacts,
+    inputChanges: inputCompare.changedFiles.slice(0, 100),
+    inputChangesTruncated: inputCompare.changedFiles.length > 100,
+    artifactChanges: artifactCompare.reasons
+  };
+}
+
+/**
+ * 判断增量构建能否直接复用上次成功结果；返回空串或 up-to-date。
+ * 扩展宿主和测试线程调用。
+ */
+function reuseBuildReason(action, args, pre, busy) {
+  if (action !== 'build' || (args && args.force) || busy) return '';
+  if (!pre || !pre.fresh || !pre.state || pre.state.status !== 'success') return '';
+  if (!pre.state.result || !pre.state.result.verified || !pre.artifacts || !pre.artifacts.hex || !pre.artifacts.hex.exists) return '';
+  return 'up-to-date';
+}
+
+module.exports = {
+  statePath,
+  sha256,
+  writeJsonAtomic,
+  readBuildState,
+  writeBuildState,
+  fileArtifact,
+  artifactSnapshot,
+  inputSnapshot,
+  compareSnapshots,
+  compareArtifacts,
+  compareDiagnostics,
+  buildPreflight,
+  reuseBuildReason
+};

@@ -144,16 +144,18 @@ function samePath(a, b) {
   try { return path.resolve(a).toLowerCase() === path.resolve(b).toLowerCase(); } catch (_) { return false; }
 }
 
-/** 只结束与这次 JLink.exe 同目录的 GDB Server。扩展宿主线程调用。 */
-async function stopJLinkGdbServer(log, jlinkExe) {
+/** 找出与这次 JLink.exe 同目录的 GDB Server 进程。 */
+async function findJLinkGdbServers(jlinkExe, log) {
   const dir = jlinkExe ? path.dirname(path.resolve(jlinkExe)) : '';
-  if (!dir) return;
+  if (!dir) return [];
   const names = ['JLinkGDBServerCL.exe', 'JLinkGDBServer.exe'];
   const victims = [];
+  let unknown = false;
   for (let i = 0; i < names.length; i++) {
     const want = path.join(dir, names[i]);
     const listed = await listImageProcesses(names[i]);
     if (!listed.ok) {
+      unknown = true;
       if (log) log('无法列出 ' + names[i] + '，不结束其它调试服务');
       continue;
     }
@@ -161,6 +163,13 @@ async function stopJLinkGdbServer(log, jlinkExe) {
       if (samePath(listed.rows[j].exe, want)) victims.push(listed.rows[j]);
     }
   }
+  victims.unknown = unknown;
+  return victims;
+}
+
+/** 只结束与这次 JLink.exe 同目录的 GDB Server。扩展宿主线程调用。 */
+async function stopJLinkGdbServer(log, jlinkExe) {
+  const victims = await findJLinkGdbServers(jlinkExe, log);
   if (log && victims.length) log('正在断开 J-Link GDB Server（调试器占用中）');
   for (let i = 0; i < victims.length; i++) await taskkillPid(victims[i].pid);
 }
@@ -566,6 +575,7 @@ module.exports = {
   getJLinkFlashTool,
   jlinkGdbServerPath,
   stopJLinkGdbServer,
+  findJLinkGdbServers,
   invokeJLinkHexFlash,
   parseIntelHex,
   assertH750HexQspiOnly,

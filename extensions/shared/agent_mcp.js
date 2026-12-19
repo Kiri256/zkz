@@ -5,6 +5,7 @@ const http = require('http');
 const path = require('path');
 const crypto = require('crypto');
 const { findProjectRoot } = require('./project_root');
+const jsonc = require('./jsonc');
 
 function rpcResult(id, result) {
   return { jsonrpc: '2.0', id: id, result: result };
@@ -213,14 +214,25 @@ function startAgentMcp(tools, invoke, ports) {
 const MCP_CURSOR = {
   dir: '.cursor',
   key: 'mcpServers',
-  entry: function (url) { return { url: url }; },
-  same: function (cur, url) { return !!(cur && cur.url === url && Object.keys(cur).length === 1); }
+  entry: function (url, cur) { return Object.assign({}, cur || {}, { url: url }); },
+  same: function (cur, url) { return !!(cur && cur.url === url); },
+  extra: function (cur) {
+    const out = Object.assign({}, cur || {});
+    delete out.url;
+    return out;
+  }
 };
 const MCP_VSCODE = {
   dir: '.vscode',
   key: 'servers',
-  entry: function (url) { return { type: 'http', url: url }; },
-  same: function (cur, url) { return !!(cur && cur.type === 'http' && cur.url === url && Object.keys(cur).length === 2); }
+  entry: function (url, cur) { return Object.assign({}, cur || {}, { type: 'http', url: url }); },
+  same: function (cur, url) { return !!(cur && cur.type === 'http' && cur.url === url); },
+  extra: function (cur) {
+    const out = Object.assign({}, cur || {});
+    delete out.type;
+    delete out.url;
+    return out;
+  }
 };
 
 // 当前编辑器要写的工作区 MCP 文件。有 cursor 命名空间时写 .cursor，否则写 .vscode。扩展宿主调用。
@@ -247,7 +259,9 @@ function readMcpConfig(file, key) {
   if (!fs.existsSync(file)) return empty;
   const text = fs.readFileSync(file, 'utf8');
   if (!String(text).trim()) return empty;
-  const obj = JSON.parse(text);
+  const errors = [];
+  const obj = jsonc.parse(text, errors, { allowTrailingComma: true });
+  if (errors.length) throw new Error('mcp.json 无法解析');
   if (!obj || typeof obj !== 'object' || Array.isArray(obj)) {
     const err = new Error('mcp.json 无法解析');
     err.code = 'ZKZ_MCP_JSON';
@@ -293,7 +307,7 @@ function acquireMcpLock(lockDir) {
 }
 
 // 把本扩展写进工作区 MCP 配置，或在 url 为空时删掉这一项。别的服务器留着。解析失败不改文件。返回是否处理过。扩展宿主调用。
-function setWorkspaceMcp(root, name, url, target) {
+function setWorkspaceMcp(root, name, url, target, savedExtra) {
   if (!root || !name || !target) return false;
   const file = path.join(root, target.dir, 'mcp.json');
   const lockDir = file + '.lock';
@@ -305,8 +319,10 @@ function setWorkspaceMcp(root, name, url, target) {
     catch (_) { return false; }
     const bucket = obj[target.key];
     if (url) {
-      if (target.same(bucket[name], url)) return true;
-      bucket[name] = target.entry(url);
+      const curExtra = target.extra(bucket[name]);
+      const extra = Object.assign({}, savedExtra || {}, curExtra);
+      if (target.same(bucket[name], url) && JSON.stringify(curExtra) === JSON.stringify(extra)) return true;
+      bucket[name] = target.entry(url, Object.assign({}, extra, bucket[name] || {}));
     } else if (!bucket[name]) {
       return true;
     } else {
@@ -317,6 +333,16 @@ function setWorkspaceMcp(root, name, url, target) {
   } finally {
     try { fs.rmdirSync(lockDir); } catch (_) { /* 已经放开 */ }
   }
+}
+
+/** 读取当前 mcp.json 中同一服务的额外字段，不修改文件。 */
+function readWorkspaceMcpExtra(root, name, target) {
+  if (!root || !name || !target) return {};
+  const file = path.join(root, target.dir, 'mcp.json');
+  try {
+    const obj = readMcpConfig(file, target.key);
+    return target.extra(obj[target.key] && obj[target.key][name]);
+  } catch (_) { return {}; }
 }
 
 const CODEX_MCP_BEGIN = '# >>> zkz mcp ';
@@ -402,19 +428,35 @@ function startAgentBridge(vscode, context, spec) {
   const ports = portCandidates(name, workspaceSeed(vscode));
   if (!name || typeof invoke !== 'function' || !ports.length) return Promise.resolve();
   if (!roots.length) return Promise.resolve();
-  const pending = startAgentMcp(tools, invoke, ports).then((session) => {
+  const pending = startAgentMcp(tools, invoke, ports).then(async (session) => {
     const disposers = [];
     const written = [];
     const codexWritten = [];
     for (let i = 0; i < roots.length; i++) {
-      if (setWorkspaceMcp(roots[i], name, session.url, target)) {
-        written.push(roots[i]);
-        if (setCodexMcp(roots[i], name, session.url)) codexWritten.push(roots[i]);
+      const extraKey = 'zkz.mcpExtra.' + name + '.' + roots[i];
+      const state = context && context.workspaceState;
+      let extra = readWorkspaceMcpExtra(roots[i], name, target);
+      if (!Object.keys(extra).length && state && typeof state.get === 'function') {
+        const saved = state.get(extraKey, null);
+        if (saved && typeof saved === 'object' && !Array.isArray(saved)) extra = Object.assign({}, saved);
+      } else if (Object.keys(extra).length && state && typeof state.update === 'function') {
+        await state.update(extraKey, extra);
       }
+      if (setWorkspaceMcp(roots[i], name, session.url, target, extra)) {
+        written.push(roots[i]);
+      }
+      if (setCodexMcp(roots[i], name, session.url)) codexWritten.push(roots[i]);
     }
     if (written.length) {
       disposers.push(() => {
         for (let i = 0; i < written.length; i++) {
+          const state = context && context.workspaceState;
+          if (state && typeof state.update === 'function') {
+            const extra = readWorkspaceMcpExtra(written[i], name, target);
+            if (Object.keys(extra).length) {
+              void state.update('zkz.mcpExtra.' + name + '.' + written[i], extra);
+            }
+          }
           try { setWorkspaceMcp(written[i], name, '', target); } catch (_) { /* 文件已被拿走 */ }
         }
       });
