@@ -23,6 +23,19 @@ function activate(context) {
       void loadShared('notice').showFailure(msg);
     }
   }));
+  context.subscriptions.push(vscode.commands.registerCommand('zkz-code.pruneCaches', (args) => {
+    try {
+      const result = cacheAdmin.pruneCaches(resolvePair().root, args || {});
+      const removed = (result.caches || []).reduce((sum, item) => sum + (Number(item.removed) || 0), 0) +
+        (Number(result.jobsRemoved) || 0);
+      void loadShared('notice').showNotice('缓存已裁剪，删除 ' + removed + ' 项');
+      return result;
+    } catch (e) {
+      const msg = String(e && e.message ? e.message : e);
+      void loadShared('notice').showFailure(msg);
+      return null;
+    }
+  }));
   const ensureSettings = () => {
     try { loadShared('zkz_settings').ensure(resolvePair().root); } catch (_) { /* unpaired */ }
   };
@@ -189,16 +202,6 @@ function activate(context) {
         annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true }
       },
       {
-        name: 'zkz_cache_prune',
-        description: '按数量裁剪缓存并清理过期后台任务，返回每项删除数量。',
-        inputSchema: { type: 'object', properties: {
-          keep: { type: 'integer', minimum: 1, maximum: 1024 },
-          keepUnits: { type: 'integer', minimum: 1, maximum: 1024 },
-          keepBaselines: { type: 'integer', minimum: 1, maximum: 1024 }
-        } },
-        annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true }
-      },
-      {
         name: 'zkz_symbol_context',
         description: '用 clangd 查询指定位置的符号定义、引用、调用层次和当前文件的头文件链接。只读，不修改代码。',
         inputSchema: {
@@ -247,7 +250,7 @@ function activate(context) {
       },
       {
         name: 'zkz_branch_matrix',
-        description: '只读计算改动行在一组虚拟机型或 Target 配置下的条件编译覆盖矩阵。场景只覆盖 yt_version.h 的首个定义，后续客户块和组合机型块仍按源码执行；会标明请求值、最终值和 Target 文件归属。',
+        description: '只读计算改动行在一组虚拟机型或 Target 配置下的条件编译覆盖矩阵。默认按相同状态合并连续行并给出文件级结论；场景可用显式参数或 .zkz/settings.jsonc 的 code.branchMatrix.scenarios，覆盖只作用于 yt_version.h 的首个定义。',
         inputSchema: {
           type: 'object',
           properties: {
@@ -268,7 +271,11 @@ function activate(context) {
                   }
                 }
               },
-              description: '省略时为当前配置；否则依次分析这些场景'
+              description: '省略时读取 code.branchMatrix.scenarios 预设；没有预设时分析当前配置'
+            },
+            includeCurrent: {
+              type: 'boolean',
+              description: 'true 时在所选场景前补入当前配置场景'
             },
             files: {
               type: 'array', items: { type: 'string' },
@@ -306,7 +313,7 @@ function activate(context) {
       },
       {
         name: 'zkz_rtos_state_map',
-        description: '只读扫描 FreeRTOS 任务、中断入口、共享状态访问和保护区间，返回任务/中断可达关系、风险候选及源码证据。静态文本分析不包含函数指针、宏展开和硬件状态，风险项需要人工或运行时复核。',
+        description: '只读扫描 FreeRTOS 任务、中断入口、共享状态访问和保护区间。区分外设 ISR 与系统异常，支持 code.rtosStateMap.callbackOwners 回调归属和 ignoreStates 忽略规则，并将中断累计、任务清零的计时器模式降为低等级提示。',
         inputSchema: {
           type: 'object',
           properties: {
@@ -315,6 +322,41 @@ function activate(context) {
             detail: { type: 'string', enum: ['summary', 'full'] },
             maxStates: { type: 'integer', minimum: 1, maximum: 200 },
             maxAccesses: { type: 'integer', minimum: 1, maximum: 200 }
+          }
+        },
+        annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true }
+      },
+      {
+        name: 'zkz_feature_atlas',
+        description: '只读扫描整个工程生成配置功能地图：每个文件进入哪些配置的 Target、条件分支在哪些配置生效、只在单一配置存在的独占功能，以及各配置实际创建的任务。场景来源与 zkz_branch_matrix 相同。',
+        inputSchema: {
+          type: 'object',
+          properties: {
+            scenarios: {
+              type: 'array',
+              maxItems: 12,
+              items: {
+                type: 'object',
+                properties: {
+                  name: { type: 'string' },
+                  flavor: { type: 'string', enum: ['F429', 'H750'] },
+                  target: { type: 'string' },
+                  overrides: {
+                    type: 'object',
+                    additionalProperties: {
+                      oneOf: [{ type: 'string' }, { type: 'number' }, { type: 'boolean' }]
+                    }
+                  }
+                }
+              },
+              description: '省略时读取 code.branchMatrix.scenarios 预设；没有预设时只分析当前配置'
+            },
+            includeCurrent: { type: 'boolean', description: 'true 时补入当前配置场景' },
+            modules: { type: 'array', items: { type: 'string' } },
+            query: { type: 'string', description: '按文件、条件表达式、任务名或场景名过滤' },
+            detail: { type: 'string', enum: ['summary', 'full'], description: 'summary 只返回有差异的分支；full 返回全部条件分支' },
+            maxFiles: { type: 'integer', minimum: 1, maximum: 500 },
+            maxBranchesPerFile: { type: 'integer', minimum: 1, maximum: 200 }
           }
         },
         annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true }
@@ -342,11 +384,11 @@ async function invokeAgentTool(name, args) {
   else if (name === 'zkz_job_cancel') value = tools.jobCancelTool(args);
   else if (name === 'zkz_job_list') value = tools.jobListTool(args);
   else if (name === 'zkz_cache_status') value = cacheAdmin.cacheStatus(resolvePair().root);
-  else if (name === 'zkz_cache_prune') value = cacheAdmin.pruneCaches(resolvePair().root, args);
   else if (name === 'zkz_symbol_context') value = await tools.symbolContextTool(args);
   else if (name === 'zkz_symbol_impact') value = await tools.symbolImpactTool(args);
   else if (name === 'zkz_macro_impact') value = tools.macroImpactTool(args);
   else if (name === 'zkz_branch_matrix') value = tools.branchMatrixTool(args);
+  else if (name === 'zkz_feature_atlas') value = tools.featureAtlasTool(args);
   else if (name === 'zkz_rtos_state_map') value = tools.rtosStateMapTool(args);
   else throw new Error('未知工具 ' + name);
   const text = JSON.stringify(value);

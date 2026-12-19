@@ -146,12 +146,14 @@ async function main() {
   results.push(await exercise('zkz-native', 'zkz_preflight', {},
     [{ name: 'zkz_preflight', description: '统一预检', inputSchema: { type: 'object' } }],
     async () => JSON.stringify(await nativeExt.preflightTool())));
-  results.push(await exercise('zkz-native', 'zkz_change_plan', { maxHeaders: 1, maxMacros: 1 },
-    [{ name: 'zkz_change_plan', description: '变更计划', inputSchema: { type: 'object' } }],
-    async (name, args) => JSON.stringify(await nativeExt.changePlanTool(args || {}))));
-  results.push(await exercise('zkz-native', 'zkz_diagnostics', { includeClangd: false, includeBuild: true },
-    [{ name: 'zkz_diagnostics', description: '统一诊断', inputSchema: { type: 'object' } }],
-    async (name, args) => JSON.stringify(await nativeExt.diagnosticsTool(args || {}))));
+  results.push(await exercise('zkz-native', 'zkz_native_file_status',
+    { file: 'core/core_common/yt_task.c' },
+    [{ name: 'zkz_native_file_status', description: '文件安全状态', inputSchema: { type: 'object' } }],
+    async (name, args) => JSON.stringify(native.fileStatus(root, args.file))));
+  results.push(await exercise('zkz-native', 'zkz_native_check_files',
+    { files: ['core/core_common/yt_task.c'], detail: 'summary' },
+    [{ name: 'zkz_native_check_files', description: '批量编码模拟', inputSchema: { type: 'object' } }],
+    async (name, args) => JSON.stringify(native.checkFiles(root, args.files, { detail: args.detail }))));
   console.log(JSON.stringify({ workspace: root, results: results }, null, 2));
 }
 

@@ -1,8 +1,8 @@
 {
   "name": "zkz-code",
   "displayName": "zkz Code",
-  "description": "Multi-configuration code context, branch coverage matrix, FreeRTOS shared-state map, virtual and impact clangd checks, preprocessor explanation, inactive #if folding, and compile_commands.",
-  "version": "0.0.97",
+  "description": "Multi-configuration code context, branch coverage matrix, configuration feature atlas, FreeRTOS shared-state map, virtual and impact clangd checks, preprocessor explanation, inactive #if folding, and compile_commands.",
+  "version": "0.0.98",
   "publisher": "zkz",
   "icon": "media/zkz-code.png",
   "engines": {
@@ -46,6 +46,10 @@
       {
         "command": "zkz-code.restoreCmsisInclude",
         "title": "zkz Code: Restore CMSIS Include (Worktree Only)"
+      },
+      {
+        "command": "zkz-code.pruneCaches",
+        "title": "zkz Code: Prune Caches"
       }
     ]
   },

@@ -13,6 +13,23 @@ const HEADER_RE = /\.(h|hh|hpp|hxx)$/i;
 const MAX_SCENARIOS = 12;
 const MAX_OVERRIDES = 24;
 
+/** 决定本次矩阵使用显式场景、设置预设还是当前配置，并按需补入当前场景。 */
+function resolveBranchScenarios(inputScenarios, presetScenarios, includeCurrent) {
+  let source = 'default';
+  let scenarios = [{ name: 'current' }];
+  if (Array.isArray(inputScenarios) && inputScenarios.length) {
+    scenarios = inputScenarios.slice();
+    source = 'explicit';
+  } else if (Array.isArray(presetScenarios) && presetScenarios.length) {
+    scenarios = presetScenarios.slice();
+    source = 'settings';
+  }
+  if (includeCurrent && !scenarios.some((item) => item && item.name === 'current')) {
+    scenarios.unshift({ name: 'current' });
+  }
+  return { scenarios: scenarios, source: source };
+}
+
 /** 把场景中的布尔、数字和字符串宏值规范成 yt_version 使用的文本。 */
 function macroValue(value) {
   if (typeof value === 'boolean') return value ? '1' : '0';
@@ -249,6 +266,54 @@ function coverageOf(states, membership, isHeader) {
   return 'mixed';
 }
 
+/** 把状态相同的相邻结果行合并成区间，返回紧凑矩阵和区间数。 */
+function groupCoverageRows(rows) {
+  const ranges = [];
+  let current = null;
+  for (const row of rows) {
+    const key = JSON.stringify([row.coverage, row.states, row.effectiveStates]);
+    if (current && current.key === key && row.line === current.range.endLine + 1) {
+      current.range.endLine = row.line;
+      current.range.lineCount += 1;
+      continue;
+    }
+    current = {
+      key: key,
+      range: {
+        startLine: row.line,
+        endLine: row.line,
+        lineCount: 1,
+        coverage: row.coverage,
+        states: row.states,
+        effectiveStates: row.effectiveStates
+      }
+    };
+    ranges.push(current.range);
+  }
+  return ranges;
+}
+
+/** 根据各场景的生效行统计生成文件级结论。 */
+function fileConclusion(scenarioStats, order) {
+  const active = [];
+  const inactive = [];
+  for (const name of order) {
+    const item = scenarioStats[name];
+    if (item && item.active > 0) active.push(name);
+    else inactive.push(name);
+  }
+  if (!active.length) {
+    if (inactive.length && order.every((name) => scenarioStats[name].notInTarget > 0 &&
+      scenarioStats[name].active === 0 && scenarioStats[name].inactive === 0 &&
+      scenarioStats[name].unknown === 0)) {
+      return '文件未加入任何所选场景的 Target';
+    }
+    return '改动在所有所选场景中均未生效';
+  }
+  if (!inactive.length) return '改动在所有所选场景中均有生效行';
+  return '改动在 ' + active.join('、') + ' 生效；在 ' + inactive.join('、') + ' 未生效';
+}
+
 /** 读取文件并计算改动行在全部场景下的条件编译覆盖矩阵。 */
 function buildBranchMatrix(root, changes, options) {
   const opts = options || {};
@@ -271,6 +336,7 @@ function buildBranchMatrix(root, changes, options) {
   const summary = {
     files: 0,
     lines: 0,
+    ranges: 0,
     activeEverywhere: 0,
     partiallyActive: 0,
     inactiveEverywhere: 0,
@@ -304,6 +370,9 @@ function buildBranchMatrix(root, changes, options) {
     lineBudget -= lines.length;
     if (!lines.length) continue;
     const isHeader = HEADER_RE.test(abs);
+    const sourceLines = text.split(/\r?\n/);
+    const directive = new Map(lines.map((line) => [line, /^\s*#/.test(sourceLines[line - 1] || '')]));
+    const hasCodeLines = lines.some((line) => !directive.get(line));
     const perScenario = new Map();
     for (const scenario of scenarios) {
       perScenario.set(scenario.name, lineInfoMap(text, scenario.macros, lines));
@@ -313,7 +382,13 @@ function buildBranchMatrix(root, changes, options) {
       membership[scenario.name] = isHeader ? 'header' :
         (scenario.units.has(fileKey(abs)) ? 'unit' : 'not-in-target');
     }
-    const outLines = [];
+    const lineRows = [];
+    const scenarioStats = {};
+    for (const scenario of scenarios) {
+      scenarioStats[scenario.name] = {
+        active: 0, inactive: 0, unknown: 0, notInTarget: 0, directives: 0
+      };
+    }
     for (const line of lines) {
       const rawStates = {};
       const effectiveStates = {};
@@ -349,14 +424,37 @@ function buildBranchMatrix(root, changes, options) {
         effectiveStates: effectiveStates
       };
       if (detail === 'full') row.details = details;
-      outLines.push(row);
+      lineRows.push(row);
+      for (const scenario of scenarios) {
+        const state = effectiveStates[scenario.name];
+        const stats = scenarioStats[scenario.name];
+        if (directive.get(line)) {
+          stats.directives += 1;
+          if (hasCodeLines) continue;
+        }
+        if (state === 'active') stats.active += 1;
+        else if (state === 'unknown') stats.unknown += 1;
+        else if (state === 'not-in-target') stats.notInTarget += 1;
+        else stats.inactive += 1;
+      }
     }
-    files.push({
+    const ranges = groupCoverageRows(lineRows);
+    const order = scenarios.map((item) => item.name);
+    const fileView = {
       file: rel,
       kind: isHeader ? 'header' : 'source',
       membership: membership,
-      lines: outLines
-    });
+      ranges: ranges,
+      summary: {
+        lines: lineRows.length,
+        ranges: ranges.length,
+        scenarios: scenarioStats,
+        message: fileConclusion(scenarioStats, order)
+      }
+    };
+    if (detail === 'full') fileView.lines = lineRows;
+    files.push(fileView);
+    summary.ranges += ranges.length;
     summary.files += 1;
     if (lineBudget <= 0) {
       if (input.length > files.length || wanted.length > lines.length) truncated = true;
@@ -383,11 +481,13 @@ function buildBranchMatrix(root, changes, options) {
 }
 
 module.exports = {
+  resolveBranchScenarios,
   macroValue,
   normalizeOverrides,
   rewriteFirstDefinitions,
   buildScenario,
   buildBranchMatrix,
+  groupCoverageRows,
   relativeFile,
   fileKey
 };

@@ -17,6 +17,10 @@ const TYPE_WORDS = new Set([
 ]);
 const STATE_NAME_RE = /(flag|state|status|head|tail|queue|pending|request|result|ready|busy|start|run|active|index|count|handle|buffer|command|event|lock|mutex)/i;
 const ISR_NAME_RE = /_(?:IRQ)?Handler$/;
+const SYSTEM_HANDLERS = new Set([
+  'NMI_Handler', 'HardFault_Handler', 'MemManage_Handler', 'BusFault_Handler',
+  'UsageFault_Handler', 'DebugMon_Handler', 'SVC_Handler', 'PendSV_Handler', 'SysTick_Handler'
+]);
 const BLOCKING_APIS = [
   'vTaskDelay', 'vTaskDelayUntil', 'xTaskDelayUntil', 'vTaskSuspend', 'vTaskResume', 'vTaskDelete',
   'xQueueReceive', 'xQueuePeek', 'xQueueSend', 'xQueueSendToBack', 'xQueueSendToFront',
@@ -30,6 +34,25 @@ const BLOCKING_RE = new RegExp('\\b(' + BLOCKING_APIS.join('|') + ')\\s*\\(', 'g
 function fileKey(file) {
   const resolved = path.resolve(String(file || ''));
   return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
+}
+
+/** 返回中断入口分类：系统异常或外设中断。 */
+function handlerKind(name) {
+  return SYSTEM_HANDLERS.has(name) ? 'system' : 'peripheral';
+}
+
+/** 整理设置里的忽略状态列表，返回名称、原因和原始顺序。 */
+function ignoredStateEntries(raw) {
+  if (!Array.isArray(raw)) return [];
+  const out = [];
+  for (const item of raw) {
+    if (typeof item === 'string' && item.trim()) {
+      out.push({ name: item.trim(), reason: 'settings' });
+    } else if (item && typeof item === 'object' && typeof item.name === 'string' && item.name.trim()) {
+      out.push({ name: item.name.trim(), reason: String(item.reason || 'settings') });
+    }
+  }
+  return out;
 }
 
 /** 按当前宏环境把确定未激活的预处理行替换为空格，保留行号和字符位置。 */
@@ -525,7 +548,7 @@ function buildStates(declarations) {
 }
 
 /** 按函数调用图计算每个函数可能到达的任务和中断上下文。 */
-function assignOwners(functions, tasks) {
+function assignOwners(functions, tasks, stateConfig) {
   const byName = new Map();
   const externalByName = new Map();
   const staticByFile = new Map();
@@ -581,7 +604,29 @@ function assignOwners(functions, tasks) {
     isrRoots.push(i);
     walk([i], 'isrs', functions[i].name);
   }
-  return { byName: byName, outgoing: outgoing, owners: owners, unresolvedTasks: unresolvedTasks, isrRoots: isrRoots };
+  const callbacks = stateConfig && stateConfig.callbackOwners;
+  const unresolvedCallbacks = [];
+  const addCallbacks = (spec, field) => {
+    if (!spec || typeof spec !== 'object' || Array.isArray(spec)) return;
+    for (const owner of Object.keys(spec)) {
+      const names = Array.isArray(spec[owner]) ? spec[owner] : [];
+      for (const name of names) {
+        const ids = byName.get(String(name || '')) || [];
+        if (ids.length) walk(ids, field, String(owner));
+        else unresolvedCallbacks.push(field + ':' + owner + ':' + name);
+      }
+    }
+  };
+  addCallbacks(callbacks && callbacks.tasks, 'tasks');
+  addCallbacks(callbacks && callbacks.isrs, 'isrs');
+  return {
+    byName: byName,
+    outgoing: outgoing,
+    owners: owners,
+    unresolvedTasks: unresolvedTasks,
+    unresolvedCallbacks: unresolvedCallbacks,
+    isrRoots: isrRoots
+  };
 }
 
 /** 读取全部源码文本并生成任务、中断、共享状态访问和候选风险。 */
@@ -597,7 +642,17 @@ function analyzeRtosSources(sources, options) {
     for (const item of collectDeclarations(source, parsed)) declarations.push(item);
   }
   const states = buildStates(declarations);
-  const graph = assignOwners(functions, tasks);
+  const graph = assignOwners(functions, tasks, opts.stateConfig);
+  const ignoredEntries = ignoredStateEntries(opts.stateConfig && opts.stateConfig.ignoreStates);
+  const ignoredByName = new Map(ignoredEntries.map((item) => [item.name, item]));
+  const ignoredStates = ignoredEntries.map((item) => Object.assign({ matched: false }, item));
+  for (const state of Array.from(states.values())) {
+    if (!ignoredByName.has(state.name)) continue;
+    states.delete(state.id);
+    for (const item of ignoredStates) {
+      if (item.name === state.name) item.matched = true;
+    }
+  }
   const accesses = new Map();
   const globalByName = new Map();
   const staticByFile = new Map();
@@ -693,13 +748,22 @@ function analyzeRtosSources(sources, options) {
           (item.kind === 'write' || item.kind === 'readwrite'));
         const taskWrites = list.some((item) => item.owners.tasks.length &&
           (item.kind === 'write' || item.kind === 'readwrite'));
-        stateRisks.push({
-          code: 'isr-task-shared-state',
-          severity: isrWrites && taskWrites ? 'high' : 'medium',
-          message: isrWrites && taskWrites ?
-            '任务和中断路径都会修改同一状态，任务侧存在未屏蔽中断的访问点' :
-            '任务和中断路径访问同一状态，其中一方写入且任务侧存在未屏蔽中断的访问点'
-        });
+        if (isrWrites && taskWrites && /timer/i.test(state.name)) {
+          stateRisks.push({
+            code: 'expected-timer-counter',
+            severity: 'low',
+            pattern: 'timer-counter',
+            message: '中断累计、任务清零或重置的计时器模式；仅需确认没有其他任务共享同一计时器'
+          });
+        } else {
+          stateRisks.push({
+            code: 'isr-task-shared-state',
+            severity: isrWrites && taskWrites ? 'high' : 'medium',
+            message: isrWrites && taskWrites ?
+              '任务和中断路径都会修改同一状态，任务侧存在未屏蔽中断的访问点' :
+              '任务和中断路径访问同一状态，其中一方写入且任务侧存在未屏蔽中断的访问点'
+          });
+        }
       }
     } else if (taskNames.length >= 2 && list.some((item) =>
       (item.kind === 'write' || item.kind === 'readwrite') && item.owners.tasks.length)) {
@@ -735,7 +799,8 @@ function analyzeRtosSources(sources, options) {
         owners: { tasks: taskNames, isrs: isrNames }
       }, risk));
     }
-    const rank = stateRisks.reduce((value, risk) => Math.max(value, risk.severity === 'high' ? 3 : 2), 0);
+    const rank = stateRisks.reduce((value, risk) => Math.max(value,
+      risk.severity === 'high' ? 3 : (risk.severity === 'medium' ? 2 : 1)), 0);
     stateViews.push({
       id: state.id,
       name: state.name,
@@ -754,10 +819,11 @@ function analyzeRtosSources(sources, options) {
     functions: functions,
     tasks: tasks,
     isrs: functions.filter((fn) => ISR_NAME_RE.test(fn.name)).map((fn) => ({
-      name: fn.name, file: fn.file, line: fn.line
+      name: fn.name, kind: handlerKind(fn.name), file: fn.file, line: fn.line
     })),
     states: stateViews,
     risks: risks,
+    ignoredStates: ignoredStates,
     graph: graph
   };
 }
@@ -853,19 +919,27 @@ function buildRtosStateMap(root, options) {
   const matchedStateIds = new Set(states.map((item) => item.id));
   const matchedRisks = analysis.risks.filter((risk) => !risk.stateId || matchedStateIds.has(risk.stateId));
   const risks = matchedRisks.filter((risk) => !risk.stateId || visibleIds.has(risk.stateId))
-    .sort((a, b) => (a.severity === b.severity ? 0 : (a.severity === 'high' ? -1 : 1)));
+    .sort((a, b) => {
+      const rank = (risk) => risk.severity === 'high' ? 3 : (risk.severity === 'medium' ? 2 : 1);
+      return rank(b) - rank(a);
+    });
   const summary = {
     files: sources.length,
     functions: analysis.functions.length,
     tasks: analysis.tasks.length,
     isrs: analysis.isrs.length,
+    peripheralIsrs: analysis.isrs.filter((item) => item.kind === 'peripheral').length,
+    systemHandlers: analysis.isrs.filter((item) => item.kind === 'system').length,
     states: states.length,
     returnedStates: views.length,
     riskyStates: states.filter((item) => item.risks.length).length,
     risks: matchedRisks.length,
     highRisks: matchedRisks.filter((item) => item.severity === 'high').length,
+    lowRisks: matchedRisks.filter((item) => item.severity === 'low').length,
     returnedRisks: risks.length,
     unresolvedTasks: analysis.graph.unresolvedTasks.length,
+    unresolvedCallbacks: analysis.graph.unresolvedCallbacks.length,
+    ignoredStates: analysis.ignoredStates.filter((item) => item.matched).length,
     errors: errors.length
   };
   return {
@@ -876,6 +950,7 @@ function buildRtosStateMap(root, options) {
     query: query || null,
     tasks: analysis.tasks,
     isrs: analysis.isrs,
+    ignoredStates: analysis.ignoredStates,
     rtosConfig: readRtosConfig(files, baseRoot),
     states: views,
     risks: risks,
@@ -895,6 +970,8 @@ function buildRtosStateMap(root, options) {
 
 module.exports = {
   filterInactiveLines,
+  handlerKind,
+  ignoredStateEntries,
   maskCode,
   parseFunctions,
   parseTaskCreates,

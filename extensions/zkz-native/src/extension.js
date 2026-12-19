@@ -210,45 +210,6 @@ function activate(context) {
         annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true }
       },
       {
-        name: 'zkz_change_plan',
-        description: '只读分析 Git 改动、头文件影响、yt_version 宏变化、编码阻断和构建需求，返回有序检查与构建动作。',
-        inputSchema: { type: 'object', properties: {
-          maxHeaders: { type: 'integer', minimum: 1, maximum: 32, description: '最多分析多少个改动头文件，默认 6' },
-          maxMacros: { type: 'integer', minimum: 1, maximum: 32, description: '最多分析多少个改动宏，默认 8' },
-          maxBranchesPerMacro: { type: 'integer', minimum: 1, maximum: 1000, description: '每个宏最多返回多少变化分支，默认 50' }
-        } },
-        annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true }
-      },
-      {
-        name: 'zkz_job_status',
-        description: '查询当前工程任意扩展的后台任务状态，完成时返回结果。',
-        inputSchema: { type: 'object', properties: { jobId: { type: 'string' } }, required: ['jobId'] },
-        annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true }
-      },
-      {
-        name: 'zkz_job_cancel',
-        description: '请求取消当前工程中的后台任务，返回当前状态。',
-        inputSchema: { type: 'object', properties: { jobId: { type: 'string' } }, required: ['jobId'] },
-        annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true }
-      },
-      {
-        name: 'zkz_job_list',
-        description: '列出当前工程最近的后台任务，包括 code 和 Keil 任务。',
-        inputSchema: { type: 'object', properties: { limit: { type: 'integer', minimum: 1, maximum: 100 } } },
-        annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true }
-      },
-      {
-        name: 'zkz_diagnostics',
-        description: '聚合 clangd 当前检查与 Keil 上次构建诊断，按文件、行号和消息去重并保留多来源。',
-        inputSchema: { type: 'object', properties: {
-          files: { type: 'array', items: { type: 'string' }, description: '指定文件；省略时使用 Git 改动的源文件和头文件' },
-          includeClangd: { type: 'boolean', description: '默认 true' },
-          includeBuild: { type: 'boolean', description: '默认 true，读取上次 Keil 构建诊断' },
-          maxFiles: { type: 'integer', minimum: 1, maximum: 32, description: '默认 8' }
-        } },
-        annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true }
-      },
-      {
         name: 'zkz_native_file_status',
         description: '只读判断一个文件能否安全编辑和正常提交：过滤器覆盖、原编码、库/本地配置保护、UTF-8、往返模拟、不可表示字符和提交可见性。',
         inputSchema: { type: 'object', properties: { file: { type: 'string', description: '仓库内绝对路径或相对路径' } }, required: ['file'] }
@@ -265,31 +226,6 @@ function activate(context) {
           required: ['files']
         }
       },
-      {
-        name: 'zkz_native_sync_status',
-        description: '只读比较真源、编码表、HEAD 和 .zkz/keil-native，返回缺失、过期文件、编码变化和库链接差异。不执行同步。',
-        inputSchema: { type: 'object', properties: {} }
-      },
-      {
-        name: 'zkz_refresh_encoding_table',
-        description: '在共享工程锁内按当前提交重算编码表，Git 正在操作时拒绝。返回 JSON。过滤器未启用时会失败；不编译。',
-        inputSchema: { type: 'object', properties: {} }
-      },
-      {
-        name: 'zkz_sync_keil_tree',
-        description: '在共享工程锁内把真源同步到 .zkz/keil-native，返回写入、跳过、删除、链接、库告警和缓存命中 JSON。不编译，不烧录。',
-        inputSchema: { type: 'object', properties: {} }
-      },
-      {
-        name: 'zkz_native_recovery_status',
-        description: '只读返回 .zkz/local 和 shim 快照中尚未恢复的文件、孤儿副本及是否可恢复。',
-        inputSchema: { type: 'object', properties: {} }
-      },
-      {
-        name: 'zkz_native_recover_local',
-        description: '在共享工程锁内尝试恢复未完成的本地配置快照。无法放回的文件继续保留并返回剩余状态。',
-        inputSchema: { type: 'object', properties: {} }
-      }
     ],
     invoke: invokeAgentTool
   });
@@ -550,37 +486,8 @@ async function invokeAgentTool(name, args) {
   const audit = require('./agent_audit');
   if (name === 'zkz_native_status') return JSON.stringify(await audit.nativeStatus(repo));
   if (name === 'zkz_preflight') return JSON.stringify(await preflightTool());
-  if (name === 'zkz_change_plan') return JSON.stringify(await changePlanTool(args));
-  if (name === 'zkz_diagnostics') return JSON.stringify(await diagnosticsTool(args));
-  if (name === 'zkz_job_status') {
-    const id = args && args.jobId != null ? String(args.jobId) : '';
-    if (!id) throw new Error('缺少 jobId');
-    return JSON.stringify(agentJobs.jobStatus(repo, id) || { schema: 1, jobId: id, status: 'missing' });
-  }
-  if (name === 'zkz_job_cancel') {
-    const id = args && args.jobId != null ? String(args.jobId) : '';
-    if (!id) throw new Error('缺少 jobId');
-    return JSON.stringify(agentJobs.cancelJob(repo, id) || { schema: 1, jobId: id, status: 'missing' });
-  }
-  if (name === 'zkz_job_list') {
-    return JSON.stringify({ schema: 1, jobs: agentJobs.listJobs(repo, args && args.limit) });
-  }
   if (name === 'zkz_native_file_status') return JSON.stringify(audit.fileStatus(repo, args && args.file));
   if (name === 'zkz_native_check_files') return JSON.stringify(audit.checkFiles(repo, args && args.files, { detail: args && args.detail }));
-  if (name === 'zkz_native_sync_status') return JSON.stringify(audit.syncStatus(repo));
-  if (name === 'zkz_refresh_encoding_table') {
-    const result = await vscode.commands.executeCommand('zkz-native.refreshTable');
-    return JSON.stringify({ schema: 1, refreshed: true, result: result });
-  }
-  if (name === 'zkz_sync_keil_tree') {
-    const result = await vscode.commands.executeCommand('zkz-native.syncKeilTree');
-    return JSON.stringify(Object.assign({ schema: 1, synced: true }, result || {}));
-  }
-  if (name === 'zkz_native_recovery_status') return JSON.stringify(audit.recoveryStatus(repo));
-  if (name === 'zkz_native_recover_local') {
-    const result = await vscode.commands.executeCommand('zkz-native.recoverLocal');
-    return JSON.stringify(Object.assign({ schema: 1, attempted: true }, result || {}));
-  }
   throw new Error('未知工具 ' + name);
 }
 

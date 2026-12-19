@@ -1374,16 +1374,107 @@ test('branch matrix compares changed lines across virtual scenarios and target m
     assert.strictEqual(result.files.length, 2);
     const mainView = result.files.find((item) => item.file === 'app/main.c');
     assert.strictEqual(mainView.membership.current, 'unit');
-    assert.strictEqual(mainView.lines[0].effectiveStates.current, 'inactive');
-    assert.strictEqual(mainView.lines[0].effectiveStates['mode-one'], 'active');
-    assert.strictEqual(mainView.lines[1].effectiveStates.current, 'active');
-    assert.strictEqual(mainView.lines[1].effectiveStates['mode-one'], 'inactive');
-    assert.strictEqual(mainView.lines[0].coverage, 'partially-active');
+    assert.strictEqual(mainView.ranges.length, 2);
+    assert.strictEqual(mainView.ranges[0].effectiveStates.current, 'inactive');
+    assert.strictEqual(mainView.ranges[0].effectiveStates['mode-one'], 'active');
+    assert.strictEqual(mainView.ranges[1].effectiveStates.current, 'active');
+    assert.strictEqual(mainView.ranges[1].effectiveStates['mode-one'], 'inactive');
+    assert.strictEqual(mainView.ranges[0].coverage, 'partially-active');
+    assert.strictEqual(mainView.summary.scenarios.current.active, 1);
+    assert.strictEqual(mainView.summary.scenarios.current.inactive, 1);
+    assert.strictEqual(mainView.summary.message, '改动在所有所选场景中均有生效行');
     const otherView = result.files.find((item) => item.file === 'app/other.c');
-    assert.strictEqual(otherView.lines[0].effectiveStates.current, 'not-in-target');
-    assert.strictEqual(otherView.lines[0].coverage, 'not-in-any-target');
+    assert.strictEqual(otherView.ranges[0].effectiveStates.current, 'not-in-target');
+    assert.strictEqual(otherView.ranges[0].coverage, 'not-in-any-target');
+    assert.strictEqual(otherView.summary.message, '文件未加入任何所选场景的 Target');
     assert.strictEqual(result.summary.partiallyActive, 2);
     assert.strictEqual(result.summary.notInAnyTarget, 1);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('branch matrix groups contiguous rows and resolves settings presets', () => {
+  const { groupCoverageRows, resolveBranchScenarios } = require('../src/branch_matrix');
+  const rows = [
+    { line: 1, coverage: 'active-everywhere', states: { a: 'active' }, effectiveStates: { a: 'active' } },
+    { line: 2, coverage: 'active-everywhere', states: { a: 'active' }, effectiveStates: { a: 'active' } },
+    { line: 4, coverage: 'active-everywhere', states: { a: 'active' }, effectiveStates: { a: 'active' } }
+  ];
+  const ranges = groupCoverageRows(rows);
+  assert.strictEqual(ranges.length, 2);
+  assert.strictEqual(ranges[0].startLine, 1);
+  assert.strictEqual(ranges[0].endLine, 2);
+  assert.strictEqual(ranges[0].lineCount, 2);
+  assert.strictEqual(ranges[1].startLine, 4);
+  const fromSettings = resolveBranchScenarios(null, [{ name: 'double', overrides: { MALL_DOUBLE: 1 } }], true);
+  assert.strictEqual(fromSettings.source, 'settings');
+  assert.deepStrictEqual(fromSettings.scenarios.map((item) => item.name), ['current', 'double']);
+  const explicit = resolveBranchScenarios([{ name: 'current' }], [{ name: 'double' }], true);
+  assert.strictEqual(explicit.source, 'explicit');
+  assert.deepStrictEqual(explicit.scenarios.map((item) => item.name), ['current']);
+});
+
+test('feature atlas maps targets, exclusive branches and tasks across scenarios', () => {
+  const fs = require('fs');
+  const os = require('os');
+  const path = require('path');
+  const { buildFeatureAtlas } = require('../src/feature_atlas');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'zkz-feature-atlas-'));
+  const xml = '<Project><Targets><Target><TargetName>Flash</TargetName>' +
+    '<TargetOption><Cads><VariousControls><MiscControls></MiscControls>' +
+    '<Define></Define><Undefine></Undefine><IncludePath></IncludePath>' +
+    '</VariousControls></Cads></TargetOption><Groups><Group><Files><File>' +
+    '<FileName>main.c</FileName><FileType>1</FileType><FilePath>../../app/main.c</FilePath>' +
+    '</File></Files></Group></Groups></Target></Targets></Project>';
+  try {
+    fs.mkdirSync(path.join(dir, 'Project', 'MDK-ARM(uV4)'), { recursive: true });
+    fs.mkdirSync(path.join(dir, 'User', 'common'), { recursive: true });
+    fs.mkdirSync(path.join(dir, 'app'), { recursive: true });
+    fs.writeFileSync(path.join(dir, 'Project', 'MDK-ARM(uV4)', 'b_01.uvproj'), xml, 'utf8');
+    fs.writeFileSync(path.join(dir, 'User', 'common', 'yt_version.h'), '#define MODE 0\n', 'utf8');
+    fs.writeFileSync(path.join(dir, 'app', 'main.c'), [
+      'void task_common(void) {}',
+      '#if MODE',
+      'void task_feature(void) {}',
+      '#endif',
+      'void AppTaskCreate(void) {',
+      '  xTaskCreate(task_common, "common", 128, NULL, 3, NULL);',
+      '#if MODE',
+      '  xTaskCreate(task_feature, "feature", 128, NULL, 3, NULL);',
+      '#endif',
+      '}'
+    ].join('\n'), 'utf8');
+    fs.writeFileSync(path.join(dir, 'app', 'other.c'),
+      '#if MODE\nint other_feature;\n#else\nint other_common;\n#endif\n', 'utf8');
+    const result = buildFeatureAtlas(dir, {
+      scenarios: [
+        { name: 'current' },
+        { name: 'enabled', overrides: { MODE: '1' } }
+      ],
+      scanTops: ['app', 'User'],
+      libraryDirs: [],
+      maxFiles: 20,
+      maxBranchesPerFile: 10
+    });
+    const main = result.files.find((item) => item.file === 'app/main.c');
+    const other = result.files.find((item) => item.file === 'app/other.c');
+    assert.strictEqual(main.targetClass, 'all-targets');
+    assert.deepStrictEqual(main.targetScenarios, ['current', 'enabled']);
+    assert.strictEqual(main.varyingBranchCount, 2);
+    assert.strictEqual(main.exclusiveBranches.length, 2);
+    assert.deepStrictEqual(main.exclusiveBranches[0].activeIn, ['enabled']);
+    assert.strictEqual(other.targetClass, 'never-target');
+    assert.ok(other.conclusion.includes('未加入任何所选场景的 Target'));
+    const commonTask = result.tasks.find((item) => item.name === 'common');
+    const featureTask = result.tasks.find((item) => item.name === 'feature');
+    assert.deepStrictEqual(commonTask.scenarios, ['current', 'enabled']);
+    assert.deepStrictEqual(featureTask.scenarios, ['enabled']);
+    assert.deepStrictEqual(featureTask.exclusiveIn, ['enabled']);
+    assert.strictEqual(result.exclusiveByScenario.enabled.tasks, 1);
+    assert.strictEqual(result.exclusiveByScenario.enabled.branches, 2);
+    assert.strictEqual(result.summary.exclusiveTasks, 1);
+    assert.strictEqual(result.summary.neverTargetFiles, 1);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
@@ -1486,6 +1577,57 @@ test('RTOS state map resolves same-named static helper functions per file', () =
   assert.deepStrictEqual(isrOnly.owners, { tasks: [], isrs: ['other_IRQHandler'] });
   assert.strictEqual(taskOnly.risks.length, 0);
   assert.strictEqual(isrOnly.risks.length, 0);
+});
+
+test('RTOS state map applies callback owners and ignored states', () => {
+  const path = require('path');
+  const { analyzeRtosSources } = require('../src/rtos_state_map');
+  const text = [
+    'volatile int e_CallbackState;',
+    'volatile int e_IgnoredTimer;',
+    'void gui_callback(void) { e_CallbackState = 1; e_IgnoredTimer = 2; }',
+    'void gui_task(void) {}',
+    'void AppTaskCreate(void) { xTaskCreate(gui_task, "task_gui", 128, NULL, 3, NULL); }'
+  ].join('\n');
+  const result = analyzeRtosSources([{
+    file: path.resolve('gui.c'), relative: 'gui.c', text: text
+  }], {
+    stateConfig: {
+      callbackOwners: { tasks: { task_gui: ['gui_callback'] } },
+      ignoreStates: [{ name: 'e_IgnoredTimer', reason: 'timer-counter' }]
+    }
+  });
+  const callback = result.states.find((item) => item.name === 'e_CallbackState');
+  assert.ok(callback);
+  assert.deepStrictEqual(callback.owners.tasks, ['task_gui']);
+  assert.ok(!result.states.some((item) => item.name === 'e_IgnoredTimer'));
+  assert.strictEqual(result.ignoredStates.length, 1);
+  assert.strictEqual(result.ignoredStates[0].matched, true);
+  assert.strictEqual(result.ignoredStates[0].reason, 'timer-counter');
+});
+
+test('RTOS state map classifies handlers and downgrades timer counter pattern', () => {
+  const path = require('path');
+  const { analyzeRtosSources, handlerKind } = require('../src/rtos_state_map');
+  assert.strictEqual(handlerKind('HardFault_Handler'), 'system');
+  assert.strictEqual(handlerKind('TIM3_IRQHandler'), 'peripheral');
+  const text = [
+    'volatile unsigned int e_TimerMs;',
+    'void timer_task(void) { e_TimerMs = 0; while (e_TimerMs < 10) {} }',
+    'void TIM3_IRQHandler(void) { e_TimerMs++; }',
+    'void HardFault_Handler(void) {}',
+    'void AppTaskCreate(void) { xTaskCreate(timer_task, "timer", 128, NULL, 3, NULL); }'
+  ].join('\n');
+  const result = analyzeRtosSources([{
+    file: path.resolve('timer.c'), relative: 'timer.c', text: text
+  }]);
+  const timer = result.states.find((item) => item.name === 'e_TimerMs');
+  assert.ok(timer.risks.some((item) => item.code === 'expected-timer-counter' &&
+    item.severity === 'low'));
+  assert.deepStrictEqual(result.isrs.map((item) => [item.name, item.kind]), [
+    ['TIM3_IRQHandler', 'peripheral'],
+    ['HardFault_Handler', 'system']
+  ]);
 });
 
 Promise.all(asyncTests).then(() => {

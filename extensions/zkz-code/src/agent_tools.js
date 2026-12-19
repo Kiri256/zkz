@@ -33,8 +33,9 @@ const { selectImpactUnits } = require('./impact_plan');
 const jobs = require('./agent_jobs');
 const { bufferToText } = require('./encoding');
 const { scanMacroImpact } = require('./macro_condition_scan');
-const { buildBranchMatrix } = require('./branch_matrix');
+const { buildBranchMatrix, resolveBranchScenarios } = require('./branch_matrix');
 const { buildRtosStateMap } = require('./rtos_state_map');
+const { buildFeatureAtlas } = require('./feature_atlas');
 const {
   parseDiffChangedLines,
   functionsForChangedLines,
@@ -1463,8 +1464,13 @@ function branchMatrixTool(args) {
       files: input.files
     });
   const lists = require('./lists').loadWorkspaceLists();
+  let settings = {};
+  try { settings = loadShared('zkz_settings').load(root) || {}; } catch (_) { settings = {}; }
+  const presets = settings.code && settings.code.branchMatrix &&
+    settings.code.branchMatrix.scenarios;
+  const resolved = resolveBranchScenarios(input.scenarios, presets, !!input.includeCurrent);
   const result = buildBranchMatrix(root, changes, {
-    scenarios: input.scenarios,
+    scenarios: resolved.scenarios,
     macroKeys: lists.macroKeys,
     maxFiles: maxFiles,
     maxLines: input.maxLines,
@@ -1473,7 +1479,37 @@ function branchMatrixTool(args) {
   const context = buildCodeContext(root);
   return Object.assign({
     revision: context.revision,
-    configuration: briefConfig(context)
+    configuration: briefConfig(context),
+    scenarioSource: resolved.source
+  }, result);
+}
+
+/** 扫描整个工程生成配置功能、条件分支和任务激活地图。扩展宿主调用。 */
+function featureAtlasTool(args) {
+  const input = args || {};
+  const root = activeRoot();
+  const lists = require('./lists').loadWorkspaceLists();
+  let settings = {};
+  try { settings = loadShared('zkz_settings').load(root) || {}; } catch (_) { settings = {}; }
+  const presets = settings.code && settings.code.branchMatrix &&
+    settings.code.branchMatrix.scenarios;
+  const resolved = resolveBranchScenarios(input.scenarios, presets, !!input.includeCurrent);
+  const result = buildFeatureAtlas(root, {
+    scenarios: resolved.scenarios,
+    macroKeys: lists.macroKeys,
+    scanTops: lists.scanTops,
+    libraryDirs: lists.libraryDirNames,
+    modules: input.modules,
+    query: input.query,
+    detail: input.detail,
+    maxFiles: input.maxFiles,
+    maxBranchesPerFile: input.maxBranchesPerFile
+  });
+  const context = buildCodeContext(root);
+  return Object.assign({
+    revision: context.revision,
+    configuration: briefConfig(context),
+    scenarioSource: resolved.source
   }, result);
 }
 
@@ -1482,6 +1518,9 @@ function rtosStateMapTool(args) {
   const input = args || {};
   const root = activeRoot();
   const lists = require('./lists').loadWorkspaceLists();
+  let settings = {};
+  try { settings = loadShared('zkz_settings').load(root) || {}; } catch (_) { settings = {}; }
+  const stateConfig = settings.code && settings.code.rtosStateMap || {};
   let macros = null;
   let unitFiles = [];
   try {
@@ -1501,7 +1540,8 @@ function rtosStateMapTool(args) {
     maxStates: input.maxStates,
     maxAccesses: input.maxAccesses,
     macros: macros,
-    unitFiles: unitFiles
+    unitFiles: unitFiles,
+    stateConfig: stateConfig
   });
   const context = buildCodeContext(root);
   return Object.assign({
@@ -1551,6 +1591,7 @@ module.exports = {
   symbolImpactTool,
   macroImpactTool,
   branchMatrixTool,
+  featureAtlasTool,
   rtosStateMapTool,
   refreshCompileCommandsTool,
   switchFlavorTool,

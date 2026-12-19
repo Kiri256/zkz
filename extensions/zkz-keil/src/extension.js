@@ -30,17 +30,6 @@ const KEIL_TOOLS = [
     } }
   },
   {
-    name: 'zkz_switch_flavor',
-    description: '把机型改成 F429 或 H750。已经是目标机型时不改文件。不编译，不烧录。',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        flavor: { type: 'string', enum: ['F429', 'H750'], description: '目标机型' }
-      },
-      required: ['flavor']
-    }
-  },
-  {
     name: 'zkz_build',
     description: '按当前机型增量编译，返回 JSON：成败、当前输入是否变化、结构化诊断、新增/原有/消失项、产物和下次建议。background=true 时立即返回 jobId。输入和产物未变化时直接复用上次成功结果并返回 skipped=up-to-date；force=true 可强制调用 Keil。不烧录。',
     inputSchema: { type: 'object', properties: {
@@ -63,26 +52,6 @@ const KEIL_TOOLS = [
     inputSchema: { type: 'object', properties: {
       maxHeaders: { type: 'integer', minimum: 1, maximum: 16, description: '最多分析多少个变化头文件，默认 6' }
     } },
-    annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true }
-  },
-  {
-    name: 'zkz_job_status',
-    description: '查询 Keil 后台构建任务状态，完成时返回构建结果。',
-    inputSchema: { type: 'object', properties: {
-      jobId: { type: 'string', description: 'zkz_build 或 zkz_rebuild 使用 background=true 返回的任务号' }
-    }, required: ['jobId'] },
-    annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true }
-  },
-  {
-    name: 'zkz_job_cancel',
-    description: '请求取消一个后台任务，返回当前任务状态。',
-    inputSchema: { type: 'object', properties: { jobId: { type: 'string' } }, required: ['jobId'] },
-    annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true }
-  },
-  {
-    name: 'zkz_job_list',
-    description: '列出当前工程最近的后台任务，包括 code 和 Keil 任务。',
-    inputSchema: { type: 'object', properties: { limit: { type: 'integer', minimum: 1, maximum: 100 } } },
     annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true }
   },
   {
@@ -515,13 +484,9 @@ function agentBuildDiagnostics() {
 // 执行本扩展 MCP 上的工具。返回给代理的文本。扩展宿主调用。
 async function invokeAgentTool(name, args) {
   if (name === 'zkz_keil_status') return keilStatusText(args);
-  if (name === 'zkz_switch_flavor') return switchToFlavor(args);
   if (name === 'zkz_build') return JSON.stringify(args && args.background ? startBuildJob('build', args) : await runAgentBuildResult('build', args));
   if (name === 'zkz_rebuild') return JSON.stringify(args && args.background ? startBuildJob('rebuild', args) : await runAgentBuildResult('rebuild', args));
   if (name === 'zkz_build_plan') return JSON.stringify(await buildPlanTool(args));
-  if (name === 'zkz_job_status') return JSON.stringify(jobStatusTool(args));
-  if (name === 'zkz_job_cancel') return JSON.stringify(jobCancelTool(args));
-  if (name === 'zkz_job_list') return JSON.stringify(jobListTool(args));
   if (name === 'zkz_flash') return JSON.stringify(await runAgentFlash(args));
   throw new Error('未知工具 ' + name);
 }
