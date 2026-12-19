@@ -360,6 +360,61 @@ function activate(context) {
           }
         },
         annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true }
+      },
+      {
+        name: 'zkz_config_sandbox',
+        description: '只读比较两个虚拟配置，不修改 yt_version.h 或设置。返回宏变化、任务增减、Target 翻译单元差异、条件分支激活/停用、按模块统计和并发风险候选差异；基线默认当前配置，候选可指定宏覆盖或预设名。',
+        inputSchema: {
+          type: 'object',
+          properties: {
+            baseline: {
+              oneOf: [
+                { type: 'string' },
+                {
+                  type: 'object',
+                  properties: {
+                    name: { type: 'string' },
+                    flavor: { type: 'string', enum: ['F429', 'H750'] },
+                    target: { type: 'string' },
+                    overrides: {
+                      type: 'object',
+                      additionalProperties: {
+                        oneOf: [{ type: 'string' }, { type: 'number' }, { type: 'boolean' }]
+                      }
+                    }
+                  }
+                }
+              ],
+              description: '基线场景对象或 code.branchMatrix.scenarios 中的预设名；省略时为当前配置'
+            },
+            candidate: {
+              oneOf: [
+                { type: 'string' },
+                {
+                  type: 'object',
+                  properties: {
+                    name: { type: 'string' },
+                    flavor: { type: 'string', enum: ['F429', 'H750'] },
+                    target: { type: 'string' },
+                    overrides: {
+                      type: 'object',
+                      additionalProperties: {
+                        oneOf: [{ type: 'string' }, { type: 'number' }, { type: 'boolean' }]
+                      }
+                    }
+                  }
+                }
+              ],
+              description: '候选场景对象或预设名'
+            },
+            modules: { type: 'array', items: { type: 'string' }, description: '限制并发风险扫描的模块' },
+            includeRisks: { type: 'boolean', description: '默认 true；false 时只分析配置、任务和分支差异' },
+            maxChanges: { type: 'integer', minimum: 1, maximum: 500, description: '每类变化最多返回多少项；detail=full 最多 2000 项' },
+            detail: { type: 'string', enum: ['summary', 'full'] }
+          },
+          required: ['candidate']
+        },
+        annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true }
       }
     ],
     invoke: invokeAgentTool
@@ -389,6 +444,7 @@ async function invokeAgentTool(name, args) {
   else if (name === 'zkz_macro_impact') value = tools.macroImpactTool(args);
   else if (name === 'zkz_branch_matrix') value = tools.branchMatrixTool(args);
   else if (name === 'zkz_feature_atlas') value = tools.featureAtlasTool(args);
+  else if (name === 'zkz_config_sandbox') value = tools.configSandboxTool(args);
   else if (name === 'zkz_rtos_state_map') value = tools.rtosStateMapTool(args);
   else throw new Error('未知工具 ' + name);
   const text = JSON.stringify(value);

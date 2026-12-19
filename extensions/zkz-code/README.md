@@ -25,6 +25,7 @@ MCP 协议在 `extensions/shared/agent_mcp.js`。本扩展启动时单独注册�
 | `zkz_symbol_impact` | 根据 Git 改动行定位函数，查询引用、调用者和受影响文件 | 否 |
 | `zkz_branch_matrix` | 对一组虚拟配置计算改动行的条件编译覆盖矩阵，并报告目标归属、未知宏和被后续代码覆盖的宏请求 | 否 |
 | `zkz_feature_atlas` | 扫描整个工程生成配置功能地图，返回文件 Target 归属、分支激活矩阵、独占功能和任务激活情况 | 否 |
+| `zkz_config_sandbox` | 只读比较虚拟基线配置和候选配置，返回宏、任务、编译单元、分支激活和并发风险候选差异 | 否 |
 | `zkz_rtos_state_map` | 静态建立任务、中断、共享状态访问和保护区间地图，返回风险候选与源码证据 | 否 |
 | `zkz_job_status` | 查询后台影响面任务进度，完成时返回结果 | 否 |
 | `zkz_job_cancel` / `zkz_job_list` | 取消后台任务或列出当前工程全部后台任务 | 取消会写任务状态 |
@@ -43,6 +44,8 @@ MCP 协议在 `extensions/shared/agent_mcp.js`。本扩展启动时单独注册�
 `zkz_branch_matrix` 默认读取 Git 改动行，也可以用 `changes` 显式指定文件和行范围。`scenarios` 中的每个场景可指定 F429/H750、Target 和 `overrides`；省略 `scenarios` 时读取 `.zkz/settings.jsonc` 的 `code.branchMatrix.scenarios`，没有预设时分析当前配置，`includeCurrent=true` 可在预设前补当前配置。覆盖只改写 `yt_version.h` 中每个宏的首个定义，后续客户块和组合机型块的 `#undef/#define` 仍按源码执行。结果逐个场景返回 `requested / effective / overriddenLater` 和常用宏最终值；源文件先判断是否属于该场景的 Keil Target，再计算 `active / inactive / unknown / not-in-target`。默认把状态相同的连续行合并成 `ranges`，并给出每个场景的生效行数和文件级中文结论；`detail=full` 额外返回逐行 `lines` 和条件帧。头文件只判断自身条件状态，不推导完整包含它的翻译单元。`maxFiles`、`maxLines` 限制扫描规模，截断时返回 `truncated=true`。
 
 `zkz_feature_atlas` 使用与分支矩阵相同的场景来源和虚拟宏规则，扫描全部项目文件。结果包含每个源文件进入哪些场景的 Target、`exclusive-target / partial-target / all-targets / never-target` 分类、条件分支在各场景下的 `active / inactive / unknown / not-in-target` 状态、只在单一配置生效的独占分支，以及各配置活动分支中直接创建的任务。`exclusiveByScenario` 汇总每个配置独占的文件、分支和任务；`query` 可按文件、条件、任务或场景过滤，`detail=full` 返回全部条件分支。首版按文件和条件分支建模，不解析函数指针回调、间接调用和宏展开后的动态任务。
+
+`zkz_config_sandbox` 比较一个基线场景和一个候选场景，默认基线为当前配置。基线或候选可传完整场景对象，也可传 `code.branchMatrix.scenarios` 中的预设名。结果返回常用宏变化、任务新增/移除、Target 翻译单元变化、条件分支激活与停用明细及按模块统计；默认还会用两套虚拟宏表和 Target 清单运行状态地图，比较新增、消失以及等级或归属发生变化的并发风险候选。`includeRisks=false` 可只做配置、任务和分支差异；`modules` 可限制风险扫描范围，`maxChanges` 控制列表长度。整个过程只读，不修改 `yt_version.h`、设置、编译数据库或固件产物。
 
 `zkz_rtos_state_map` 按当前机型、Target、宏表和 Target 源文件清单过滤确定未激活的代码，再扫描直接 `xTaskCreate/xTaskCreateStatic` 任务入口和以 `_IRQHandler` / `_Handler` 结尾的中断函数。中断入口分 `peripheral` 和 `system` 两类；同名 `static` 函数按文件隔离，同名静态变量分开建模。工具用函数调用文本近似建立任务和中断可达关系，收集 `volatile`、`e_` 前缀和常见状态命名变量，记录直接读写、临界区、中断屏蔽和互斥量覆盖区间。输出优先展示带 ISR、任务或写访问归属的源码证据，并把“中断累计、任务清零或重置”的计时器模式降为低等级 `expected-timer-counter` 提示。
 

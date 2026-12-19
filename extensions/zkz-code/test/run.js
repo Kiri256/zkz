@@ -1480,6 +1480,91 @@ test('feature atlas maps targets, exclusive branches and tasks across scenarios'
   }
 });
 
+test('config sandbox compares macros, tasks, units and branch activation without writing', () => {
+  const fs = require('fs');
+  const os = require('os');
+  const path = require('path');
+  const { buildConfigSandbox } = require('../src/config_sandbox');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'zkz-config-sandbox-'));
+  const xml = '<Project><Targets><Target><TargetName>Flash</TargetName>' +
+    '<TargetOption><Cads><VariousControls><MiscControls></MiscControls>' +
+    '<Define></Define><Undefine></Undefine><IncludePath></IncludePath>' +
+    '</VariousControls></Cads></TargetOption><Groups><Group><Files><File>' +
+    '<FileName>main.c</FileName><FileType>1</FileType><FilePath>../../app/main.c</FilePath>' +
+    '</File></Files></Group></Groups></Target></Targets></Project>';
+  try {
+    fs.mkdirSync(path.join(dir, 'Project', 'MDK-ARM(uV4)'), { recursive: true });
+    fs.mkdirSync(path.join(dir, 'User', 'common'), { recursive: true });
+    fs.mkdirSync(path.join(dir, 'app'), { recursive: true });
+    fs.writeFileSync(path.join(dir, 'Project', 'MDK-ARM(uV4)', 'b_01.uvproj'), xml, 'utf8');
+    fs.writeFileSync(path.join(dir, 'User', 'common', 'yt_version.h'), '#define MODE 0\n', 'utf8');
+    fs.writeFileSync(path.join(dir, 'app', 'main.c'), [
+      'void task_common(void) {}',
+      '#if MODE',
+      'void task_feature(void) {}',
+      '#endif',
+      'void AppTaskCreate(void) {',
+      '  xTaskCreate(task_common, "common", 128, NULL, 3, NULL);',
+      '#if MODE',
+      '  xTaskCreate(task_feature, "feature", 128, NULL, 3, NULL);',
+      '#endif',
+      '}'
+    ].join('\n'), 'utf8');
+    const result = buildConfigSandbox(dir, {
+      baseline: { name: 'baseline' },
+      candidate: { name: 'candidate', overrides: { MODE: '1' } },
+      macroKeys: ['MODE'],
+      scanTops: ['app', 'User'],
+      libraryDirs: [],
+      includeRisks: false
+    });
+    assert.deepStrictEqual(result.delta.macros, [{ macro: 'MODE', before: '0', after: '1' }]);
+    assert.deepStrictEqual(result.delta.tasks.added.map((item) => item.name), ['feature']);
+    assert.deepStrictEqual(result.delta.tasks.common.map((item) => item.name), ['common']);
+    assert.strictEqual(result.delta.targetUnits.addedCount, 0);
+    assert.strictEqual(result.delta.targetUnits.removedCount, 0);
+    assert.strictEqual(result.delta.targetUnits.commonCount, 1);
+    assert.strictEqual(result.delta.branches.activatedCount, 2);
+    assert.strictEqual(result.delta.branches.deactivatedCount, 0);
+    assert.strictEqual(result.delta.branches.byFile['app/main.c'].activated, 2);
+    assert.strictEqual(result.delta.risks.skipped, true);
+    assert.ok(result.conclusion.includes('新增任务 1 个'));
+    assert.ok(result.conclusion.includes('激活分支 2 个'));
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('config sandbox risk diff reports added, resolved and changed candidates', () => {
+  const { diffRiskMaps } = require('../src/config_sandbox');
+  const left = {
+    summary: { risks: 2 },
+    risks: [
+      { stateId: 'global:e_A', state: 'e_A', code: 'isr-task-shared-state', severity: 'medium',
+        owners: { tasks: ['task_deal'], isrs: ['TIM3_IRQHandler'] } },
+      { stateId: 'global:e_Old', state: 'e_Old', code: 'unprotected-shared-state', severity: 'medium',
+        owners: { tasks: ['task_deal'], isrs: [] } }
+    ]
+  };
+  const right = {
+    summary: { risks: 2 },
+    risks: [
+      { stateId: 'global:e_A', state: 'e_A', code: 'isr-task-shared-state', severity: 'high',
+        owners: { tasks: ['task_deal', 'task_gui'], isrs: ['TIM3_IRQHandler'] } },
+      { stateId: 'global:e_New', state: 'e_New', code: 'unprotected-shared-state', severity: 'medium',
+        owners: { tasks: ['task_deal', 'task_gui'], isrs: [] } }
+    ]
+  };
+  const diff = diffRiskMaps(left, right, 20, 'summary');
+  assert.strictEqual(diff.addedCount, 1);
+  assert.strictEqual(diff.resolvedCount, 1);
+  assert.strictEqual(diff.changedCount, 1);
+  assert.strictEqual(diff.added[0].state, 'e_New');
+  assert.strictEqual(diff.resolved[0].state, 'e_Old');
+  assert.strictEqual(diff.changed[0].before.severity, 'medium');
+  assert.strictEqual(diff.changed[0].after.severity, 'high');
+});
+
 test('RTOS state map follows helpers, task guards and ISR blocking APIs', () => {
   const path = require('path');
   const { analyzeRtosSources } = require('../src/rtos_state_map');

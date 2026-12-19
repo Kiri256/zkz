@@ -36,6 +36,7 @@ const { scanMacroImpact } = require('./macro_condition_scan');
 const { buildBranchMatrix, resolveBranchScenarios } = require('./branch_matrix');
 const { buildRtosStateMap } = require('./rtos_state_map');
 const { buildFeatureAtlas } = require('./feature_atlas');
+const { buildConfigSandbox } = require('./config_sandbox');
 const {
   parseDiffChangedLines,
   functionsForChangedLines,
@@ -1513,6 +1514,51 @@ function featureAtlasTool(args) {
   }, result);
 }
 
+/** 比较两个虚拟配置的宏、任务、编译单元、分支和并发风险差异。扩展宿主调用。 */
+function configSandboxTool(args) {
+  const input = args || {};
+  const root = activeRoot();
+  const lists = require('./lists').loadWorkspaceLists();
+  let settings = {};
+  try { settings = loadShared('zkz_settings').load(root) || {}; } catch (_) { settings = {}; }
+  const presets = settings.code && settings.code.branchMatrix &&
+    settings.code.branchMatrix.scenarios;
+  const choose = (spec, label, fallback) => {
+    if (spec == null) {
+      if (fallback) return { name: 'current' };
+      throw new Error('缺少 ' + label);
+    }
+    if (typeof spec === 'string') {
+      if (spec === 'current') return { name: 'current' };
+      const found = (presets || []).find((item) => item && item.name === spec);
+      if (!found) throw new Error(label + ' 找不到预设场景: ' + spec);
+      return found;
+    }
+    if (typeof spec !== 'object' || Array.isArray(spec)) throw new Error(label + ' 必须是场景对象或预设名');
+    return spec;
+  };
+  const baseline = choose(input.baseline, 'baseline', true);
+  const candidate = choose(input.candidate, 'candidate', false);
+  const stateConfig = settings.code && settings.code.rtosStateMap || {};
+  const result = buildConfigSandbox(root, {
+    baseline: baseline,
+    candidate: candidate,
+    macroKeys: lists.macroKeys,
+    scanTops: lists.scanTops,
+    libraryDirs: lists.libraryDirNames,
+    modules: input.modules,
+    stateConfig: stateConfig,
+    includeRisks: input.includeRisks,
+    maxChanges: input.maxChanges,
+    detail: input.detail
+  });
+  const context = buildCodeContext(root);
+  return Object.assign({
+    revision: context.revision,
+    configuration: briefConfig(context)
+  }, result);
+}
+
 /** 生成 FreeRTOS 任务、中断、共享状态访问和保护区间静态地图。扩展宿主调用。 */
 function rtosStateMapTool(args) {
   const input = args || {};
@@ -1592,6 +1638,7 @@ module.exports = {
   macroImpactTool,
   branchMatrixTool,
   featureAtlasTool,
+  configSandboxTool,
   rtosStateMapTool,
   refreshCompileCommandsTool,
   switchFlavorTool,

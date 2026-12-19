@@ -1,8 +1,8 @@
 {
   "name": "zkz-code",
   "displayName": "zkz Code",
-  "description": "Multi-configuration code context, branch coverage matrix, configuration feature atlas, FreeRTOS shared-state map, virtual and impact clangd checks, preprocessor explanation, inactive #if folding, and compile_commands.",
-  "version": "0.0.98",
+  "description": "Multi-configuration code context, branch coverage matrix, configuration feature atlas, what-if config sandbox, FreeRTOS shared-state map, virtual and impact clangd checks, preprocessor explanation, inactive #if folding, and compile_commands.",
+  "version": "0.0.100",
   "publisher": "zkz",
   "icon": "media/zkz-code.png",
   "engines": {

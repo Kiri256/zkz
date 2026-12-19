@@ -81,5 +81,5 @@ if __name__ == "__main__":
         "compile_commands.js", "cc_stamp.js", "head_watch.js", "cmsis.js", "workspace_lists.json",
         "request_queue.js", "refresh_controller.js", "preprocessor.js", "code_context.js",
         "clangd_check.js", "agent_tools.js", "agent_context.js", "agent_store.js", "agent_jobs.js", "cache_admin.js", "impact_plan.js", "macro_condition_scan.js", "symbol_impact.js", "flavor_switch.js", "variant_context.js", "include_graph.js",
-        "branch_matrix.js", "feature_atlas.js", "rtos_state_map.js",
+        "branch_matrix.js", "config_sandbox.js", "feature_atlas.js", "rtos_state_map.js",
     ), prune_node_modules))

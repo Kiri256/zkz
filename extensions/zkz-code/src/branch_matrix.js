@@ -201,6 +201,7 @@ function buildScenario(root, spec, fallback, macroKeys, index, usedNames) {
     project: variant.projectFile,
     virtual: !!config.virtual,
     units: unitSet,
+    unitFiles: entries.map((item) => path.resolve(item.file)),
     macros: table.macros || {},
     locs: table.locs || {},
     origins: table.origins || {},
