@@ -33,6 +33,8 @@ const { selectImpactUnits } = require('./impact_plan');
 const jobs = require('./agent_jobs');
 const { bufferToText } = require('./encoding');
 const { scanMacroImpact } = require('./macro_condition_scan');
+const { buildBranchMatrix } = require('./branch_matrix');
+const { buildRtosStateMap } = require('./rtos_state_map');
 const {
   parseDiffChangedLines,
   functionsForChangedLines,
@@ -1234,13 +1236,23 @@ function runGitText(root, args) {
 /** 读取 Git 改动源文件及其当前文件改动行，返回文件列表和行号。扩展宿主调用。 */
 function gitChangedSourceLines(root, options) {
   const opts = options || {};
-  const maxFiles = Math.max(1, Math.min(20, Number(opts.maxFiles) || 6));
+  const maxFiles = Math.max(1, Math.min(100, Number(opts.maxFiles) || 6));
+  const selected = Array.isArray(opts.files) && opts.files.length ?
+    new Set(opts.files.map((file) => {
+      const rel = path.relative(root, path.resolve(root, String(file))).replace(/\\/g, '/');
+      return process.platform === 'win32' ? rel.toLowerCase() : rel;
+    })) : null;
   const tracked = runGitText(root, ['diff', '--name-only', '--diff-filter=ACMRT', 'HEAD', '--'])
     .split(/\r?\n/).map((item) => item.trim()).filter(Boolean);
   const untrackedSet = new Set(runGitText(root, ['ls-files', '--others', '--exclude-standard'])
     .split(/\r?\n/).map((item) => item.trim()).filter(Boolean));
   const files = Array.from(new Set(tracked.concat(Array.from(untrackedSet))))
-    .filter((item) => C_LIKE_RE.test(item)).slice(0, maxFiles);
+    .filter((item) => {
+      if (!C_LIKE_RE.test(item)) return false;
+      if (!selected) return true;
+      const key = process.platform === 'win32' ? item.toLowerCase() : item;
+      return selected.has(key);
+    }).slice(0, maxFiles);
   const out = [];
   for (const rel of files) {
     const abs = path.resolve(root, rel);
@@ -1255,6 +1267,41 @@ function gitChangedSourceLines(root, options) {
       lines = parseDiffChangedLines(diff, lineCount);
     }
     if (lines.length) out.push({ file: abs, relative: rel.replace(/\\/g, '/'), lines: lines });
+  }
+  return out;
+}
+
+/** 把显式 changes 参数整理成文件绝对路径和去重行号，返回矩阵输入。 */
+function explicitBranchChanges(root, changes) {
+  const out = [];
+  for (const item of changes || []) {
+    if (!item || !item.file) throw new Error('changes 每项都需要 file');
+    const abs = path.resolve(root, String(item.file));
+    const rel = path.relative(root, abs).replace(/\\/g, '/');
+    if (!rel || rel.startsWith('../') || path.isAbsolute(rel)) throw new Error('文件不在当前工程内: ' + item.file);
+    const source = readSource(abs);
+    if (!source.exists) throw new Error('文件不存在: ' + item.file);
+    const lineCount = source.text.split(/\r?\n/).length;
+    const lines = [];
+    for (const value of item.lines || []) {
+      const line = Number(value);
+      if (!Number.isInteger(line) || line < 1 || line > lineCount) {
+        throw new Error('非法行号 ' + value + ': ' + item.file);
+      }
+      lines.push(line);
+    }
+    for (const range of item.ranges || []) {
+      const start = Number(range && range.startLine);
+      const end = Number(range && range.endLine);
+      if (!Number.isInteger(start) || !Number.isInteger(end) || start < 1 || end < start || end > lineCount) {
+        throw new Error('非法行范围: ' + item.file);
+      }
+      for (let line = start; line <= end; line++) lines.push(line);
+    }
+    if (!lines.length && !(item.lines && item.lines.length) && !(item.ranges && item.ranges.length)) {
+      for (let line = 1; line <= lineCount; line++) lines.push(line);
+    }
+    out.push({ file: abs, relative: rel, lines: Array.from(new Set(lines)).sort((a, b) => a - b) });
   }
   return out;
 }
@@ -1404,6 +1451,65 @@ function macroImpactTool(args) {
   }, scan);
 }
 
+/** 计算改动行在多个虚拟机型配置下的条件编译覆盖矩阵。扩展宿主调用。 */
+function branchMatrixTool(args) {
+  const input = args || {};
+  const root = activeRoot();
+  const maxFiles = Math.max(1, Math.min(100, Number(input.maxFiles) || 20));
+  const changes = Array.isArray(input.changes) ?
+    explicitBranchChanges(root, input.changes) :
+    gitChangedSourceLines(root, {
+      maxFiles: maxFiles,
+      files: input.files
+    });
+  const lists = require('./lists').loadWorkspaceLists();
+  const result = buildBranchMatrix(root, changes, {
+    scenarios: input.scenarios,
+    macroKeys: lists.macroKeys,
+    maxFiles: maxFiles,
+    maxLines: input.maxLines,
+    detail: input.detail
+  });
+  const context = buildCodeContext(root);
+  return Object.assign({
+    revision: context.revision,
+    configuration: briefConfig(context)
+  }, result);
+}
+
+/** 生成 FreeRTOS 任务、中断、共享状态访问和保护区间静态地图。扩展宿主调用。 */
+function rtosStateMapTool(args) {
+  const input = args || {};
+  const root = activeRoot();
+  const lists = require('./lists').loadWorkspaceLists();
+  let macros = null;
+  let unitFiles = [];
+  try {
+    const config = resolveTargetConfiguration(root, {});
+    const entries = config.built && Array.isArray(config.built.entries) ? config.built.entries : [];
+    unitFiles = entries.map((item) => item.file);
+    if (entries.length) macros = buildVariantContext(root, entries[0].file, {}).table.macros;
+  } catch (_) {
+    /* 当前配置不能建立时仍可扫描全部源码，但结果会包含未激活分支 */
+  }
+  const result = buildRtosStateMap(root, {
+    scanTops: lists.scanTops,
+    libraryDirs: lists.libraryDirNames,
+    modules: input.modules,
+    query: input.query,
+    detail: input.detail,
+    maxStates: input.maxStates,
+    maxAccesses: input.maxAccesses,
+    macros: macros,
+    unitFiles: unitFiles
+  });
+  const context = buildCodeContext(root);
+  return Object.assign({
+    revision: context.revision,
+    configuration: briefConfig(context)
+  }, result);
+}
+
 /** 经共享队列刷新编译数据库并返回实际落盘配置。 */
 async function refreshCompileCommandsTool() {
   const root = activeRoot();
@@ -1444,6 +1550,8 @@ module.exports = {
   symbolContextTool,
   symbolImpactTool,
   macroImpactTool,
+  branchMatrixTool,
+  rtosStateMapTool,
   refreshCompileCommandsTool,
   switchFlavorTool,
   clangdSettings,

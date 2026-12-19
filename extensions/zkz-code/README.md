@@ -1,6 +1,6 @@
 # zkz Code
 
-`yt_version.h` 宏、未激活 `#if` 折叠、clangd 索引，以及供 Agent 查询和校验的代码上下文。源码全在本包，也不调 `zkz\scripts`。
+`yt_version.h` 宏、未激活 `#if` 折叠、宏组合编译覆盖、FreeRTOS 共享状态地图、clangd 索引，以及供 Agent 查询和校验的代码上下文。源码全在本包，也不调 `zkz\scripts`。
 
 真源启用 `zkz-native` 后工作区 `.c/.h` 已是 UTF-8，clangd 和折叠直接用当前工作区即可。未转码的真源仍按内容探测编码。没装另外两个扩展时，宏表、折叠和 `compile_commands` 仍然可用。
 
@@ -23,6 +23,8 @@ MCP 协议在 `extensions/shared/agent_mcp.js`。本扩展启动时单独注册�
 | `zkz_symbol_context` | 用 clangd 查询定义、引用、调用层次和头文件链接 | 否 |
 | `zkz_macro_impact` | 模拟修改 `yt_version.h` 宏，查找条件分支状态变化的文件和行 | 否 |
 | `zkz_symbol_impact` | 根据 Git 改动行定位函数，查询引用、调用者和受影响文件 | 否 |
+| `zkz_branch_matrix` | 对一组虚拟配置计算改动行的条件编译覆盖矩阵，并报告目标归属、未知宏和被后续代码覆盖的宏请求 | 否 |
+| `zkz_rtos_state_map` | 静态建立任务、中断、共享状态访问和保护区间地图，返回风险候选与源码证据 | 否 |
 | `zkz_job_status` | 查询后台影响面任务进度，完成时返回结果 | 否 |
 | `zkz_job_cancel` / `zkz_job_list` | 取消后台任务或列出当前工程全部后台任务 | 取消会写任务状态 |
 | `zkz_cache_status` / `zkz_cache_prune` | 查看缓存、任务和调用指标，或按数量裁剪 | prune 会写运行时缓存 |
@@ -36,6 +38,10 @@ MCP 协议在 `extensions/shared/agent_mcp.js`。本扩展启动时单独注册�
 影响面缓存、影响面基线和 `check_cpp` 基线保存在工程 `.zkz/run/`，重载窗口后仍可复用。`check_cpp` 摘要一旦有基线，默认只返回相对上次新增的诊断；`showAll=true` 返回当前全部诊断。`zkz_check_impact` 的 `modules` 可按目录或子模块筛选，截断时按模块轮转选择而不是只取路径最前面的单元；`background=true` 立即返回 `jobId`，用 `zkz_job_status` 查询 `discovered / checking-header / checking / complete` 进度和最终结果。`zkz_symbol_context` 用同一份编译参数启动独立 clangd，返回定义、引用、头文件链接和调用层次，不读取或写入 clangd 后台索引。
 
 影响面按翻译单元持久化 clangd 结果，键包含该单元的传递依赖摘要、编译参数、Target、宏表和 clangd 可执行文件版本信息；整次调用失效时，依赖未变化的单元仍可复用。`check_cpp` 首次没有基线且文件相对 Git HEAD 已修改时，会读取 `git.path` 指向的 Git 从 HEAD 旧文本建立基线，再只返回新增诊断；`seedBaseline=false` 可关闭。`zkz_macro_impact` 修改拟改宏的 `yt_version.h` 文本并重新解析依赖宏，比较修改前后各文件条件分支的 `active / inactive / unknown` 状态，返回变化文件、行号和条件。
+
+`zkz_branch_matrix` 默认读取 Git 改动行，也可以用 `changes` 显式指定文件和行范围。`scenarios` 中的每个场景可指定 F429/H750、Target 和 `overrides`；覆盖只改写 `yt_version.h` 中每个宏的首个定义，后续客户块和组合机型块的 `#undef/#define` 仍按源码执行。结果逐个场景返回 `requested / effective / overriddenLater` 和常用宏最终值；源文件先判断是否属于该场景的 Keil Target，再给出行级 `active / inactive / unknown / not-in-target`。头文件只判断自身条件状态，不推导完整包含它的翻译单元。`maxFiles`、`maxLines` 限制扫描规模，截断时返回 `truncated=true`。
+
+`zkz_rtos_state_map` 按当前机型、Target、宏表和 Target 源文件清单过滤确定未激活的代码，再扫描直接 `xTaskCreate/xTaskCreateStatic` 任务入口和以 `_IRQHandler` / `_Handler` 结尾的中断函数。它用函数调用文本近似建立任务和中断可达关系，收集 `volatile`、`e_` 前缀和常见状态命名变量，记录直接读写、临界区、中断屏蔽和互斥量覆盖区间。静态结果会报告中断路径中的阻塞 FreeRTOS API、同一状态被任务和中断访问，以及多任务共享写入缺少共同保护等候选；`query` 可按变量、函数或文件过滤，`detail=full` 返回更多声明和访问点。函数指针、宏展开、汇编、间接写入和路径敏感的锁生命周期不在分析范围内，风险项需要人工或运行时复核。
 
 后台任务写入工程 `.zkz/run/jobs/`，code、Keil 和 native 的 `zkz_job_status` 都能查询同一任务；任务失去拥有者进程后标为 `interrupted`，支持合作式取消并自动清理超量或过期文件。每次 MCP 调用记录到 `.zkz/run/mcp-metrics.json`，包含耗时、响应大小和缓存命中；`zkz_cache_status` 汇总缓存条目、文件大小、任务数量和命中率。`zkz_symbol_impact` 从 Git diff 改动行匹配 `documentSymbol` 中的函数，再查询引用和调用层次，区分直接受影响文件并报告调用图可能漏报的置信限制。
 

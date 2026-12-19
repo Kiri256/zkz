@@ -1326,6 +1326,168 @@ test('verification rejects stale source, configuration, and unconfirmed clangd r
   assert.strictEqual(result.state, 'timeout');
 });
 
+test('branch matrix rewrites only the first yt_version definition', () => {
+  const { rewriteFirstDefinitions } = require('../src/branch_matrix');
+  const text = '#define MODE 0\n#if MODE\n#undef MODE\n#define MODE 1\n#endif\n';
+  const result = rewriteFirstDefinitions(text, { MODE: '1' });
+  assert.strictEqual(result.applied.MODE, 1);
+  assert.deepStrictEqual(result.missing, []);
+  assert.ok(result.text.startsWith('#define MODE 1\n'));
+  assert.ok(result.text.endsWith('#define MODE 1\n#endif\n'));
+});
+
+test('branch matrix compares changed lines across virtual scenarios and target membership', () => {
+  const fs = require('fs');
+  const os = require('os');
+  const path = require('path');
+  const { buildBranchMatrix } = require('../src/branch_matrix');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'zkz-branch-matrix-'));
+  const xml = '<Project><Targets><Target><TargetName>Flash</TargetName>' +
+    '<TargetOption><Cads><VariousControls><MiscControls></MiscControls>' +
+    '<Define></Define><Undefine></Undefine><IncludePath></IncludePath>' +
+    '</VariousControls></Cads></TargetOption><Groups><Group><Files><File>' +
+    '<FileName>main.c</FileName><FileType>1</FileType><FilePath>../../app/main.c</FilePath>' +
+    '</File></Files></Group></Groups></Target></Targets></Project>';
+  try {
+    fs.mkdirSync(path.join(dir, 'Project', 'MDK-ARM(uV4)'), { recursive: true });
+    fs.mkdirSync(path.join(dir, 'User', 'common'), { recursive: true });
+    fs.mkdirSync(path.join(dir, 'app'), { recursive: true });
+    fs.writeFileSync(path.join(dir, 'Project', 'MDK-ARM(uV4)', 'b_01.uvproj'), xml, 'utf8');
+    fs.writeFileSync(path.join(dir, 'User', 'common', 'yt_version.h'),
+      '#define MACHINE_VALUE MLS\n#define MLS 1\n#define MODE 0\n' +
+      '#if MODE\n#define FEATURE 1\n#else\n#define FEATURE 0\n#endif\n', 'utf8');
+    const main = path.join(dir, 'app', 'main.c');
+    const other = path.join(dir, 'app', 'other.c');
+    fs.writeFileSync(main, '#if FEATURE\nint on;\n#else\nint off;\n#endif\n', 'utf8');
+    fs.writeFileSync(other, '#if FEATURE\nint other_on;\n#else\nint other_off;\n#endif\n', 'utf8');
+    const result = buildBranchMatrix(dir, [
+      { file: main, lines: [2, 4] },
+      { file: other, lines: [2] }
+    ], {
+      scenarios: [
+        { name: 'current' },
+        { name: 'mode-one', overrides: { MODE: '1' } }
+      ],
+      maxFiles: 10,
+      maxLines: 20
+    });
+    assert.strictEqual(result.files.length, 2);
+    const mainView = result.files.find((item) => item.file === 'app/main.c');
+    assert.strictEqual(mainView.membership.current, 'unit');
+    assert.strictEqual(mainView.lines[0].effectiveStates.current, 'inactive');
+    assert.strictEqual(mainView.lines[0].effectiveStates['mode-one'], 'active');
+    assert.strictEqual(mainView.lines[1].effectiveStates.current, 'active');
+    assert.strictEqual(mainView.lines[1].effectiveStates['mode-one'], 'inactive');
+    assert.strictEqual(mainView.lines[0].coverage, 'partially-active');
+    const otherView = result.files.find((item) => item.file === 'app/other.c');
+    assert.strictEqual(otherView.lines[0].effectiveStates.current, 'not-in-target');
+    assert.strictEqual(otherView.lines[0].coverage, 'not-in-any-target');
+    assert.strictEqual(result.summary.partiallyActive, 2);
+    assert.strictEqual(result.summary.notInAnyTarget, 1);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('RTOS state map follows helpers, task guards and ISR blocking APIs', () => {
+  const path = require('path');
+  const { analyzeRtosSources } = require('../src/rtos_state_map');
+  const text = [
+    'volatile int e_Shared;',
+    'volatile int e_Safe;',
+    'volatile int e_Locked;',
+    'SemaphoreHandle_t e_Mutex;',
+    'void helper(void) { e_Shared++; }',
+    'void client(void) { helper(); }',
+    'void isr_IRQHandler(void) { e_Shared = 2; }',
+    'void safeWorker(void) { taskENTER_CRITICAL(); e_Safe = 1; taskEXIT_CRITICAL(); }',
+    'void safeIsr_IRQHandler(void) { e_Safe = 2; }',
+    'void lockedA(void) { xSemaphoreTake(e_Mutex, 1); e_Locked = 1; xSemaphoreGive(e_Mutex); }',
+    'void lockedB(void) { xSemaphoreTake(e_Mutex, 1); e_Locked++; xSemaphoreGive(e_Mutex); }',
+    'void bad_IRQHandler(void) { xQueueReceive(gQueue, &x, 0); }',
+    'void AppTaskCreate(void) {',
+    '  xTaskCreate(client, "client", 128, NULL, 3, NULL);',
+    '  xTaskCreate(safeWorker, "safe", 128, NULL, 3, NULL);',
+    '  xTaskCreate(lockedA, "lockedA", 128, NULL, 3, NULL);',
+    '  xTaskCreate(lockedB, "lockedB", 128, NULL, 3, NULL);',
+    '}'
+  ].join('\n');
+  const result = analyzeRtosSources([{
+    file: path.resolve('main.c'), relative: 'main.c', text: text
+  }]);
+  assert.deepStrictEqual(result.tasks.map((item) => item.name),
+    ['client', 'safe', 'lockedA', 'lockedB']);
+  const shared = result.states.find((item) => item.name === 'e_Shared');
+  assert.ok(shared.owners.tasks.includes('client'));
+  assert.ok(shared.owners.isrs.includes('isr_IRQHandler'));
+  assert.ok(shared.risks.some((item) => item.code === 'isr-task-shared-state'));
+  const safe = result.states.find((item) => item.name === 'e_Safe');
+  assert.ok(!safe.risks.some((item) => item.code === 'isr-task-shared-state'));
+  const locked = result.states.find((item) => item.name === 'e_Locked');
+  assert.ok(locked.accesses.some((item) => item.guards.some((guard) => guard.key === 'mutex:e_Mutex')));
+  assert.ok(!locked.risks.some((item) => item.code === 'unprotected-shared-state'));
+  assert.ok(result.risks.some((item) => item.code === 'isr-blocking-api' &&
+    item.function === 'bad_IRQHandler' && item.api === 'xQueueReceive'));
+});
+
+test('RTOS state map masks conditionally inactive branches with current macros', () => {
+  const { filterInactiveLines } = require('../src/rtos_state_map');
+  const text = [
+    '#if MODE == 1',
+    'volatile int e_Active;',
+    '#else',
+    'volatile int e_Inactive;',
+    '#endif'
+  ].join('\n');
+  const masked = filterInactiveLines(text, { MODE: '1' });
+  assert.strictEqual(masked.split('\n').length, 5);
+  assert.ok(masked.includes('volatile int e_Active;'));
+  assert.ok(!masked.includes('e_Inactive'));
+});
+
+test('RTOS state map keeps same-named file static variables separate', () => {
+  const path = require('path');
+  const { analyzeRtosSources } = require('../src/rtos_state_map');
+  const a = 'static volatile int s_Flag;\nvoid workerA(void) { s_Flag = 1; }\n';
+  const b = 'static volatile int s_Flag;\nvoid workerB(void) { s_Flag = 2; }\n';
+  const main = 'void AppTaskCreate(void) {\n' +
+    'xTaskCreate(workerA, "a", 128, NULL, 3, NULL);\n' +
+    'xTaskCreate(workerB, "b", 128, NULL, 3, NULL);\n}\n';
+  const result = analyzeRtosSources([
+    { file: path.resolve('a.c'), relative: 'a.c', text: a },
+    { file: path.resolve('b.c'), relative: 'b.c', text: b },
+    { file: path.resolve('main.c'), relative: 'main.c', text: main }
+  ]);
+  const flags = result.states.filter((item) => item.name === 's_Flag');
+  assert.strictEqual(flags.length, 2);
+  assert.deepStrictEqual(flags.map((item) => item.owners.tasks).sort(), [['a'], ['b']]);
+  assert.ok(flags.every((item) => item.risks.length === 0));
+});
+
+test('RTOS state map resolves same-named static helper functions per file', () => {
+  const path = require('path');
+  const { analyzeRtosSources } = require('../src/rtos_state_map');
+  const a = 'volatile int e_TaskOnly;\n' +
+    'static void helper(void) { e_TaskOnly = 1; }\n' +
+    'void worker(void) { helper(); }\n';
+  const b = 'volatile int e_IsrOnly;\n' +
+    'static void helper(void) { e_IsrOnly = 2; }\n' +
+    'void other_IRQHandler(void) { helper(); }\n';
+  const main = 'void AppTaskCreate(void) {\n' +
+    'xTaskCreate(worker, "worker", 128, NULL, 3, NULL);\n}\n';
+  const result = analyzeRtosSources([
+    { file: path.resolve('a.c'), relative: 'a.c', text: a },
+    { file: path.resolve('b.c'), relative: 'b.c', text: b },
+    { file: path.resolve('main.c'), relative: 'main.c', text: main }
+  ]);
+  const taskOnly = result.states.find((item) => item.name === 'e_TaskOnly');
+  const isrOnly = result.states.find((item) => item.name === 'e_IsrOnly');
+  assert.deepStrictEqual(taskOnly.owners, { tasks: ['worker'], isrs: [] });
+  assert.deepStrictEqual(isrOnly.owners, { tasks: [], isrs: ['other_IRQHandler'] });
+  assert.strictEqual(taskOnly.risks.length, 0);
+  assert.strictEqual(isrOnly.risks.length, 0);
+});
+
 Promise.all(asyncTests).then(() => {
   if (failed) {
     console.log('\n' + failed + ' failed');

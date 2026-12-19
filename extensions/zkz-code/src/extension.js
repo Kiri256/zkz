@@ -244,6 +244,80 @@ function activate(context) {
           required: ['macro', 'value']
         },
         annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true }
+      },
+      {
+        name: 'zkz_branch_matrix',
+        description: '只读计算改动行在一组虚拟机型或 Target 配置下的条件编译覆盖矩阵。场景只覆盖 yt_version.h 的首个定义，后续客户块和组合机型块仍按源码执行；会标明请求值、最终值和 Target 文件归属。',
+        inputSchema: {
+          type: 'object',
+          properties: {
+            scenarios: {
+              type: 'array',
+              maxItems: 12,
+              items: {
+                type: 'object',
+                properties: {
+                  name: { type: 'string' },
+                  flavor: { type: 'string', enum: ['F429', 'H750'] },
+                  target: { type: 'string' },
+                  overrides: {
+                    type: 'object',
+                    additionalProperties: {
+                      oneOf: [{ type: 'string' }, { type: 'number' }, { type: 'boolean' }]
+                    }
+                  }
+                }
+              },
+              description: '省略时为当前配置；否则依次分析这些场景'
+            },
+            files: {
+              type: 'array', items: { type: 'string' },
+              description: '只保留这些相对或绝对路径中的 Git 改动文件；仍有改动行时以 Git diff 为准'
+            },
+            changes: {
+              type: 'array',
+              description: '显式指定文件和行范围；省略时读取 Git 改动行',
+              items: {
+                type: 'object',
+                required: ['file'],
+                properties: {
+                  file: { type: 'string' },
+                  lines: { type: 'array', items: { type: 'integer', minimum: 1 } },
+                  ranges: {
+                    type: 'array',
+                    items: {
+                      type: 'object',
+                      required: ['startLine', 'endLine'],
+                      properties: {
+                        startLine: { type: 'integer', minimum: 1 },
+                        endLine: { type: 'integer', minimum: 1 }
+                      }
+                    }
+                  }
+                }
+              }
+            },
+            maxFiles: { type: 'integer', minimum: 1, maximum: 100 },
+            maxLines: { type: 'integer', minimum: 1, maximum: 2000 },
+            detail: { type: 'string', enum: ['summary', 'full'] }
+          }
+        },
+        annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true }
+      },
+      {
+        name: 'zkz_rtos_state_map',
+        description: '只读扫描 FreeRTOS 任务、中断入口、共享状态访问和保护区间，返回任务/中断可达关系、风险候选及源码证据。静态文本分析不包含函数指针、宏展开和硬件状态，风险项需要人工或运行时复核。',
+        inputSchema: {
+          type: 'object',
+          properties: {
+            modules: { type: 'array', items: { type: 'string' } },
+            query: { type: 'string', description: '按变量名、函数名或文件路径过滤状态' },
+            detail: { type: 'string', enum: ['summary', 'full'] },
+            maxStates: { type: 'integer', minimum: 1, maximum: 200 },
+            maxAccesses: { type: 'integer', minimum: 1, maximum: 200 }
+          }
+        },
+        annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true }
       }
     ],
     invoke: invokeAgentTool
@@ -272,6 +346,8 @@ async function invokeAgentTool(name, args) {
   else if (name === 'zkz_symbol_context') value = await tools.symbolContextTool(args);
   else if (name === 'zkz_symbol_impact') value = await tools.symbolImpactTool(args);
   else if (name === 'zkz_macro_impact') value = tools.macroImpactTool(args);
+  else if (name === 'zkz_branch_matrix') value = tools.branchMatrixTool(args);
+  else if (name === 'zkz_rtos_state_map') value = tools.rtosStateMapTool(args);
   else throw new Error('未知工具 ' + name);
   const text = JSON.stringify(value);
   if (name !== 'zkz_cache_status') {
