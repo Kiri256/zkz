@@ -30,6 +30,8 @@ MCP 协议在 `extensions/shared/agent_mcp.js`。本扩展启动时单独注册�
 | `zkz_job_status` | 查询后台影响面任务进度，完成时返回结果 | 否 |
 | `zkz_job_cancel` / `zkz_job_list` | 取消后台任务或列出当前工程全部后台任务 | 取消会写任务状态 |
 | `zkz_cache_status` | 查看缓存、任务和调用指标 | 只读 |
+| `zkz_report_get` | 读取自动落盘的大型结果索引，按 section、offset、limit 分页取回所需字段 | 只读 |
+| `zkz_context_brief` | 生成紧凑的会话交接摘要并保存到 `.zkz/run/reports`，供新会话继续任务 | 写报告文件 |
 
 配置枚举和虚拟校验只在内存里解析工程，不修改 `settings.jsonc` 或 `compile_commands.json`。文件和目标分析按以下顺序建立初始宏：Keil Target 的取消定义/定义，再追加文件级取消定义/定义，再应用 `.clangd` 的 `CompileFlags.Add`，最后解析 `yt_version.h`。来源、覆盖和同名不同值会单独列出；没有收录的宏仍是 `unknown`。
 
@@ -46,6 +48,10 @@ MCP 协议在 `extensions/shared/agent_mcp.js`。本扩展启动时单独注册�
 `zkz_feature_atlas` 使用与分支矩阵相同的场景来源和虚拟宏规则，扫描全部项目文件。结果包含每个源文件进入哪些场景的 Target、`exclusive-target / partial-target / all-targets / never-target` 分类、条件分支在各场景下的 `active / inactive / unknown / not-in-target` 状态、只在单一配置生效的独占分支，以及各配置活动分支中直接创建的任务。`exclusiveByScenario` 汇总每个配置独占的文件、分支和任务；`query` 可按文件、条件、任务或场景过滤，`detail=full` 返回全部条件分支。首版按文件和条件分支建模，不解析函数指针回调、间接调用和宏展开后的动态任务。
 
 `zkz_config_sandbox` 比较一个基线场景和一个候选场景，默认基线为当前配置。基线或候选可传完整场景对象，也可传 `code.branchMatrix.scenarios` 中的预设名。结果返回常用宏变化、任务新增/移除、Target 翻译单元变化、条件分支激活与停用明细及按模块统计；默认还会用两套虚拟宏表和 Target 清单运行状态地图，比较新增、消失以及等级或归属发生变化的并发风险候选。`includeRisks=false` 可只做配置、任务和分支差异；`modules` 可限制风险扫描范围，`maxChanges` 控制列表长度。整个过程只读，不修改 `yt_version.h`、设置、编译数据库或固件产物。
+
+大型工具结果采用“完整报告落盘、上下文只保留摘要”的方式。序列化结果超过 50,000 字符，或工具参数传 `saveReport=true` 时，完整 JSON 写入 `.zkz/run/reports`，MCP 返回 `compressed=true`、`report.id`、顶层字段索引和按工具类型压紧的预览。报告默认保留最近 20 份；`zkz_report_get` 不传 `section` 只返回索引，传 `section` 后按 `offset/limit` 返回数组分页，避免一次把完整证据送入对话。分支矩阵、功能地图、配置沙盘、FreeRTOS 状态地图、宏影响和影响面检查都支持主动传 `saveReport`。
+
+`zkz_context_brief` 用于会话交接：先调用 `zkz_code_context` 确认当前状态；`notes` 传入本次任务的关键结论和下一步；`reportIds` 传入后续需要继续读取的报告号；`includeMarkdown=false` 时只返回摘要文件路径和计数。摘要写入 `.zkz/run/reports/context-brief-*.md`，默认保留最近 10 份。新会话只需读取这份 Markdown 和指定报告，不必携带完整工具 JSON。该工具不能直接改写 Codex 的聊天历史；它提供下一会话可用的语义压缩上下文，实际清空历史仍需客户端的新会话或内置上下文压缩。
 
 `zkz_rtos_state_map` 按当前机型、Target、宏表和 Target 源文件清单过滤确定未激活的代码，再扫描直接 `xTaskCreate/xTaskCreateStatic` 任务入口和以 `_IRQHandler` / `_Handler` 结尾的中断函数。中断入口分 `peripheral` 和 `system` 两类；同名 `static` 函数按文件隔离，同名静态变量分开建模。工具用函数调用文本近似建立任务和中断可达关系，收集 `volatile`、`e_` 前缀和常见状态命名变量，记录直接读写、临界区、中断屏蔽和互斥量覆盖区间。输出优先展示带 ISR、任务或写访问归属的源码证据，并把“中断累计、任务清零或重置”的计时器模式降为低等级 `expected-timer-counter` 提示。
 

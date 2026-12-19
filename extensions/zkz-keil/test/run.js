@@ -956,6 +956,10 @@ test('each extension registers its own mcp name', () => {
   assert.ok(native.indexOf("name: 'zkz_job_status'") < 0);
   assert.ok(code.indexOf("name: 'zkz-code'") >= 0);
   assert.ok(code.indexOf("name: 'zkz_job_status'") >= 0);
+  assert.ok(code.indexOf("name: 'zkz_feature_atlas'") >= 0);
+  assert.ok(code.indexOf("name: 'zkz_config_sandbox'") >= 0);
+  assert.ok(code.indexOf("name: 'zkz_report_get'") >= 0);
+  assert.ok(code.indexOf("name: 'zkz_context_brief'") >= 0);
   assert.ok(code.indexOf("name: 'zkz_cache_prune'") < 0);
   assert.ok(keil.indexOf('syncKeilTree') < 0);
   assert.ok(native.indexOf("require('../../zkz-keil") < 0);

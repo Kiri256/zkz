@@ -4,6 +4,7 @@ const vscode = require('vscode');
 const ifdefFold = require('./ifdef_fold');
 const status = require('./status');
 const cacheAdmin = require('./cache_admin');
+const resultCompactor = require('./result_compactor');
 const loadShared = require('./load_shared');
 const { resolvePair } = loadShared('pair');
 const { restoreCmsis } = require('./cmsis');
@@ -165,7 +166,8 @@ function activate(context) {
             checkDiagnostics: { type: 'boolean', description: '默认 true；false 时只发现受影响单元，不启动 clangd' },
             includeWarnings: { type: 'boolean', description: '摘要默认只带错误单元；true 时也把警告单元和警告诊断放进摘要' },
             modules: { type: 'array', items: { type: 'string' }, description: '只分析和分层选择这些模块或目录，如 core_motion、core/core_process、driver' },
-            background: { type: 'boolean', description: 'true 时立即返回 jobId，用 zkz_job_status 查询进度和结果' }
+            background: { type: 'boolean', description: 'true 时立即返回 jobId，用 zkz_job_status 查询进度和结果' },
+            saveReport: { type: 'boolean', description: 'true 时强制保存完整报告并返回压缩摘要；超过阈值时也会自动落盘' }
           },
           required: ['file']
         },
@@ -200,6 +202,34 @@ function activate(context) {
         description: '只读查看影响面缓存、基线、clangd 单元缓存、后台任务和 MCP 指标。',
         inputSchema: { type: 'object', properties: {} },
         annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true }
+      },
+      {
+        name: 'zkz_report_get',
+        description: '只读读取自动落盘的大型工具结果。省略 section 时返回报告元数据和顶层字段索引；指定 section 后按 offset/limit 分页返回数组，避免一次把完整报告送入上下文。',
+        inputSchema: {
+          type: 'object',
+          properties: {
+            reportId: { type: 'string', description: '压缩结果中的 report.id' },
+            section: { type: 'string', description: '点分隔字段路径，例如 files 或 delta.risks.added' },
+            offset: { type: 'integer', minimum: 0 },
+            limit: { type: 'integer', minimum: 1, maximum: 200 }
+          },
+          required: ['reportId']
+        },
+        annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true }
+      },
+      {
+        name: 'zkz_context_brief',
+        description: '生成紧凑的会话交接摘要并写入 .zkz/run/reports。汇总当前分支、机型、Target、编译数据库、Git 改动、场景预设和最近报告；notes 用于传入本次任务的关键决定和下一步，可在新会话中直接继续工作。',
+        inputSchema: {
+          type: 'object',
+          properties: {
+            notes: { type: 'array', items: { type: 'string' }, description: '需要带入新会话的关键结论或待办，每项最多 500 字' },
+            reportIds: { type: 'array', items: { type: 'string' }, description: '需要在摘要中引用的报告号；省略时引用最近报告' },
+            includeMarkdown: { type: 'boolean', description: '默认 true；false 时只返回摘要文件路径和状态' }
+          }
+        },
+        annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false }
       },
       {
         name: 'zkz_symbol_context',
@@ -242,7 +272,8 @@ function activate(context) {
             flavor: { type: 'string', enum: ['F429', 'H750'] },
             target: { type: 'string' },
             modules: { type: 'array', items: { type: 'string' } },
-            maxBranches: { type: 'integer', minimum: 1, maximum: 1000 }
+            maxBranches: { type: 'integer', minimum: 1, maximum: 1000 },
+            saveReport: { type: 'boolean', description: 'true 时强制保存完整报告并返回压缩摘要；超过阈值时也会自动落盘' }
           },
           required: ['macro', 'value']
         },
@@ -306,7 +337,8 @@ function activate(context) {
             },
             maxFiles: { type: 'integer', minimum: 1, maximum: 100 },
             maxLines: { type: 'integer', minimum: 1, maximum: 2000 },
-            detail: { type: 'string', enum: ['summary', 'full'] }
+            detail: { type: 'string', enum: ['summary', 'full'] },
+            saveReport: { type: 'boolean', description: 'true 时强制保存完整报告并返回压缩摘要；超过阈值时也会自动落盘' }
           }
         },
         annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true }
@@ -321,7 +353,8 @@ function activate(context) {
             query: { type: 'string', description: '按变量名、函数名或文件路径过滤状态' },
             detail: { type: 'string', enum: ['summary', 'full'] },
             maxStates: { type: 'integer', minimum: 1, maximum: 200 },
-            maxAccesses: { type: 'integer', minimum: 1, maximum: 200 }
+            maxAccesses: { type: 'integer', minimum: 1, maximum: 200 },
+            saveReport: { type: 'boolean', description: 'true 时强制保存完整报告并返回压缩摘要；超过阈值时也会自动落盘' }
           }
         },
         annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true }
@@ -356,7 +389,8 @@ function activate(context) {
             query: { type: 'string', description: '按文件、条件表达式、任务名或场景名过滤' },
             detail: { type: 'string', enum: ['summary', 'full'], description: 'summary 只返回有差异的分支；full 返回全部条件分支' },
             maxFiles: { type: 'integer', minimum: 1, maximum: 500 },
-            maxBranchesPerFile: { type: 'integer', minimum: 1, maximum: 200 }
+            maxBranchesPerFile: { type: 'integer', minimum: 1, maximum: 200 },
+            saveReport: { type: 'boolean', description: 'true 时强制保存完整报告并返回压缩摘要；超过阈值时也会自动落盘' }
           }
         },
         annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true }
@@ -410,7 +444,8 @@ function activate(context) {
             modules: { type: 'array', items: { type: 'string' }, description: '限制并发风险扫描的模块' },
             includeRisks: { type: 'boolean', description: '默认 true；false 时只分析配置、任务和分支差异' },
             maxChanges: { type: 'integer', minimum: 1, maximum: 500, description: '每类变化最多返回多少项；detail=full 最多 2000 项' },
-            detail: { type: 'string', enum: ['summary', 'full'] }
+            detail: { type: 'string', enum: ['summary', 'full'] },
+            saveReport: { type: 'boolean', description: 'true 时强制保存完整报告并返回压缩摘要；超过阈值时也会自动落盘' }
           },
           required: ['candidate']
         },
@@ -439,6 +474,8 @@ async function invokeAgentTool(name, args) {
   else if (name === 'zkz_job_cancel') value = tools.jobCancelTool(args);
   else if (name === 'zkz_job_list') value = tools.jobListTool(args);
   else if (name === 'zkz_cache_status') value = cacheAdmin.cacheStatus(resolvePair().root);
+  else if (name === 'zkz_report_get') value = tools.reportGetTool(args);
+  else if (name === 'zkz_context_brief') value = tools.contextBriefTool(args);
   else if (name === 'zkz_symbol_context') value = await tools.symbolContextTool(args);
   else if (name === 'zkz_symbol_impact') value = await tools.symbolImpactTool(args);
   else if (name === 'zkz_macro_impact') value = tools.macroImpactTool(args);
@@ -447,12 +484,23 @@ async function invokeAgentTool(name, args) {
   else if (name === 'zkz_config_sandbox') value = tools.configSandboxTool(args);
   else if (name === 'zkz_rtos_state_map') value = tools.rtosStateMapTool(args);
   else throw new Error('未知工具 ' + name);
-  const text = JSON.stringify(value);
+  const rawText = JSON.stringify(value);
+  let text = rawText;
+  let compressed = null;
+  try {
+    const compacted = resultCompactor.maybeCompressResult(resolvePair().root, name, value, args);
+    if (compacted.compressed) {
+      text = compacted.text;
+      compressed = compacted;
+    }
+  } catch (_) { /* 落盘失败时保留原结果，避免丢失工具输出 */ }
   if (name !== 'zkz_cache_status') {
     try {
       const cached = !!(value && (value.cached === true || value.baselineSource === 'saved'
         || value.coverage && value.coverage.unitCache && value.coverage.unitCache.hits > 0));
-      cacheAdmin.recordMetric(resolvePair().root, name, { ms: Date.now() - started, bytes: text.length, cached: cached });
+      const metric = { ms: Date.now() - started, bytes: text.length, cached: cached };
+      if (compressed) metric.rawBytes = compressed.rawBytes;
+      cacheAdmin.recordMetric(resolvePair().root, name, metric);
     } catch (_) { /* 指标失败不影响工具 */ }
   }
   return text;

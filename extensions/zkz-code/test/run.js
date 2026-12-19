@@ -1565,6 +1565,100 @@ test('config sandbox risk diff reports added, resolved and changed candidates', 
   assert.strictEqual(diff.changed[0].after.severity, 'high');
 });
 
+test('report store saves full results and returns paged array sections', () => {
+  const fs = require('fs');
+  const os = require('os');
+  const path = require('path');
+  const reportStore = require('../src/report_store');
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'zkz-report-'));
+  try {
+    const value = {
+      schema: 1,
+      summary: { total: 5 },
+      files: Array.from({ length: 5 }, (_, i) => ({ name: 'f' + (i + 1) }))
+    };
+    const meta = reportStore.saveReport(root, 'zkz_test', value, { id: 'rpt-test-1' });
+    assert.strictEqual(meta.id, 'rpt-test-1');
+    assert.ok(fs.existsSync(path.join(root, meta.path)));
+    const index = reportStore.readReportSlice(root, { reportId: meta.id });
+    assert.strictEqual(index.report.tool, 'zkz_test');
+    assert.ok(index.sections.some((item) => item.name === 'files' && item.count === 5));
+    const page = reportStore.readReportSlice(root, {
+      reportId: meta.id, section: 'files', offset: 1, limit: 2
+    });
+    assert.strictEqual(page.total, 5);
+    assert.strictEqual(page.returned, 2);
+    assert.strictEqual(page.hasMore, true);
+    assert.deepStrictEqual(page.items.map((item) => item.name), ['f2', 'f3']);
+    assert.throws(() => reportStore.readReportSlice(root, { reportId: '../bad' }), /非法报告号/);
+    assert.ok(reportStore.listReports(root).some((item) => item.id === meta.id));
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('result compactor stores oversized results and returns a compact envelope', () => {
+  const fs = require('fs');
+  const os = require('os');
+  const path = require('path');
+  const { maybeCompressResult } = require('../src/result_compactor');
+  const reportStore = require('../src/report_store');
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'zkz-compact-'));
+  try {
+    const files = Array.from({ length: 20 }, (_, i) => ({
+      file: 'app/f' + i + '.c', summary: { varyingBranches: 2 },
+      branches: Array.from({ length: 8 }, (_, j) => ({ line: j + 1, condition: 'MODE' })),
+      exclusiveBranches: Array.from({ length: 3 }, (_, j) => ({ line: j + 1 }))
+    }));
+    const value = { schema: 1, summary: { files: 20 }, files: files };
+    const compacted = maybeCompressResult(root, 'zkz_feature_atlas', value, { saveReport: true });
+    assert.strictEqual(compacted.compressed, true);
+    const envelope = JSON.parse(compacted.text);
+    assert.strictEqual(envelope.compressed, true);
+    assert.strictEqual(envelope.files.length, 8);
+    assert.strictEqual(envelope.files[0].branches.length, 3);
+    assert.strictEqual(envelope.filesOmitted, 12);
+    assert.ok(envelope.report.sections.some((item) => item.name === 'files' && item.count === 20));
+    const page = reportStore.readReportSlice(root, {
+      reportId: envelope.report.id, section: 'files', offset: 10, limit: 3
+    });
+    assert.strictEqual(page.total, 20);
+    assert.strictEqual(page.items.length, 3);
+    assert.strictEqual(page.items[0].file, 'app/f10.c');
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('context brief creates a compact handoff and saves it under reports', () => {
+  const fs = require('fs');
+  const os = require('os');
+  const path = require('path');
+  const { buildContextMarkdown, saveContextBrief } = require('../src/context_brief');
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'zkz-brief-'));
+  try {
+    const markdown = buildContextMarkdown({
+      root: root,
+      generatedAt: '2026-12-19T00:00:00.000Z',
+      project: { branch: 'main', flavor: 'f429', target: 'Flash', compileCurrent: true, entries: 369 },
+      gitChanges: [{ relative: 'core/a.c', lines: [1, 2] }],
+      scenarios: [{ name: 'double', flavor: 'F429', target: 'Flash', overrides: { MALL_DOUBLE: 1 } }],
+      notes: ['已完成配置沙盘', '下一步做风险增量'],
+      reports: [{ id: 'rpt-1', tool: 'zkz_feature_atlas', bytes: 1234, path: '.zkz/run/reports/rpt-1.json' }]
+    });
+    assert.ok(markdown.includes('f429 / Flash'));
+    assert.ok(markdown.includes('core/a.c：2 行'));
+    assert.ok(markdown.includes('下一步做风险增量'));
+    assert.ok(markdown.includes('rpt-1'));
+    assert.ok(!markdown.includes('"schema"'));
+    const saved = saveContextBrief(root, markdown);
+    assert.ok(fs.existsSync(path.join(root, saved.path)));
+    assert.ok(saved.bytes > 0);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test('RTOS state map follows helpers, task guards and ISR blocking APIs', () => {
   const path = require('path');
   const { analyzeRtosSources } = require('../src/rtos_state_map');
