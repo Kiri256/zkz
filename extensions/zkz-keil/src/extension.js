@@ -6,6 +6,9 @@ const loadShared = require('./load_shared');
 const jobs = loadShared('agent_jobs');
 const { resolvePair } = loadShared('pair');
 const statusBar = require('./status_bar');
+const { DEBUG_TOOLS, createDebugController } = require('./debug_mcp');
+
+let debugController = null;
 
 function setPaired() {
   let ok = false;
@@ -42,7 +45,7 @@ const KEIL_TOOLS = [
         additionalProperties: { oneOf: [{ type: 'string' }, { type: 'number' }, { type: 'boolean' }] }
       },
       allowPreincludeRisk: { type: 'boolean', description: '版本头内部条件依赖提前预包含时尚不可知的普通宏时，明确允许继续；默认拒绝并返回 preinclude-risk' },
-      background: { type: 'boolean', description: 'true 时立即返回 jobId，用 zkz_job_status 查询进度和结果' }
+      background: { type: 'boolean', description: 'true 时立即返回 jobId，用 zkz_job action=status 查询进度和结果' }
     } }
   },
   {
@@ -50,7 +53,7 @@ const KEIL_TOOLS = [
     description: '按当前机型重新编译，返回与增量构建相同的结构化结果。background=true 时立即返回 jobId。构建超时会终止并返回结果。不烧录。',
     inputSchema: { type: 'object', properties: {
       timeoutMs: { type: 'integer', minimum: 1000, maximum: 3600000 },
-      background: { type: 'boolean', description: 'true 时立即返回 jobId，用 zkz_job_status 查询进度和结果' }
+      background: { type: 'boolean', description: 'true 时立即返回 jobId，用 zkz_job action=status 查询进度和结果' }
     } }
   },
   {
@@ -68,7 +71,7 @@ const KEIL_TOOLS = [
       allowStale: { type: 'boolean', description: '明确允许来源或时效检查不通过时继续烧录' }
     } }
   }
-];
+].concat(DEBUG_TOOLS);
 
 // 把内部机型写成 F429 或 H750。返回显示名。扩展宿主调用。
 function flavorMark(flavor) {
@@ -306,7 +309,8 @@ async function runAgentFlash(args) {
       log: (msg) => { if (msg) lines.push(String(msg)); },
       token: { isCancellationRequested: false, onCancellationRequested() { return { dispose() { } }; } },
       cancel() { }, progress: null,
-      allowStale: !!(args && args.allowStale), timeoutMs: args && args.timeoutMs
+      allowStale: !!(args && args.allowStale), timeoutMs: args && args.timeoutMs,
+      refuseActiveDebug: true
     });
     return {
       schema: 1, success: code === 0, exitCode: code, allowStale: !!(args && args.allowStale),
@@ -546,6 +550,13 @@ function agentBuildDiagnostics() {
 
 // 执行本扩展 MCP 上的工具。返回给代理的文本。扩展宿主调用。
 async function invokeAgentTool(name, args) {
+  if (name.startsWith('zkz_debug_')) {
+    if (!debugController) throw new Error('调试控制器尚未初始化');
+    return JSON.stringify(await debugController.invoke(name, args || {}));
+  }
+  if ((name === 'zkz_build' || name === 'zkz_rebuild' || name === 'zkz_flash') && debugController && debugController.hasActiveSession()) {
+    return JSON.stringify({ schema: 1, success: false, status: 'debug-active', error: '调试会话正在运行；请先通过 zkz_debug_control action=stop 停止或由用户结束调试' });
+  }
   if (name === 'zkz_keil_status') return keilStatusText(args);
   if (name === 'zkz_build') return JSON.stringify(args && args.background ? startBuildJob('build', args) : await runAgentBuildResult('build', args));
   if (name === 'zkz_rebuild') return JSON.stringify(args && args.background ? startBuildJob('rebuild', args) : await runAgentBuildResult('rebuild', args));
@@ -569,6 +580,8 @@ function activate(context) {
   }));
   require('./keil').activate(context);
   require('./keil_tasks').activate(context);
+  debugController = createDebugController(vscode);
+  debugController.install(context);
   loadShared('agent_mcp').startAgentBridge(vscode, context, {
     name: 'zkz-keil',
     tools: KEIL_TOOLS,
@@ -577,10 +590,12 @@ function activate(context) {
 }
 
 function deactivate() {
+  if (debugController) debugController.dispose();
   void vscode.commands.executeCommand('setContext', 'zkzKeil.paired', false);
 }
 
 module.exports = {
   activate, deactivate, runAgentBuildResult, keilStatusText,
-  buildPlanTool, startBuildJob, jobStatusTool, jobCancelTool, jobListTool, agentBuildDiagnostics
+  buildPlanTool, startBuildJob, jobStatusTool, jobCancelTool, jobListTool, agentBuildDiagnostics,
+  KEIL_TOOLS, invokeAgentTool
 };

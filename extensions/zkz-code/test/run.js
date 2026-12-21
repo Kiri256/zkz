@@ -1052,6 +1052,13 @@ test('agent store persists maps atomically and agent jobs expose progress and re
     const done = jobs.jobStatus(started.jobId);
     assert.strictEqual(done.status, 'complete');
     assert.deepStrictEqual(done.result, { ok: true });
+    const tools = require('../src/agent_tools');
+    const summary = tools.jobActionTool({ action: 'status', jobId: started.jobId }, root);
+    assert.strictEqual(summary.status, 'complete');
+    assert.strictEqual(summary.result, undefined);
+    assert.strictEqual(summary.resultOmitted, true);
+    assert.strictEqual(summary.next.tool, 'zkz_job');
+    assert.deepStrictEqual(tools.jobActionTool({ action: 'status', jobId: started.jobId, detail: 'full' }, root).result, { ok: true });
     assert.strictEqual(jobs.jobStatus('missing'), null);
     const waiting = jobs.startJob('cancel-test', (progress, control) => {
       progress({ phase: 'waiting' });

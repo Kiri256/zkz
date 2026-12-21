@@ -1255,6 +1255,78 @@ function jobListTool(args) {
   return { schema: 1, jobs: jobs.listJobs(activeRoot(), args && args.limit) };
 }
 
+/** 压缩后台任务结果，只保留类型、大小、顶层字段和少量摘要，完整结果需显式请求。 */
+function compactJobResult(value) {
+  if (value == null) return null;
+  if (typeof value !== 'object') return String(value).slice(0, 512);
+  let bytes = 0;
+  try { bytes = Buffer.byteLength(JSON.stringify(value), 'utf8'); } catch (_) { bytes = 0; }
+  const out = { bytes, type: Array.isArray(value) ? 'array' : 'object' };
+  if (Array.isArray(value)) {
+    out.items = value.length;
+    return out;
+  }
+  out.fields = Object.keys(value).slice(0, 12);
+  for (const key of ['state', 'status', 'success', 'ok', 'verified', 'revision']) {
+    const item = value[key];
+    if (typeof item === 'string') out[key] = item.slice(0, 120);
+    else if (typeof item === 'number' || typeof item === 'boolean') out[key] = item;
+  }
+  for (const key of ['summary', 'coverage', 'counts']) {
+    const item = value[key];
+    if (item && typeof item === 'object' && JSON.stringify(item).length <= 800) out[key] = item;
+  }
+  return out;
+}
+
+/** 统一执行后台任务 status、cancel、list，并默认压缩完整结果返回体积。扩展宿主调用。 */
+function jobActionTool(args, rootOverride) {
+  const action = String(args && args.action || '').trim();
+  const detail = String(args && args.detail || 'summary');
+  const root = rootOverride || activeRoot();
+  let value;
+  if (action === 'status') {
+    const id = args && args.jobId != null ? String(args.jobId) : '';
+    if (!id) throw new Error('status 需要 jobId');
+    const raw = jobs.jobStatus(root, id);
+    if (!raw) return { schema: 1, action, jobId: id, status: 'missing' };
+    if (detail === 'full') return raw;
+    const out = Object.assign({}, raw);
+    if (Object.prototype.hasOwnProperty.call(out, 'result')) {
+      out.resultSummary = compactJobResult(raw.result);
+      out.resultOmitted = true;
+      delete out.result;
+      out.next = { tool: 'zkz_job', args: { action: 'status', jobId: id, detail: 'full' } };
+    }
+    if (out.error) out.error = String(out.error).slice(0, 500);
+    return out;
+  }
+  if (action === 'cancel') {
+    const id = args && args.jobId != null ? String(args.jobId) : '';
+    if (!id) throw new Error('cancel 需要 jobId');
+    const raw = jobs.cancelJob(root, id);
+    if (!raw) return { schema: 1, action, jobId: id, status: 'missing' };
+    const out = Object.assign({}, raw);
+    if (Object.prototype.hasOwnProperty.call(out, 'result')) {
+      out.resultSummary = compactJobResult(raw.result);
+      out.resultOmitted = true;
+      delete out.result;
+    }
+    if (out.error) out.error = String(out.error).slice(0, 500);
+    return out;
+  }
+  if (action === 'list') {
+    const raw = jobs.listJobs(root, args && args.limit);
+    value = raw.map((job) => ({
+      jobId: job.jobId, kind: job.kind, extension: job.extension, status: job.status,
+      phase: job.phase, cancelRequested: job.cancelRequested, updatedAt: job.updatedAt,
+      elapsedMs: job.elapsedMs, progress: job.progress && typeof job.progress === 'object' ? job.progress : null
+    }));
+    return { schema: 1, action, jobs: value };
+  }
+  throw new Error('未知 job action: ' + action);
+}
+
 /** 用 clangd 查询定义、引用、头文件链接和调用层次，返回结构化位置。扩展宿主调用。 */
 async function symbolContextTool(args) {
   const file = resolveFileArg(args, '');
@@ -1786,6 +1858,7 @@ module.exports = {
   jobStatusTool,
   jobCancelTool,
   jobListTool,
+  jobActionTool,
   symbolContextTool,
   symbolImpactTool,
   macroImpactTool,

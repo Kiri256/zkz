@@ -178,7 +178,7 @@ function activate(context) {
             checkDiagnostics: { type: 'boolean', description: '默认 true；false 时只发现受影响单元，不启动 clangd' },
             includeWarnings: { type: 'boolean', description: '摘要默认只带错误单元；true 时也把警告单元和警告诊断放进摘要' },
             modules: { type: 'array', items: { type: 'string' }, description: '只分析和分层选择这些模块或目录，如 core_motion、core/core_process、driver' },
-            background: { type: 'boolean', description: 'true 时立即返回 jobId，用 zkz_job_status 查询进度和结果' },
+            background: { type: 'boolean', description: 'true 时立即返回 jobId，用 zkz_job action=status 查询进度和结果' },
             saveReport: { type: 'boolean', description: 'true 时强制保存完整报告并返回压缩摘要；超过阈值时也会自动落盘' }
           },
           required: ['file']
@@ -186,28 +186,19 @@ function activate(context) {
         annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true }
       },
       {
-        name: 'zkz_job_status',
-        description: '查询后台任务状态。任务完成时返回 result，失败时返回 error。',
+        name: 'zkz_job',
+        description: '统一管理当前工程后台任务。action=status 查询进度并默认只返回结果摘要；detail=full 才返回完整结果。action=cancel 请求取消，action=list 列出最近的 code、Keil 等任务。',
         inputSchema: {
           type: 'object',
-          properties: { jobId: { type: 'string', description: 'zkz_check_impact background=true 返回的任务号' } },
-          required: ['jobId']
+          properties: {
+            action: { type: 'string', enum: ['status', 'cancel', 'list'] },
+            jobId: { type: 'string', description: 'status 和 cancel 必填；后台任务启动工具返回的任务号' },
+            detail: { type: 'string', enum: ['summary', 'full'], description: 'status 默认 summary；full 返回完整任务结果' },
+            limit: { type: 'integer', minimum: 1, maximum: 100, description: 'list 最多返回多少项，默认 20' }
+          },
+          required: ['action']
         },
-        annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true }
-      },
-      {
-        name: 'zkz_job_cancel',
-        description: '请求取消一个后台任务，返回当前任务状态。',
-        inputSchema: {
-          type: 'object', properties: { jobId: { type: 'string' } }, required: ['jobId']
-        },
-        annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true }
-      },
-      {
-        name: 'zkz_job_list',
-        description: '列出当前工程最近的后台任务，包括 code 和 Keil 任务。',
-        inputSchema: { type: 'object', properties: { limit: { type: 'integer', minimum: 1, maximum: 100 } } },
-        annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true }
+        annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false }
       },
       {
         name: 'zkz_cache_status',
@@ -482,9 +473,7 @@ async function invokeAgentTool(name, args) {
   else if (name === 'zkz_code_switch_flavor') value = await tools.switchFlavorTool(args);
   else if (name === 'zkz_check_cpp') value = await tools.verifyCppTool(args);
   else if (name === 'zkz_check_impact') value = args && args.background ? tools.startImpactJob(args) : await tools.checkImpactTool(args);
-  else if (name === 'zkz_job_status') value = tools.jobStatusTool(args);
-  else if (name === 'zkz_job_cancel') value = tools.jobCancelTool(args);
-  else if (name === 'zkz_job_list') value = tools.jobListTool(args);
+  else if (name === 'zkz_job') value = tools.jobActionTool(args);
   else if (name === 'zkz_cache_status') value = cacheAdmin.cacheStatus(resolvePair().root);
   else if (name === 'zkz_report_get') value = tools.reportGetTool(args);
   else if (name === 'zkz_context_brief') value = tools.contextBriefTool(args);

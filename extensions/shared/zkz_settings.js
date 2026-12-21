@@ -24,6 +24,10 @@ const DEFAULTS = {
     speedKHz: 6000,
     debugSpeedKHz: 4000,
     buildTimeoutMs: 600000,
+    debugWrites: {
+      enabled: false,
+      memoryRanges: []
+    },
     patchGlobalJLinkDevices: true,
     h750: {
       jlinkPath: 'C:/Program Files (x86)/SEGGER/JLink/JLink.exe',

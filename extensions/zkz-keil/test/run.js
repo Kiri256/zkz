@@ -1205,7 +1205,10 @@ test('each extension registers its own mcp name', () => {
   assert.ok(native.indexOf("name: 'zkz_sync_keil_tree'") < 0);
   assert.ok(native.indexOf("name: 'zkz_job_status'") < 0);
   assert.ok(code.indexOf("name: 'zkz-code'") >= 0);
-  assert.ok(code.indexOf("name: 'zkz_job_status'") >= 0);
+  assert.ok(code.indexOf("name: 'zkz_job'") >= 0);
+  assert.ok(code.indexOf("name: 'zkz_job_status'") < 0);
+  assert.ok(code.indexOf("name: 'zkz_job_cancel'") < 0);
+  assert.ok(code.indexOf("name: 'zkz_job_list'") < 0);
   assert.ok(code.indexOf("name: 'zkz_feature_atlas'") >= 0);
   assert.ok(code.indexOf("name: 'zkz_config_sandbox'") >= 0);
   assert.ok(code.indexOf("name: 'zkz_report_get'") >= 0);
@@ -1456,6 +1459,8 @@ test('each workspace window gets its own mcp port', () => {
     });
   });
 });
+
+test('debug MCP covers lifecycle, DAP observation, safe evaluation and managed breakpoints', require('./debug_mcp_test'));
 
 function finish() {
   if (failed) {

@@ -7,7 +7,7 @@
 | [`process-submodule-assistant`](process-submodule-assistant/README.md) | `processSubmodule.*` | 工艺子模块状态、开始开发、固定版本和环境检查 |
 | [`zkz-native`](zkz-native/README.md) | `zkz-native.*` | 真源 clean/smudge、编码审计、本地配置恢复、编烧树 |
 | [`zkz-code`](zkz-code/README.md) | `zkz-code.*` | 全量宏表、`#if` 折叠、clangd/ARMCC 校验、多配置 Agent 上下文 |
-| [`zkz-keil`](zkz-keil/README.md) | `zkz-keil.*` | UV4 构建与 ARMCC 子集检查、状态与诊断、J-Link 烧录、Cortex-Debug |
+| [`zkz-keil`](zkz-keil/README.md) | `zkz-keil.*` | UV4 构建与 ARMCC 子集检查、状态与诊断、J-Link 烧录、Cortex-Debug 准备与完整调试 MCP |
 
 `process-submodule-assistant` 是独立于 `zkz` 命名的流程助手，不依赖三个 `zkz-*` 扩展；它只复用 `extensions/shared/agent_mcp.js` 注册自己的 MCP。运行时均不调用本工具箱的 `scripts/`。
 

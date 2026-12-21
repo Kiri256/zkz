@@ -142,7 +142,6 @@ function baseConfig(root, flavor) {
     serverpath: '${command:zkz-keil.jlinkGdbServerPath}',
     gdbPath: '${command:zkz-keil.gdbPath}',
     debuggerArgs: ['-x', '${workspaceFolder}/.zkz/gdb_source_map.gdb'],
-    showDevDebugOutput: 'raw',
     rtos: 'FreeRTOS',
     serverArgs: ['-speed', '${command:zkz-keil.debugSpeed}'],
     overrideAttachCommands: ['monitor flash breakpoints = 1']
@@ -167,6 +166,14 @@ function managedConfigs(root) {
     svdFile: built.svdFile,
     configurations: [buildDebug, debugOnly]
   };
+}
+
+/** 返回指定受管调试配置的独立副本，供 MCP 启动原生 Cortex-Debug 会话。 */
+function debugConfiguration(root, name) {
+  const configs = managedConfigs(root).configurations;
+  const selected = configs.find((item) => item.name === name);
+  if (!selected) throw new Error('未知的受管调试配置: ' + name);
+  return JSON.parse(JSON.stringify(selected));
 }
 
 // 按 JSONC 读 launch.json。尾逗号和注释可以读。解析失败时抛出，不改写。扩展宿主调用。
@@ -216,4 +223,4 @@ function writeLaunchJson(root) {
   };
 }
 
-module.exports = { writeLaunchJson, stripJsonComments, findSvd, findGdb };
+module.exports = { writeLaunchJson, stripJsonComments, findSvd, findGdb, debugConfiguration };

@@ -129,15 +129,22 @@ function withPhase(title, token, cancel, fn) {
   });
 }
 
-/** 「编译调试」不确认机型。调试会话还在时用右下角提示问是否断开。扩展宿主线程调用。 */
+/** 烧录前确认并显式停止当前调试会话，等待会话终止后再继续。扩展宿主线程调用。 */
 async function confirmDebugDisconnect() {
-  if (!vscode.debug.activeDebugSession) return;
+  const session = vscode.debug && vscode.debug.activeDebugSession;
+  if (!session) return;
   const pick = await vscode.window.showWarningMessage(
     '烧录会断开当前调试，继续？',
     '继续烧录',
     '稍后'
   );
   if (pick !== '继续烧录') quietCancel();
+  await vscode.debug.stopDebugging(session);
+  for (let i = 0; i < 100; i += 1) {
+    if (vscode.debug.activeDebugSession !== session) return;
+    await new Promise((resolve) => setTimeout(resolve, 50));
+  }
+  throw new Error('停止当前调试会话超时，未开始烧录');
 }
 
 /** 把 GBK 缓冲切成完整字节和末尾半个汉字。编译日志分段解码时调用。扩展宿主线程调用。 */
@@ -683,8 +690,15 @@ async function runKeilAction(action, opts) {
   const progress = opts && opts.progress;
   const cancel = opts && opts.cancel;
   const pair = resolvePair();
+  if ((action === 'flash' || action === 'buildFlashPrepare') && vscode.debug && vscode.debug.activeDebugSession) {
+    if (opts && opts.refuseActiveDebug) throw new Error('调试会话正在运行；请先停止调试再烧录');
+    await confirmDebugDisconnect();
+  }
   const waitTimeout = opts && Number(opts.timeoutMs) > 0 ? Number(opts.timeoutMs) : buildTimeoutMs(pair.root);
-  const lease = await acquireProjectOperation(pair.root, { purpose: 'zkz-keil:' + action, timeoutMs: waitTimeout });
+  const lease = await acquireProjectOperation(pair.root, {
+    purpose: 'zkz-keil:' + action, timeoutMs: waitTimeout,
+    token: opts && opts.operationToken
+  });
   const runtimeOpts = Object.assign({}, opts || {}, { operationToken: lease.token });
   try {
     if (action === 'build') return await runBuild(pair, 'build', token, emit, cancel, runtimeOpts);
