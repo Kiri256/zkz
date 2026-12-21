@@ -1,22 +1,23 @@
-# zkz 独立扩展
+# 独立扩展
 
 当前目录中的包是构建来源。版本号见各包 `package.json`。
 
 | 包 | 命令前缀 | 做什么 |
 | --- | --- | --- |
+| [`process-submodule-assistant`](process-submodule-assistant/README.md) | `processSubmodule.*` | 工艺子模块状态、开始开发、固定版本和环境检查 |
 | [`zkz-native`](zkz-native/README.md) | `zkz-native.*` | 真源 clean/smudge、编码审计、本地配置恢复、编烧树 |
 | [`zkz-code`](zkz-code/README.md) | `zkz-code.*` | 全量宏表、`#if` 折叠、clangd/ARMCC 校验、多配置 Agent 上下文 |
 | [`zkz-keil`](zkz-keil/README.md) | `zkz-keil.*` | UV4 构建与 ARMCC 子集检查、状态与诊断、J-Link 烧录、Cortex-Debug |
 
-运行时不调用本工具箱的 `scripts/`。
+`process-submodule-assistant` 是独立于 `zkz` 命名的流程助手，不依赖三个 `zkz-*` 扩展；它只复用 `extensions/shared/agent_mcp.js` 注册自己的 MCP。运行时均不调用本工具箱的 `scripts/`。
 
-完整检查流程见 [三个扩展验收指南](validation.md)，包含自动测试、所有公开命令、自动触发事件、缓存性能及编译/烧录/调试联动。
+`zkz-*` 完整检查流程见 [三扩展验收指南](validation.md)，包含自动测试、所有公开命令、自动触发事件、缓存性能及编译/烧录/调试联动；`process-submodule-assistant` 的流程测试见其包内 README。
 
 ## 互相怎么调
 
 工程根目录、Keil 布局、工程根解析、过滤器是否启用、设置读写都在 `extensions/shared/`。扩展源码用 `loadShared('模块名')` 加载，源码树和装进扩展后走同一条向上查找。打包按 `loadShared` 的名字把共享文件拷进 vsix 的 `src/shared/`，不再改写 require。`src/` 里直接 `require` shared 路径时打包失败。
 
-三个扩展启动代理 MCP 后，除了写 Cursor 的 `.cursor/mcp.json` 或 VS Code 的 `.vscode/mcp.json`，还会同步更新项目 `.codex/config.toml` 中对应的 `[mcp_servers.<名称>]`。Codex 段用 `# >>> zkz mcp <名称>` / `# <<< zkz mcp <名称>` 标记；端口变化只替换托管块，其他配置和同名手写表不覆盖，扩展停用时删除自己的托管块。新建或重开 Codex 对话即可读到最新地址，当前已建立的 Codex 会话不保证热加载。
+四个扩展启动代理 MCP 后，除了写 Cursor 的 `.cursor/mcp.json` 或 VS Code 的 `.vscode/mcp.json`，还会同步更新项目 `.codex/config.toml` 中对应的 `[mcp_servers.<名称>]`。服务名分别为 `zkz-native`、`zkz-code`、`zkz-keil`、`process-submodule-assistant`。Codex 段用 `# >>> zkz mcp <名称>` / `# <<< zkz mcp <名称>` 标记；端口变化只替换托管块，其他配置和同名手写表不覆盖，扩展停用时删除自己的托管块。新建或重开 Codex 对话即可读到最新地址，当前已建立的 Codex 会话不保证热加载。
 
 设置写在仓库 `.zkz/settings.jsonc`（顶层 `flavor`，以及 `native` / `keil` / `code` / `lists`）。文件按 JSONC 读，`//` 可以留下来切换 `flavor`。默认值在 `extensions/shared/zkz_settings.js`。工作区没有 `settings.jsonc` 时按这些默认值生成。已有文件只补缺的键、只改写入的那一项，不覆盖已有的键。旧的 `settings.json` 不读取、不改名。空字符串按未设置处理。解析失败不改写。这份文件不进 git。
 
@@ -31,7 +32,7 @@
 
 ## 内存与缓存
 
-三个扩展的共享设置模块按 `settings.jsonc` 的 mtime、ctime、大小缓存解析结果，最多保留 8 个工程；每次读取仍检查文件状态，写入、删除或解析失败时失效。返回的对象是副本，避免修改设置对象污染缓存。各扩展宿主/打包模块拥有自己的缓存，不共享跨进程内存。
+三个 `zkz-*` 扩展的共享设置模块按 `settings.jsonc` 的 mtime、ctime、大小缓存解析结果，最多保留 8 个工程；每次读取仍检查文件状态，写入、删除或解析失败时失效。返回的对象是副本，避免修改设置对象污染缓存。各扩展宿主/打包模块拥有自己的缓存，不共享跨进程内存。
 
 `zkz-code` 的宏表与折叠分析已有内存缓存。编译数据库先用内存；进程重启后读 `.zkz/run/compile-commands-cache.json`。摘要对不上或文件坏了就重新解析，并写回内存和这个文件。
 
@@ -47,6 +48,7 @@
 python .\extensions\package_zkz_code.py
 python .\extensions\package_zkz_keil.py
 python .\extensions\package_zkz_native.py
+python .\extensions\package_process_submodule_assistant.py
 ```
 
-打包按各包白名单拷 `src/`，写出 `extensions/<包>-<版本>.vsix`。新 JS/JSON 必须写进对应 `package_zkz_*.py`。用编辑器安装 `.vsix` 后 **Reload Window**。
+打包按各包白名单拷 `src/`，写出 `extensions/<包>-<版本>.vsix`。新 JS/JSON 必须写进对应 `package_*.py`。用编辑器安装 `.vsix` 后 **Reload Window**。

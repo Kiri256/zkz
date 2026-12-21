@@ -45,11 +45,11 @@ class PackageVersionTests(unittest.TestCase):
     def test_load_shared_copies_are_identical(self):
         root = Path(__file__).resolve().parent
         texts = [
-            (root / name / "src" / "load_shared.js").read_bytes()
-            for name in ("zkz-native", "zkz-code", "zkz-keil")
+            (root / name / "src" / "load_shared.js").read_bytes().replace(b"\r\n", b"\n")
+            for name in ("zkz-native", "zkz-code", "zkz-keil", "process-submodule-assistant")
         ]
-        self.assertEqual(texts[0], texts[1])
-        self.assertEqual(texts[0], texts[2])
+        for text in texts[1:]:
+            self.assertEqual(texts[0], text)
 
     def test_stage_keeps_source_and_copies_shared_closure(self):
         with tempfile.TemporaryDirectory(prefix="zkz-package-shared-") as directory:

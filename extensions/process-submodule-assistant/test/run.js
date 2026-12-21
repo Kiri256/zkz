@@ -1,0 +1,299 @@
+'use strict';
+
+const assert = require('assert');
+const fs = require('fs');
+const os = require('os');
+const path = require('path');
+const { spawnSync } = require('child_process');
+const { buildStatus } = require('../src/status');
+const { prepareDevelopment, startDevelopment, preparePin, pinVersion } = require('../src/actions');
+const { checkEnvironment } = require('../src/environment');
+const { DEFAULT_COMPONENTS, validateComponents, looksLikeToolboxRoot } = require('../src/config');
+const { MCP_TOOLS, invokeMcpTool } = require('../src/mcp');
+const { handleMcp, portCandidates, startAgentBridge } = require('../../shared/agent_mcp');
+
+/** 同步执行 Git 命令，测试失败时直接展示命令和错误输出。 */
+function git(cwd, args) {
+  const result = spawnSync('git', ['-C', cwd, '-c', 'core.autocrlf=false'].concat(args), { cwd, encoding: 'utf8', windowsHide: true });
+  if (result.status !== 0) throw new Error('git ' + args.join(' ') + ' 失败\n' + result.stderr);
+  return result.stdout.trim();
+}
+
+/** 在工作目录提交文件，返回新提交号。 */
+function commitFile(cwd, name, text, message) {
+  fs.writeFileSync(path.join(cwd, name), text, 'utf8');
+  git(cwd, ['add', name]);
+  git(cwd, ['commit', '-m', message]);
+  return git(cwd, ['rev-parse', 'HEAD']);
+}
+
+/** 建立远端裸仓、工艺开发仓、产品仓和初始 gitlink，返回测试路径与提交号。 */
+function createFixture(root) {
+  const origin = path.join(root, 'screw-origin.git');
+  const dev = path.join(root, 'screw-dev');
+  const product = path.join(root, 'product');
+  git(root, ['init', '--bare', origin]);
+  git(root, ['init', '-b', 'screw', dev]);
+  git(dev, ['config', 'user.name', 'Test User']);
+  git(dev, ['config', 'user.email', 'test@example.com']);
+  git(dev, ['config', 'core.autocrlf', 'false']);
+  const first = commitFile(dev, 'screw.c', 'v1\n', 'initial screw');
+  git(dev, ['remote', 'add', 'origin', origin]);
+  git(dev, ['push', '-u', 'origin', 'screw']);
+  git(dev, ['tag', 'screw-v1.0.0', first]);
+  git(dev, ['push', 'origin', 'screw-v1.0.0']);
+
+  const submodule = path.join(product, 'process_screw');
+  fs.mkdirSync(product, { recursive: true });
+  git(root, ['clone', '--branch', 'screw', origin, submodule]);
+  git(submodule, ['config', 'user.name', 'Test User']);
+  git(submodule, ['config', 'user.email', 'test@example.com']);
+  git(submodule, ['config', 'core.autocrlf', 'false']);
+  git(product, ['init', '-b', 'main']);
+  git(product, ['config', 'user.name', 'Product User']);
+  git(product, ['config', 'user.email', 'product@example.com']);
+  fs.writeFileSync(path.join(product, '.process-submodules.json'), JSON.stringify({
+    components: [{ name: 'screw', path: 'process_screw', branchPrefix: 'screw', tagPrefix: 'screw-v' }]
+  }, null, 2) + '\n', 'utf8');
+  git(product, ['add', '.process-submodules.json']);
+  git(product, ['add', 'process_screw']);
+  git(product, ['commit', '-m', 'add screw gitlink']);
+  return { origin, dev, product, submodule, first };
+}
+
+/** 在独立开发克隆上提交并推送新版本，返回新提交号而不改动已检出的子模块。 */
+function publishSecondVersion(fixture, root) {
+  const work = path.join(root, 'publisher');
+  git(root, ['clone', '--branch', 'screw', fixture.origin, work]);
+  git(work, ['config', 'user.name', 'Release User']);
+  git(work, ['config', 'user.email', 'release@example.com']);
+  git(work, ['config', 'core.autocrlf', 'false']);
+  const second = commitFile(work, 'screw.c', 'v2\n', 'second screw');
+  git(work, ['tag', '-a', 'screw-v2.0.0', '-m', 'screw v2']);
+  git(work, ['push', 'origin', 'screw']);
+  git(work, ['push', 'origin', 'screw-v2.0.0']);
+  return second;
+}
+
+/** 通过共享 JSON-RPC 处理器调用一个 MCP 工具，校验成功后返回解析后的 JSON。 */
+async function callMcpTool(name, args, repoRoot) {
+  const response = await handleMcp({
+    jsonrpc: '2.0', id: 7, method: 'tools/call', params: { name, arguments: args || {} }
+  }, MCP_TOOLS, (tool, input) => invokeMcpTool(tool, input, repoRoot), 'process-submodule-assistant');
+  assert.strictEqual(response.status, 200);
+  assert.strictEqual(response.body.result.isError, false, response.body.result.content[0].text);
+  return JSON.parse(response.body.result.content[0].text);
+}
+
+/** 运行本扩展的端到端测试，结束时清理临时仓库并返回进程退出码。 */
+async function run() {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'process-submodule-assistant-'));
+  try {
+    const manifest = JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'package.json'), 'utf8'));
+    const extensionSource = fs.readFileSync(path.join(__dirname, '..', 'src', 'extension.js'), 'utf8');
+    assert.strictEqual(manifest.name.startsWith('zkz-'), false);
+    assert.deepStrictEqual(portCandidates('process-submodule-assistant', ''), [48600]);
+    assert.strictEqual(looksLikeToolboxRoot(path.resolve(__dirname, '..', '..', '..')), true);
+    for (const entry of manifest.contributes.commands) {
+      assert(extensionSource.includes("registerCommand('" + entry.command + "'"), '未注册命令 ' + entry.command);
+    }
+    assert(extensionSource.includes("loadShared('agent_mcp')"), '未注册 MCP 服务');
+
+    const fixture = createFixture(root);
+    let status = await buildStatus(fixture.product);
+    const screw = status.components.find((item) => item.name === 'screw');
+    assert.strictEqual(DEFAULT_COMPONENTS.length, 3);
+    assert.strictEqual(status.components.length, 1);
+    assert.strictEqual(status.mappingSource, 'product');
+    assert.strictEqual(screw.initialized, true);
+    assert.strictEqual(screw.gitlink.committed, fixture.first);
+    assert.strictEqual(screw.relation.expectedMatches, true);
+    assert.strictEqual(screw.repository.branch.name, 'screw');
+    assert.strictEqual(screw.repository.branch.matchesPrefix, true);
+    assert.deepStrictEqual(screw.repository.tags.matchingAtHead, ['screw-v1.0.0']);
+
+    let report = await checkEnvironment(fixture.product, status);
+    assert.deepStrictEqual(report.counts, { error: 0, warning: 0, info: 0 });
+    const init = await handleMcp({
+      jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-11-25' }
+    }, MCP_TOOLS, (tool, input) => invokeMcpTool(tool, input, fixture.product), 'process-submodule-assistant');
+    assert.strictEqual(init.body.result.serverInfo.name, 'process-submodule-assistant');
+    const listed = await handleMcp({ jsonrpc: '2.0', id: 2, method: 'tools/list', params: {} }, MCP_TOOLS, () => '');
+    assert.deepStrictEqual(listed.body.result.tools.map((tool) => tool.name), [
+      'process_submodule_status', 'process_submodule_check',
+      'process_submodule_start_development', 'process_submodule_pin_version'
+    ]);
+    const mcpStatus = await callMcpTool('process_submodule_status', {}, fixture.product);
+    assert.strictEqual(mcpStatus.components[0].gitlink.committed, fixture.first);
+    const mcpCheck = await callMcpTool('process_submodule_check', {}, fixture.product);
+    assert.strictEqual(mcpCheck.ok, true);
+    const bridgeContext = {
+      workspaceState: { get: () => undefined, update: async () => undefined },
+      subscriptions: []
+    };
+    const bridge = await startAgentBridge({
+      cursor: true,
+      workspace: { workspaceFolders: [{ uri: { fsPath: fixture.product } }] }
+    }, bridgeContext, {
+      name: 'process-submodule-assistant',
+      roots: [fixture.product],
+      tools: MCP_TOOLS,
+      invoke: (tool, input) => invokeMcpTool(tool, input, fixture.product)
+    });
+    assert(bridge && bridge.url.startsWith('http://127.0.0.1:'));
+    assert(bridgeContext.subscriptions.length > 0);
+    const cursorConfig = JSON.parse(fs.readFileSync(path.join(fixture.product, '.cursor', 'mcp.json'), 'utf8'));
+    assert.strictEqual(cursorConfig.mcpServers['process-submodule-assistant'].url, bridge.url);
+    const codexConfig = fs.readFileSync(path.join(fixture.product, '.codex', 'config.toml'), 'utf8');
+    assert(codexConfig.includes('[mcp_servers.process-submodule-assistant]'));
+    assert(codexConfig.includes(JSON.stringify(bridge.url)));
+    for (const disposable of bridgeContext.subscriptions) disposable.dispose();
+    const cliResult = spawnSync(process.execPath, [path.join(__dirname, '..', 'src', 'cli.js'), 'status', '--repo', fixture.product, '--json'], {
+      encoding: 'utf8', windowsHide: true
+    });
+    assert.strictEqual(cliResult.status, 0, cliResult.stderr);
+    assert.strictEqual(JSON.parse(cliResult.stdout).components[0].gitlink.committed, fixture.first);
+
+    fs.appendFileSync(path.join(fixture.submodule, 'screw.c'), 'dirty\n');
+    status = await buildStatus(fixture.product);
+    report = await checkEnvironment(fixture.product, status);
+    assert.strictEqual(status.components[0].repository.changes.tracked, 1);
+    assert(report.issues.some((item) => item.component === 'screw' && item.code === 'dirty'));
+    fs.writeFileSync(path.join(fixture.submodule, 'screw.c'), 'v1\n', 'utf8');
+
+    const prepared = await prepareDevelopment(fixture.product, 'screw');
+    assert(prepared.bases.some((item) => item.type === 'branch' && item.name === 'screw'));
+    assert(prepared.bases.some((item) => item.type === 'tag' && item.name === 'screw-v1.0.0'));
+    fs.appendFileSync(path.join(fixture.submodule, 'screw.c'), 'changed after prepare\n');
+    await assert.rejects(() => startDevelopment({
+      repoRoot: fixture.product,
+      componentName: 'screw',
+      prepared,
+      baseRef: 'refs/remotes/origin/screw',
+      branchName: 'screw-feature-a'
+    }), /工作区不干净/);
+    assert.strictEqual(spawnSync('git', ['-C', fixture.submodule, 'show-ref', '--verify', '--quiet', 'refs/heads/screw-feature-a']).status, 1);
+    fs.writeFileSync(path.join(fixture.submodule, 'screw.c'), 'v1\n', 'utf8');
+    const started = await startDevelopment({
+      repoRoot: fixture.product,
+      componentName: 'screw',
+      prepared,
+      baseRef: 'refs/remotes/origin/screw',
+      branchName: 'screw-feature-a'
+    });
+    assert.strictEqual(started.branch, 'screw-feature-a');
+    assert.strictEqual(started.pushed, false);
+    assert.strictEqual(git(fixture.submodule, ['symbolic-ref', '--short', 'HEAD']), 'screw-feature-a');
+    assert.strictEqual(spawnSync('git', ['-C', fixture.origin, 'show-ref', '--verify', '--quiet', 'refs/heads/screw-feature-a']).status, 1);
+    let featureStatus = await buildStatus(fixture.product);
+    assert.strictEqual(featureStatus.components[0].repository.upstream, null);
+    assert.strictEqual(featureStatus.components[0].repository.unpushed, 0);
+    git(fixture.submodule, ['commit', '--allow-empty', '-m', 'feature work']);
+    featureStatus = await buildStatus(fixture.product);
+    assert.strictEqual(featureStatus.components[0].repository.unpushed, 1);
+    report = await checkEnvironment(fixture.product, featureStatus);
+    assert(report.issues.some((item) => item.component === 'screw' && item.code === 'unpushed'));
+
+    const second = publishSecondVersion(fixture, root);
+    const preparedPin = await preparePin(fixture.product, 'screw');
+    fs.appendFileSync(path.join(fixture.submodule, 'screw.c'), 'changed after pin prepare\n');
+    await assert.rejects(() => pinVersion({
+      repoRoot: fixture.product,
+      componentName: 'screw',
+      prepared: preparedPin,
+      target: { type: 'tag', value: 'screw-v2.0.0' }
+    }), /工作区不干净/);
+    fs.writeFileSync(path.join(fixture.submodule, 'screw.c'), 'v1\n', 'utf8');
+    git(fixture.origin, ['tag', '-d', 'screw-v2.0.0']);
+    await assert.rejects(() => pinVersion({
+      repoRoot: fixture.product,
+      componentName: 'screw',
+      prepared: preparedPin,
+      target: { type: 'tag', value: 'screw-v2.0.0' }
+    }), /不在 origin/);
+    git(path.join(root, 'publisher'), ['push', 'origin', 'screw-v2.0.0']);
+    const pinned = await pinVersion({
+      repoRoot: fixture.product,
+      componentName: 'screw',
+      target: { type: 'tag', value: 'screw-v2.0.0' }
+    });
+    assert.strictEqual(pinned.commit, second);
+    assert.strictEqual(pinned.tag, 'screw-v2.0.0');
+    assert.strictEqual(pinned.stagedGitlink, second);
+    assert.strictEqual(pinned.committed, false);
+    assert.strictEqual(git(fixture.submodule, ['rev-parse', 'HEAD']), second);
+    assert.strictEqual(spawnSync('git', ['-C', fixture.submodule, 'symbolic-ref', '--quiet', 'HEAD']).status, 1);
+    assert.strictEqual(git(fixture.product, ['rev-parse', 'HEAD:process_screw']), fixture.first);
+    assert.strictEqual(git(fixture.product, ['ls-files', '--stage', '--', 'process_screw']).split(/\s+/)[1], second);
+
+    status = await buildStatus(fixture.product);
+    const pinnedStatus = status.components.find((item) => item.name === 'screw');
+    assert.strictEqual(pinnedStatus.relation.pendingPin, true);
+    assert.strictEqual(pinnedStatus.relation.stagedMatches, true);
+    assert.strictEqual(pinnedStatus.relation.expectedMatches, true);
+    assert.deepStrictEqual(pinnedStatus.repository.tags.matchingAtHead, ['screw-v2.0.0']);
+    report = await checkEnvironment(fixture.product, status);
+    assert(report.issues.some((item) => item.component === 'screw' && item.code === 'pending-pin'));
+    assert.strictEqual(report.counts.error, 0);
+
+    const pinnedByCommit = await pinVersion({
+      repoRoot: fixture.product,
+      componentName: 'screw',
+      target: { type: 'commit', value: second }
+    });
+    assert.strictEqual(pinnedByCommit.commit, second);
+
+    git(fixture.submodule, ['commit', '--allow-empty', '-m', 'local only']);
+    const localOnly = git(fixture.submodule, ['rev-parse', 'HEAD']);
+    await assert.rejects(() => pinVersion({
+      repoRoot: fixture.product,
+      componentName: 'screw',
+      target: { type: 'commit', value: localOnly }
+    }), /不在已获取的 origin/);
+
+    const uninitialized = path.join(root, 'uninitialized-product');
+    fs.mkdirSync(uninitialized, { recursive: true });
+    git(uninitialized, ['init', '-b', 'main']);
+    git(uninitialized, ['config', 'user.name', 'Product User']);
+    git(uninitialized, ['config', 'user.email', 'product@example.com']);
+    fs.writeFileSync(path.join(uninitialized, '.process-submodules.json'), JSON.stringify({
+      components: [{ name: 'weld', path: 'process_weld', branchPrefix: 'weld', tagPrefix: 'weld-v' }]
+    }), 'utf8');
+    git(uninitialized, ['add', '.process-submodules.json']);
+    git(uninitialized, ['commit', '-m', 'configure weld']);
+    fs.mkdirSync(path.join(uninitialized, 'process_weld'));
+    git(uninitialized, ['update-index', '--add', '--cacheinfo', '160000,' + fixture.first + ',process_weld']);
+    git(uninitialized, ['commit', '-m', 'add uninitialized weld gitlink']);
+    const uninitializedStatus = await buildStatus(uninitialized);
+    assert.strictEqual(uninitializedStatus.components[0].initialized, false);
+    assert.strictEqual(uninitializedStatus.components[0].repository, null);
+    const uninitializedReport = await checkEnvironment(uninitialized, uninitializedStatus);
+    assert(uninitializedReport.issues.some((item) => item.component === 'weld' && item.code === 'missing-submodule'));
+
+    const mcpRoot = path.join(root, 'mcp-case');
+    fs.mkdirSync(mcpRoot);
+    const mcpFixture = createFixture(mcpRoot);
+    const mcpStart = await callMcpTool('process_submodule_start_development', {
+      component: 'screw', base: 'origin/screw', branch: 'screw-mcp-branch'
+    }, mcpFixture.product);
+    assert.strictEqual(mcpStart.branch, 'screw-mcp-branch');
+    assert.strictEqual(mcpStart.pushed, false);
+    const mcpSecond = publishSecondVersion(mcpFixture, mcpRoot);
+    const mcpPin = await callMcpTool('process_submodule_pin_version', {
+      component: 'screw', targetType: 'tag', target: 'screw-v2.0.0'
+    }, mcpFixture.product);
+    assert.strictEqual(mcpPin.commit, mcpSecond);
+    assert.strictEqual(mcpPin.stagedGitlink, mcpSecond);
+
+    assert.throws(() => validateComponents([{ name: 'screw', path: 'process_screw', branchPrefix: 'screw', tagPrefix: 'screw-v', commit: 'abc' }]), /不允许记录 commit/);
+    console.log('process-submodule-assistant tests passed');
+    return 0;
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  }
+}
+
+run().then((code) => { process.exitCode = code; }).catch((error) => {
+  console.error(error && error.stack ? error.stack : String(error));
+  process.exitCode = 1;
+});

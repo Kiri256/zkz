@@ -1,6 +1,6 @@
 'use strict';
 
-// 三份 src/load_shared.js 内容相同。靠本文件所在目录定位，不能放进 shared 再引用。
+// 各扩展的 src/load_shared.js 内容相同。靠本文件所在目录定位，不能放进 shared 再引用。
 
 const fs = require('fs');
 const path = require('path');

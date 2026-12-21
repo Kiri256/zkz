@@ -23,8 +23,8 @@ function knownTool(tools, name) {
   return false;
 }
 
-// 处理一条 MCP JSON-RPC。tools 是本服务的工具。invoke 执行并返回文本。通知返回 202。扩展宿主调用。
-async function handleMcp(msg, tools, invoke) {
+// 处理一条 MCP JSON-RPC。tools 是本服务的工具。invoke 执行并返回文本。serverName 用于表明扩展身份。通知返回 202。扩展宿主调用。
+async function handleMcp(msg, tools, invoke, serverName) {
   if (!msg || msg.jsonrpc !== '2.0' || !msg.method) {
     return { status: 400, body: rpcError(null, -32600, 'invalid request') };
   }
@@ -36,7 +36,7 @@ async function handleMcp(msg, tools, invoke) {
       body: rpcResult(msg.id, {
         protocolVersion: ver,
         capabilities: { tools: { listChanged: false } },
-        serverInfo: { name: 'zkz', version: '0.0.41' }
+        serverInfo: { name: serverName || 'zkz', version: '0.0.41' }
       })
     };
   }
@@ -110,7 +110,8 @@ function sendJson(res, status, body, sessionId) {
 const MCP_PORT = {
   'zkz-native': 47100,
   'zkz-keil': 47642,
-  'zkz-code': 48100
+  'zkz-code': 48100,
+  'process-submodule-assistant': 48600
 };
 const MCP_SPAN = 32;
 
@@ -148,7 +149,7 @@ function portCandidates(name, seed) {
 }
 
 // 在 127.0.0.1 上听端口。第一个端口会短等，给同一窗口重载让端口；仍被占就换下一个。返回 url 和 server。扩展宿主调用。
-function startAgentMcp(tools, invoke, ports) {
+function startAgentMcp(tools, invoke, ports, serverName) {
   const sessionId = crypto.randomBytes(12).toString('hex');
   const server = http.createServer((req, res) => {
     if (req.method === 'DELETE') {
@@ -170,7 +171,7 @@ function startAgentMcp(tools, invoke, ports) {
         sendJson(res, 400, rpcError(null, -32600, 'invalid request'), sessionId);
         return null;
       }
-      return handleMcp(msg, tools, invoke).then((out) => sendJson(res, out.status, out.body, sessionId));
+      return handleMcp(msg, tools, invoke, serverName).then((out) => sendJson(res, out.status, out.body, sessionId));
     }).catch((e) => {
       sendJson(res, 400, rpcError(null, -32700, String(e && e.message ? e.message : e)), sessionId);
     });
@@ -423,12 +424,14 @@ function startAgentBridge(vscode, context, spec) {
   const name = spec && spec.name;
   const tools = (spec && spec.tools) || [];
   const invoke = spec && spec.invoke;
-  const roots = workspaceProjectRoots(vscode);
+  const roots = spec && Array.isArray(spec.roots)
+    ? spec.roots.map((root) => String(root || '').trim()).filter(Boolean).map((root) => path.resolve(root))
+    : workspaceProjectRoots(vscode);
   const target = mcpTarget(vscode);
   const ports = portCandidates(name, workspaceSeed(vscode));
   if (!name || typeof invoke !== 'function' || !ports.length) return Promise.resolve();
   if (!roots.length) return Promise.resolve();
-  const pending = startAgentMcp(tools, invoke, ports).then(async (session) => {
+  const pending = startAgentMcp(tools, invoke, ports, name).then(async (session) => {
     const disposers = [];
     const written = [];
     const codexWritten = [];
