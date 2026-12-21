@@ -34,7 +34,11 @@ function resolveBranchScenarios(inputScenarios, presetScenarios, includeCurrent)
 function macroValue(value) {
   if (typeof value === 'boolean') return value ? '1' : '0';
   if (typeof value === 'number' && Number.isFinite(value)) return String(value);
-  if (typeof value === 'string') return value.trim();
+  if (typeof value === 'string') {
+    const text = value.trim();
+    if (/[\r\n]|\\\s*$/.test(text)) throw new Error('宏覆盖值不能包含换行或行尾续行符');
+    return text;
+  }
   throw new Error('宏覆盖值必须是字符串、数字或布尔值');
 }
 

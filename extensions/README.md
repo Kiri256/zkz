@@ -5,8 +5,8 @@
 | 包 | 命令前缀 | 做什么 |
 | --- | --- | --- |
 | [`zkz-native`](zkz-native/README.md) | `zkz-native.*` | 真源 clean/smudge、编码审计、本地配置恢复、编烧树 |
-| [`zkz-code`](zkz-code/README.md) | `zkz-code.*` | 全量宏表、`#if` 折叠、clangd、多配置 Agent 上下文与校验 |
-| [`zkz-keil`](zkz-keil/README.md) | `zkz-keil.*` | UV4 队列构建、状态与增量诊断、J-Link 安全烧录、Cortex-Debug 准备 |
+| [`zkz-code`](zkz-code/README.md) | `zkz-code.*` | 全量宏表、`#if` 折叠、clangd/ARMCC 校验、多配置 Agent 上下文 |
+| [`zkz-keil`](zkz-keil/README.md) | `zkz-keil.*` | UV4 构建与 ARMCC 子集检查、状态与诊断、J-Link 烧录、Cortex-Debug |
 
 运行时不调用本工具箱的 `scripts/`。
 
@@ -21,6 +21,8 @@
 设置写在仓库 `.zkz/settings.jsonc`（顶层 `flavor`，以及 `native` / `keil` / `code` / `lists`）。文件按 JSONC 读，`//` 可以留下来切换 `flavor`。默认值在 `extensions/shared/zkz_settings.js`。工作区没有 `settings.jsonc` 时按这些默认值生成。已有文件只补缺的键、只改写入的那一项，不覆盖已有的键。旧的 `settings.json` 不读取、不改名。空字符串按未设置处理。解析失败不改写。这份文件不进 git。
 
 - `zkz-keil` 编烧前：过滤器已启用则调用 `zkz-native.syncKeilTree`，命令不在就失败；未启用则编真源
+- `zkz-code` 的 ARMCC 校验通过 `zkz-keil.agentArmccCheck` 执行；`zkz-keil` 的版本宏编译计划通过 `zkz-code.agentArmccPlan` 生成，两侧都只走公共命令
+- `zkz-keil` 判断删除路径是否影响当前构建时调用 `zkz-code.agentTargetInputs` 读取 Target 源文件和 include 目录；命令不可用时保守地继续要求构建
 - `zkz-keil` 调试：按布局把 `output.axf` 拷到 `.zkz/output.axf`；gdb map 在过滤器启用时用 `substitute-path` 把编烧树指回真源
 - `zkz-code` 自己监视 `HEAD`，刷新宏和 `compile_commands`
 - 换分支后 `zkz-code` 自己刷宏徽章和 `compile_commands`。顶层 `flavor` 或当前机型的 target 变了也重写 `compile_commands`

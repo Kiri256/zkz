@@ -31,10 +31,17 @@ const KEIL_TOOLS = [
   },
   {
     name: 'zkz_build',
-    description: '按当前机型增量编译，返回 JSON：成败、当前输入是否变化、结构化诊断、新增/原有/消失项、产物和下次建议。background=true 时立即返回 jobId。输入和产物未变化时直接复用上次成功结果并返回 skipped=up-to-date；force=true 可强制调用 Keil。不烧录。',
+    description: '按当前机型增量编译，返回 JSON：成败、当前输入是否变化、结构化诊断、新增/原有/消失项、产物和下次建议。传 files 或 overrides 时改用真实 ARMCC 编译单文件或子集，overrides 只在系统临时预包含头中覆盖 yt_version.h，不生成固件、不改构建状态。background=true 时立即返回 jobId。输入和产物未变化时直接复用上次成功结果并返回 skipped=up-to-date；force=true 可强制调用 Keil。不烧录。',
     inputSchema: { type: 'object', properties: {
       timeoutMs: { type: 'integer', minimum: 1000, maximum: 3600000 },
       force: { type: 'boolean', description: '源码、配置和产物未变化时仍实际调用 Keil 编译' },
+      file: { type: 'string', description: '用真实 ARMCC 直编单个 C 源文件；相对路径按 Keil 工程目录解析' },
+      files: { type: 'array', items: { type: 'string' }, description: '用真实 ARMCC 直编的 C 源文件；相对路径按 Keil 工程目录解析，省略时覆盖该 Target 全部 C 源文件' },
+      overrides: {
+        type: 'object', description: '只在本次 ARMCC 编译的临时预包含头中覆盖 yt_version.h 首个定义；不改磁盘版本头',
+        additionalProperties: { oneOf: [{ type: 'string' }, { type: 'number' }, { type: 'boolean' }] }
+      },
+      allowPreincludeRisk: { type: 'boolean', description: '版本头内部条件依赖提前预包含时尚不可知的普通宏时，明确允许继续；默认拒绝并返回 preinclude-risk' },
       background: { type: 'boolean', description: 'true 时立即返回 jobId，用 zkz_job_status 查询进度和结果' }
     } }
   },
@@ -93,10 +100,13 @@ async function keilStatusText(args) {
   const lock = loadShared('project_operation').readOperation(pair.root);
   const busy = operationBusy(pair.root);
   const pre = buildState.buildPreflight(pair.root, layout, nativeOn);
+  const removalScope = pre.inputChanges.some((item) => item && item.change === 'removed')
+    ? await targetInputScope(layout) : null;
+  const classified = buildState.classifyBuildChanges(pre, removalScope);
   let saved = pre.state;
   if (saved && saved.status === 'running' && !busy) saved = Object.assign({}, saved, { status: 'interrupted' });
   const flashInfo = {
-    fresh: pre.fresh, reasons: pre.reasons.slice(), rangeValid: null,
+    fresh: !classified.required, reasons: classified.reasons.slice(), rangeValid: null,
     debuggerActive: null, debuggerKnown: false, error: null
   };
   if (includeFlash && pre.artifacts.hex.exists) {
@@ -135,15 +145,16 @@ async function keilStatusText(args) {
     busy: busy, operation: busy ? {
       purpose: lock.owner.purpose || '', pid: lock.owner.pid || null, startedAt: lock.owner.startedAt || ''
     } : null,
-    needsBuild: !pre.fresh || !pre.artifacts.hex.exists,
+    needsBuild: classified.required,
     input: { digest: pre.currentInput.digest, fileCount: pre.currentInput.fileCount, overflow: pre.currentInput.overflow,
-      changesSinceBuild: pre.inputChanges, inputChangesTruncated: pre.inputChangesTruncated },
+      changesSinceBuild: pre.inputChanges, inputChangesTruncated: pre.inputChangesTruncated,
+      ignoredRemovedCount: classified.irrelevantRemoved.length },
     lastBuild: lastBuild,
     artifacts: pre.artifacts,
     flash: Object.assign(flashInfo, {
       checked: includeFlash,
       ready: includeFlash
-        ? (pre.fresh && flashInfo.rangeValid === true && flashInfo.debuggerKnown === true && flashInfo.debuggerActive === false)
+        ? (!classified.required && flashInfo.rangeValid === true && flashInfo.debuggerKnown === true && flashInfo.debuggerActive === false)
         : null
     })
   });
@@ -178,6 +189,15 @@ async function runAgentBuildResult(action, args, onProgress, control) {
   };
   reportProgress({ phase: 'checking', action: action });
   if (control) control.throwIfCancelled();
+  const armccRequested = action === 'build' && args
+    && (inputHasFiles(args.files) || inputHasFiles(args.file) || inputHasOverrides(args.overrides));
+  if (armccRequested) {
+    reportProgress({ phase: 'armcc-checking', files: Array.isArray(args.files) ? args.files.length : (args.file || args.files ? 1 : null) });
+    const result = await require('./armcc_check').runArmccCheck(resolvePair().root, args, { control: control });
+    if (control) control.throwIfCancelled();
+    reportProgress({ phase: 'complete', state: result.state });
+    return result;
+  }
   const lines = [];
   let code = null;
   let failure = null;
@@ -187,7 +207,13 @@ async function runAgentBuildResult(action, args, onProgress, control) {
   const initialNative = loadShared('native_installed').isNativeInstalled(initialPair.root);
   const initialState = require('./build_state');
   const pre = initialState.buildPreflight(initialPair.root, initialLayout, initialNative);
-  const skipReason = initialState.reuseBuildReason(action, args, pre, operationBusy(initialPair.root));
+  const busy = operationBusy(initialPair.root);
+  const removalScope = !busy && action === 'build' && pre.inputChanges.some((item) => item && item.change === 'removed')
+    ? await targetInputScope(initialLayout) : null;
+  const checkedPre = removalScope
+    ? initialState.buildPreflight(initialPair.root, initialLayout, initialNative) : pre;
+  const skipReason = checkedPre.currentInput.digest !== pre.currentInput.digest ? ''
+    : initialState.reuseBuildReason(action, args, pre, busy, removalScope);
   if (skipReason) {
     reportProgress({ phase: 'checking', fastPath: true, skipped: skipReason });
     const saved = pre.state;
@@ -262,6 +288,16 @@ async function runAgentBuildResult(action, args, onProgress, control) {
   };
 }
 
+/** 判断构建参数是否显式请求真实 ARMCC 单文件或子集检查。 */
+function inputHasFiles(value) {
+  return typeof value === 'string' ? !!value : Array.isArray(value) && value.length > 0;
+}
+
+/** 判断构建参数是否带有非空 yt_version 宏覆盖。 */
+function inputHasOverrides(value) {
+  return !!(value && typeof value === 'object' && !Array.isArray(value) && Object.keys(value).length);
+}
+
 /** 烧录并返回 JSON；旧产物拒绝和烧录失败都作为结果返回。 */
 async function runAgentFlash(args) {
   const lines = [];
@@ -301,6 +337,18 @@ function median(values) {
   return list.length % 2 ? list[mid] : (list[mid - 1] + list[mid]) / 2;
 }
 
+/** 读取 zkz-code 的当前 Target 输入范围；扩展不可用返回 null，调用方保守地把删除视为相关。 */
+async function targetInputScope(layout) {
+  try {
+    const value = objectValue(await vscode.commands.executeCommand('zkz-code.agentTargetInputs', {
+      flavor: layout.flavor, target: layout.defaultTarget
+    }));
+    return value && value.available !== false && value.root && Array.isArray(value.files) ? value : null;
+  } catch (_) {
+    return null;
+  }
+}
+
 /** 估算构建所需翻译单元、耗时和置信度，返回构建计划 JSON。扩展宿主调用。 */
 async function buildPlanTool(args) {
   const pair = resolvePair();
@@ -311,8 +359,14 @@ async function buildPlanTool(args) {
   const pre = state.buildPreflight(root, layout, nativeOn);
   const busy = operationBusy(root);
   const changes = Array.isArray(pre.inputChanges) ? pre.inputChanges : [];
+  // 已删除路径不再属于当前 Target 的输入，只留计数和少量样本，避免目录清理淹没有效变化。
+  const removalScope = changes.some((item) => item && item.change === 'removed')
+    ? await targetInputScope(layout) : null;
+  const classified = state.classifyBuildChanges(pre, removalScope);
+  const activeChanges = classified.activeChanges;
+  const removedChanges = classified.removedChanges;
   const groups = { sources: [], headers: [], configs: [], other: [] };
-  for (const item of changes) {
+  for (const item of activeChanges) {
     const rel = String(item && item.file || '').replace(/\\/g, '/');
     if (!rel) continue;
     const entry = { file: rel, change: item.change || '' };
@@ -357,8 +411,8 @@ async function buildPlanTool(args) {
       modules.add(parts[0] + '/' + parts[1]);
     } else if (parts[0]) modules.add(parts[0]);
   }
-  const required = !pre.fresh || !pre.artifacts.hex.exists;
-  const reasons = pre.reasons.slice();
+  const required = classified.required;
+  const reasons = classified.reasons.slice();
   if (groups.sources.length) reasons.push('source-changed');
   if (groups.headers.length) reasons.push('header-changed');
   if (groups.configs.length) reasons.push('config-changed');
@@ -380,7 +434,7 @@ async function buildPlanTool(args) {
     confidence = 'high';
     basis = 'up-to-date';
   } else if (perUnit.length) {
-    const units = Math.max(1, affected.size || changes.length);
+    const units = Math.max(1, affected.size || activeChanges.length + classified.relevantRemoved.length);
     const scaled = perUnit.map((item) => Math.min(600000, Math.max(1000, item * units)));
     estimatedMs = Math.round(median(scaled));
     minMs = Math.round(Math.min.apply(null, scaled));
@@ -407,12 +461,21 @@ async function buildPlanTool(args) {
     canFastSkip: !required,
     reasons: Array.from(new Set(reasons)),
     changes: {
-      total: changes.length,
+      total: activeChanges.length + classified.relevantRemoved.length,
+      examined: changes.length,
       truncated: !!pre.inputChangesTruncated,
       sources: groups.sources,
       headers: groups.headers,
       configs: groups.configs,
       other: groups.other,
+      removed: {
+        count: removedChanges.length,
+        relevantCount: classified.relevantRemoved.length,
+        ignoredCount: classified.irrelevantRemoved.length,
+        files: classified.relevantRemoved.concat(classified.irrelevantRemoved).slice(0, 8)
+          .map((item) => String(item.file || '').replace(/\\/g, '/')).filter(Boolean),
+        truncated: !!(classified.truncated || removedChanges.length > 8)
+      },
       headersScanned: Math.min(groups.headers.length, maxHeaders),
       headersOmitted: Math.max(0, groups.headers.length - maxHeaders)
     },
@@ -500,6 +563,9 @@ function activate(context) {
   }));
   context.subscriptions.push(vscode.commands.registerCommand('zkz-keil.agentDiagnostics', () => {
     return agentBuildDiagnostics();
+  }));
+  context.subscriptions.push(vscode.commands.registerCommand('zkz-keil.agentArmccCheck', (args) => {
+    return require('./armcc_check').runArmccCheck(resolvePair().root, args || {});
   }));
   require('./keil').activate(context);
   require('./keil_tasks').activate(context);

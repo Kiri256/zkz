@@ -364,6 +364,19 @@ function parseBuildDiagnostics(text, projectDir) {
   }
   for (let i = 0; i < lines.length; i++) {
     if (used.has(i)) continue;
+    const m = lines[i].match(/^"?(.+?)"?,?\s+line\s+(\d+):\s*(fatal error|error|warning)\s*:\s*(?:((?:#[A-Za-z0-9_.-]+|[A-Z]+[-_]?\d+[A-Z]?))\s*:\s*)?(.*)$/i);
+    if (!m) continue;
+    const rawFile = m[1].trim();
+    if (!rawFile) continue;
+    used.add(i);
+    add({
+      file: path.isAbsolute(rawFile) ? path.normalize(rawFile) : path.resolve(projectDir || '.', rawFile),
+      line: Number(m[2]), severity: /^fatal/i.test(m[3]) ? 'error' : m[3].toLowerCase(),
+      fatal: /^fatal/i.test(m[3]), code: m[4] || null, message: (m[5] || '').trim()
+    });
+  }
+  for (let i = 0; i < lines.length; i++) {
+    if (used.has(i)) continue;
     const m = lines[i].match(/^(?:(.+?):\s*)?(fatal error|error|warning):\s*(?:([A-Za-z]+\d+[A-Za-z]?)\s*:\s*)?(.*)$/i);
     if (!m) continue;
     const rawFile = String(m[1] || '').trim().replace(/^[ "']+|[ "']+$/g, '');
@@ -597,6 +610,20 @@ async function performFlash(pair, token, emit, progress, confirmDebug, allowStal
   if (!fs.existsSync(hexPath)) throw new Error('还没有 hex，请先编译：' + hexPath);
   const tool = getJLinkFlashTool(pair.root, layout.flavor);
   const preflight = flashPreflight(pair.root, layout, tool);
+  if (!preflight.fresh) {
+    let scope = null;
+    try {
+      const value = await vscode.commands.executeCommand('zkz-code.agentTargetInputs', {
+        flavor: layout.flavor, target: layout.defaultTarget
+      });
+      if (value && value.available !== false && value.root && Array.isArray(value.files)) scope = value;
+    } catch (_) { /* 缺少 zkz-code 时保留保守的旧产物判断 */ }
+    const decision = buildState.classifyBuildChanges(preflight, scope);
+    if (!decision.required) {
+      preflight.fresh = true;
+      preflight.reasons = decision.reasons;
+    }
+  }
   if (!preflight.fresh && !allowStale) {
     throw new Error('HEX 不是当前源码和配置对应的成功构建产物，已拒绝烧录：' + preflight.reasons.join(', ') +
       '。请先编译；确实要烧录旧产物时显式允许 allowStale。');

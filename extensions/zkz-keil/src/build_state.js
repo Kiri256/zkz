@@ -9,6 +9,20 @@ const INPUT_EXT_RE = /\.(?:c|h|cc|cpp|cxx|hpp|hh|hxx|inc|s|asm|a|lib|sct|scf|icf
 const SKIP_DIR_RE = /^(?:\.git|\.zkz|\.cache|node_modules)$/i;
 const STATE_REL = path.join('.zkz', 'run', 'keil-build-state.json');
 
+/** 把工程路径写成当前平台稳定形式；Windows 盘符统一为大写。 */
+function canonicalPath(file) {
+  if (!file) return '';
+  const resolved = path.resolve(file);
+  return process.platform === 'win32' ? resolved.charAt(0).toUpperCase() + resolved.slice(1) : resolved;
+}
+
+/** 比较两个工程路径，返回是否指向同一文件。 */
+function samePath(left, right) {
+  const a = canonicalPath(left);
+  const b = canonicalPath(right);
+  return process.platform === 'win32' ? a.toLowerCase() === b.toLowerCase() : a === b;
+}
+
 /** 构建状态文件路径。 */
 function statePath(root) {
   return path.join(path.resolve(root), STATE_REL);
@@ -169,7 +183,7 @@ function inputSnapshot(root, context) {
     target: context.target || layout.defaultTarget || '',
     nativeOn: !!context.nativeOn,
     head: head,
-    projectFile: projectFile ? path.resolve(projectFile) : '',
+    projectFile: projectFile ? canonicalPath(projectFile) : '',
     projectDigest: project.digest,
     fileCount: Object.keys(files).length,
     overflow: overflow,
@@ -186,7 +200,9 @@ function compareSnapshots(previous, current) {
   const changed = [];
   if (!previous || !current) return { same: false, reasons: ['missing-snapshot'], changedFiles: changed };
   for (const key of ['flavor', 'target', 'nativeOn', 'head', 'projectFile', 'projectDigest']) {
-    if (previous[key] !== current[key]) reasons.push(key + '-changed');
+    const differs = key === 'projectFile'
+      ? !samePath(previous[key], current[key]) : previous[key] !== current[key];
+    if (differs) reasons.push(key + '-changed');
   }
   if (previous.overflow || current.overflow) reasons.push('snapshot-overflow');
   const a = previous.files || {};
@@ -201,6 +217,60 @@ function compareSnapshots(previous, current) {
   }
   if (changed.length) reasons.push('source-changed');
   return { same: previous.digest === current.digest && reasons.length === 0, reasons: Array.from(new Set(reasons)), changedFiles: changed };
+}
+
+/** 判断路径是否位于指定目录或其子目录。 */
+function pathWithin(file, directory) {
+  const rel = path.relative(path.resolve(directory), path.resolve(file));
+  return rel === '' || (rel !== '..' && !rel.startsWith('..' + path.sep) && !path.isAbsolute(rel));
+}
+
+/** 判断已删除路径是否属于当前 Target 的源文件、头文件搜索范围或固定构建输入。 */
+function removedPathRelevant(rel, scope) {
+  if (!scope || scope.available === false || !scope.root) return true;
+  const raw = String(rel || '');
+  const file = path.isAbsolute(raw) ? path.resolve(raw) : path.resolve(String(scope.root), raw);
+  const key = process.platform === 'win32' ? file.toLowerCase() : file;
+  const files = new Set((scope.files || []).map((item) => {
+    const resolved = path.resolve(String(item || ''));
+    return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
+  }));
+  if (/\.(?:c|cc|cpp|cxx)$/i.test(file)) return files.has(key);
+  const directories = (scope.sourceDirectories || []).concat(scope.includeDirectories || []);
+  if (/\.(?:h|hh|hpp|hxx|inc)$/i.test(file)) return directories.some((dir) => pathWithin(file, dir));
+  if (/\.(?:s|asm|a|lib|sct|scf|icf|ld|uvproj|uvprojx|uvoptx)$/i.test(file)) return true;
+  return directories.some((dir) => pathWithin(file, dir));
+}
+
+/** 按当前 Target 范围区分有效变化和无关删除，返回构建是否仍需要更新。 */
+function classifyBuildChanges(pre, scope) {
+  const changes = Array.isArray(pre && pre.inputChanges) ? pre.inputChanges : [];
+  const activeChanges = changes.filter((item) => !item || item.change !== 'removed');
+  const removedChanges = changes.filter((item) => item && item.change === 'removed');
+  const truncated = !!(pre && pre.inputChangesTruncated);
+  const relevantRemoved = [];
+  const irrelevantRemoved = [];
+  for (const item of removedChanges) {
+    if (truncated || removedPathRelevant(item.file, scope)) relevantRemoved.push(item);
+    else irrelevantRemoved.push(item);
+  }
+  const nonFileReasons = ((pre && pre.reasons) || []).filter((reason) => reason !== 'source-changed');
+  const sourceChanged = activeChanges.length > 0 || relevantRemoved.length > 0 || truncated;
+  const reasons = nonFileReasons.slice();
+  if (sourceChanged) reasons.push('source-changed');
+  const explicitEvidence = Array.isArray(pre.inputChanges) || ((pre.reasons || []).length > 0);
+  const required = !pre.artifacts || !pre.artifacts.hex.exists || nonFileReasons.length > 0 || sourceChanged
+    || (pre.fresh === false && !explicitEvidence);
+  return {
+    required: required,
+    reasons: Array.from(new Set(reasons)),
+    activeChanges: activeChanges,
+    removedChanges: removedChanges,
+    relevantRemoved: relevantRemoved,
+    irrelevantRemoved: irrelevantRemoved,
+    sourceChanged: sourceChanged,
+    truncated: truncated
+  };
 }
 
 /** 比较产物当前状态和构建时记录，返回是否一致和原因。 */
@@ -338,9 +408,10 @@ function recordBuildHistory(root, state, limit) {
  * 判断增量构建能否直接复用上次成功结果；返回空串或 up-to-date。
  * 扩展宿主和测试线程调用。
  */
-function reuseBuildReason(action, args, pre, busy) {
+function reuseBuildReason(action, args, pre, busy, removalScope) {
   if (action !== 'build' || (args && args.force) || busy) return '';
-  if (!pre || !pre.fresh || !pre.state || pre.state.status !== 'success') return '';
+  if (!pre || !pre.state || pre.state.status !== 'success') return '';
+  if (classifyBuildChanges(pre, removalScope).required) return '';
   if (!pre.state.result || !pre.state.result.verified || !pre.artifacts || !pre.artifacts.hex || !pre.artifacts.hex.exists) return '';
   return 'up-to-date';
 }
@@ -355,6 +426,8 @@ module.exports = {
   artifactSnapshot,
   inputSnapshot,
   compareSnapshots,
+  classifyBuildChanges,
+  removedPathRelevant,
   compareArtifacts,
   compareDiagnostics,
   buildPreflight,

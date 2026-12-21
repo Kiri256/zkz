@@ -287,7 +287,9 @@ function fileStatus(repoRoot, file) {
   const addIssue = (code, severity, message) => issues.push({ code: code, severity: severity, message: message });
   if (!exists) addIssue('file-missing', 'error', '文件不存在');
   if (source && !installed) addIssue('filter-disabled', 'warning', 'native 过滤器未启用，源码编码不受保护');
-  if (source && !library && !installed && !strictUtf8) addIssue('not-utf8', 'error', '当前源码不是 UTF-8，不能按 UTF-8 安全修改');
+  if (source && !library && !installed && !strictUtf8) {
+    addIssue('not-utf8', 'warning', '过滤器关闭时当前源码不是 UTF-8；不能按 UTF-8 直接改写，需保留原编码或显式转换');
+  }
   if (library) addIssue('library-excluded', 'error', '库目录不经过 UTF-8 过滤器，不能直接按普通真源编辑');
   if (localProtected || skipped) addIssue('local-only', 'warning', '该文件受本地配置保护，修改默认不会进入普通提交');
   if (managed) {
@@ -345,7 +347,8 @@ function fileStatus(repoRoot, file) {
       alreadyEncodedBytes: sim.alreadyEncodedBytes
     } : null,
     edit: {
-      safe: exists && !library && (!managed || strictUtf8),
+      // safe 表示可按 UTF-8 编辑；过滤器关闭时非 UTF-8 源码仍须保留原编码，但不升级为阻断错误。
+      safe: exists && !library && (!source || strictUtf8),
       commitMode: commitMode,
       commitVisible: commitMode !== 'local-only',
       lossless: exists && baseLossless,
@@ -366,7 +369,8 @@ function checkFiles(repoRoot, files, opts) {
   if (detail !== 'full' && detail !== 'summary') throw new Error('detail 只能是 full 或 summary');
   const root = path.resolve(repoRoot);
   const items = files.map((file) => fileStatus(root, String(file)));
-  const blockingFiles = items.filter((item) => item.edit.blocking || !item.edit.safe || !item.edit.lossless).map((item) => item.rel);
+  // 审计阻断只来自 error；filter 关闭时的非 UTF-8 文件仍不可直接按 UTF-8 编辑，但不是文件错误。
+  const blockingFiles = items.filter((item) => item.edit.blocking).map((item) => item.rel);
   const needsRestageFiles = items.filter((item) => item.simulation && item.simulation.requiresTableUpdate).map((item) => item.rel);
   const warnings = [];
   for (const item of items) {

@@ -54,6 +54,12 @@ function activate(context) {
   context.subscriptions.push(vscode.commands.registerCommand('zkz-code.agentCheckCpp', (args) => {
     return require('./agent_tools').verifyCppTool(args || {});
   }));
+  context.subscriptions.push(vscode.commands.registerCommand('zkz-code.agentArmccPlan', (args) => {
+    return require('./armcc_plan').buildArmccPlan(resolvePair().root, args || {});
+  }));
+  context.subscriptions.push(vscode.commands.registerCommand('zkz-code.agentTargetInputs', (args) => {
+    return require('./agent_tools').targetInputsTool(args || {});
+  }));
   context.subscriptions.push(vscode.commands.registerCommand('zkz-code.agentSymbolImpact', (args) => {
     return require('./agent_tools').symbolImpactTool(args || {});
   }));
@@ -132,19 +138,25 @@ function activate(context) {
       },
       {
         name: 'zkz_check_cpp',
-        description: '用独立 clangd 校验一个文件。指定 flavor 或 target 时只在内存中生成该配置的编译参数，不改设置和 compile_commands.json；都省略时使用当前配置。只有收到当前版本诊断且配置未变化才返回 verified=true。不编译，不烧录。',
+        description: '用独立 clangd 校验一个文件；传 overrides 或 compiler=armcc 时经 zkz-keil 调用真实 ARMCC 直编该 C 源文件，overrides 只在系统临时预包含头中覆盖 yt_version.h，不改工作区版本头、设置或编译数据库。指定 flavor 或 target 时只用内存编译配置。只有结果对应当前源码、配置和覆盖才返回 verified=true。不生成固件，不烧录。',
         inputSchema: {
           type: 'object',
           properties: {
             file: { type: 'string', description: '要校验的 C/C++ 源文件或头文件' },
-            timeoutMs: { type: 'integer', minimum: 1000, maximum: 120000, description: '等待 clangd 返回当前版本诊断的最长时间，默认 45000 毫秒' },
+            timeoutMs: { type: 'integer', minimum: 1000, maximum: 120000, description: '等待 clangd 或真实 ARMCC 返回的最长时间，默认 45000 毫秒' },
             flavor: { type: 'string', enum: ['F429', 'H750'], description: '虚拟校验的机型；会避开修改当前设置' },
             target: { type: 'string', description: '虚拟校验的 Keil Target' },
             detail: { type: 'string', enum: ['summary', 'full'], description: '默认 summary，去重重复说明并默认只返回 warning 及以上；full 返回全部诊断' },
             minSeverity: { type: 'string', enum: ['error', 'warning', 'information', 'hint', 'all'], description: '最低返回级别；summary 默认 warning，full 默认 all' },
             maxDiagnostics: { type: 'integer', minimum: 1, maximum: 500, description: '最多返回的诊断条数；summary 默认 20，full 默认不限' },
             showAll: { type: 'boolean', description: '默认摘要只返回相对上次基线新增的诊断；true 时返回当前全部诊断' },
-            seedBaseline: { type: 'boolean', description: '默认 true；没有基线且文件与 Git HEAD 不同时，用 HEAD 旧文本生成首次基线' }
+            seedBaseline: { type: 'boolean', description: '默认 true；没有基线且文件与 Git HEAD 不同时，用 HEAD 旧文本生成首次基线' },
+            compiler: { type: 'string', enum: ['auto', 'clangd', 'armcc'], description: 'auto 默认为 clangd；有 overrides 时自动使用真实 ARMCC' },
+            overrides: {
+              type: 'object', description: '真实 ARMCC 本次编译的 yt_version 宏覆盖，只作用于临时预包含头',
+              additionalProperties: { oneOf: [{ type: 'string' }, { type: 'number' }, { type: 'boolean' }] }
+            },
+            allowPreincludeRisk: { type: 'boolean', description: '版本头内部条件依赖提前预包含时尚不可知的普通宏时，明确允许继续；默认拒绝并返回 preinclude-risk' }
           },
           required: ['file']
         },

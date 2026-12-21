@@ -344,7 +344,7 @@ function installVscodeStub() {
   const origLoad = Module._load;
   const stub = function (request, parent, isMain) {
     if (request === 'vscode') {
-      return {
+      return stub.__zkzVscode || (stub.__zkzVscode = {
         window: {
           createOutputChannel() {
             return { appendLine() { }, show() { }, dispose() { } };
@@ -354,8 +354,9 @@ function installVscodeStub() {
           workspaceFolders: [],
           getConfiguration: () => ({ get: (_k, d) => d })
         },
+        commands: { getCommands: async () => [], executeCommand: async () => undefined },
         ProgressLocation: { Notification: 1 }
-      };
+      });
     }
     return origLoad.apply(this, arguments);
   };
@@ -1326,6 +1327,85 @@ test('verification rejects stale source, configuration, and unconfirmed clangd r
   assert.strictEqual(result.state, 'timeout');
 });
 
+test('check_cpp with version overrides routes to the real ARMCC public command', async () => {
+  installVscodeStub();
+  const fs = require('fs');
+  const os = require('os');
+  const path = require('path');
+  const Module = require('module');
+  const state = Module._load.__zkzVscode;
+  const { verifyCppTool } = require('../src/agent_tools');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'zkz-check-armcc-route-'));
+  const oldFolders = state.workspace.workspaceFolders;
+  const oldExecute = state.commands.executeCommand;
+  try {
+    fs.mkdirSync(path.join(dir, 'Project', 'MDK-ARM(uV4)'), { recursive: true });
+    fs.writeFileSync(path.join(dir, 'Project', 'MDK-ARM(uV4)', 'b_01.uvproj'),
+      '<Project><Targets><Target><TargetName>Flash</TargetName></Target></Targets></Project>', 'utf8');
+    const source = path.join(dir, 'main.c');
+    fs.writeFileSync(source, '#define LOCAL 1\nint value = LOCAL;\n', 'utf8');
+    state.workspace.workspaceFolders = [{ uri: { fsPath: dir } }];
+    let call = null;
+    state.commands.executeCommand = async (name, args) => {
+      call = { name: name, args: args };
+      return {
+        schema: 1, verified: true, state: 'warnings', success: true, writesWorkspace: false,
+        configuration: { flavor: 'f429', target: 'Flash', projectFile: path.join(dir, 'Project', 'MDK-ARM(uV4)', 'b_01.uvproj') },
+        compiler: { family: 'armcc5', name: 'ARMCC', executable: 'armcc.exe', version: '5.06' },
+        diagnostics: [{ file: source, line: 2, severity: 'warning', code: '#177-D', message: 'unused value' }],
+        summary: { errors: 0, warnings: 1 }
+      };
+    };
+    const result = await verifyCppTool({ file: source, overrides: { MODE: 1 } });
+    assert.strictEqual(call.name, 'zkz-keil.agentArmccCheck');
+    assert.deepStrictEqual(call.args.overrides, { MODE: 1 });
+    assert.strictEqual(call.args.timeoutMs, 45000);
+    assert.strictEqual(result.verified, true);
+    assert.strictEqual(result.state, 'warnings');
+    assert.strictEqual(result.configurationMode, 'virtual');
+    assert.strictEqual(result.writesWorkspace, false);
+    assert.strictEqual(result.delta.available, false);
+    assert.strictEqual(result.diagnostics[0].severity, 'warning');
+    assert.strictEqual(fs.readFileSync(source, 'utf8'), '#define LOCAL 1\nint value = LOCAL;\n');
+  } finally {
+    state.workspace.workspaceFolders = oldFolders;
+    state.commands.executeCommand = oldExecute;
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('target input scope returns direct files and include directories without reading source bytes', () => {
+  installVscodeStub();
+  const fs = require('fs');
+  const os = require('os');
+  const path = require('path');
+  const Module = require('module');
+  const vscode = Module._load.__zkzVscode;
+  const { targetInputsTool } = require('../src/agent_tools');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'zkz-target-inputs-'));
+  const oldFolders = vscode.workspace.workspaceFolders;
+  try {
+    const projectDir = path.join(dir, 'Project', 'MDK-ARM(uV4)');
+    fs.mkdirSync(projectDir, { recursive: true });
+    fs.writeFileSync(path.join(projectDir, 'b_01.uvproj'),
+      '<Project><Targets><Target><TargetName>Flash</TargetName><TargetOption><Cads><VariousControls>' +
+      '<MiscControls></MiscControls><Define></Define><Undefine></Undefine><IncludePath>..\\..\\inc</IncludePath>' +
+      '</VariousControls></Cads></TargetOption><Groups><Group><Files><File><FileName>main.c</FileName>' +
+      '<FileType>1</FileType><FilePath>..\\..\\app\\main.c</FilePath></File></Files></Group></Groups>' +
+      '</Target></Targets></Project>', 'utf8');
+    vscode.workspace.workspaceFolders = [{ uri: { fsPath: dir } }];
+    const result = targetInputsTool({});
+    assert.strictEqual(result.root, dir);
+    assert.deepStrictEqual(result.files, [path.join(dir, 'app', 'main.c')]);
+    assert.deepStrictEqual(result.sourceDirectories, [path.join(dir, 'app')]);
+    assert.deepStrictEqual(result.includeDirectories, [path.join(dir, 'inc')]);
+    assert.strictEqual(fs.existsSync(path.join(dir, 'app', 'main.c')), false);
+  } finally {
+    vscode.workspace.workspaceFolders = oldFolders;
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test('branch matrix rewrites only the first yt_version definition', () => {
   const { rewriteFirstDefinitions } = require('../src/branch_matrix');
   const text = '#define MODE 0\n#if MODE\n#undef MODE\n#define MODE 1\n#endif\n';
@@ -1334,6 +1414,77 @@ test('branch matrix rewrites only the first yt_version definition', () => {
   assert.deepStrictEqual(result.missing, []);
   assert.ok(result.text.startsWith('#define MODE 1\n'));
   assert.ok(result.text.endsWith('#define MODE 1\n#endif\n'));
+});
+
+test('ARMCC plan keeps version-header overrides in memory and maps target compiler controls', () => {
+  const fs = require('fs');
+  const os = require('os');
+  const path = require('path');
+  const { buildArmccPlan } = require('../src/armcc_plan');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'zkz-armcc-plan-'));
+  const xml = '<Project><Targets><Target><TargetName>Flash</TargetName>' +
+    '<pCCUsed>5060750::V5.06 update 6::ARMCC</pCCUsed><uAC6>0</uAC6><TargetOption><TargetArmAds>' +
+    '<ArmAdsMisc><AdsCpuType>"Cortex-M4"</AdsCpuType><RvdsVP>2</RvdsVP><BigEnd>0</BigEnd></ArmAdsMisc>' +
+    '<Cads><interw>1</interw><Optim>2</Optim><oTime>1</oTime><SplitLS>1</SplitLS><OneElfS>1</OneElfS>' +
+    '<wLevel>1</wLevel><uC99>1</uC99><useXO>1</useXO>' +
+    '<VariousControls><MiscControls>--diag_suppress=111 --depend=build.d --list=build.lst --via=old.rsp</MiscControls><Define>BOARD, LEVEL=2</Define>' +
+    '<Undefine>OLD</Undefine><IncludePath>..\\..\\inc</IncludePath></VariousControls></Cads>' +
+    '</TargetArmAds></TargetOption><Groups><Group><Files><File><FileName>main.c</FileName>' +
+    '<FileType>1</FileType><FilePath>..\\..\\app\\main.c</FilePath></File></Files></Group></Groups>' +
+    '</Target></Targets></Project>';
+  try {
+    fs.mkdirSync(path.join(dir, 'Project', 'MDK-ARM(uV4)'), { recursive: true });
+    fs.mkdirSync(path.join(dir, 'User', 'common'), { recursive: true });
+    fs.mkdirSync(path.join(dir, 'app'), { recursive: true });
+    fs.mkdirSync(path.join(dir, 'inc'), { recursive: true });
+    fs.writeFileSync(path.join(dir, 'Project', 'MDK-ARM(uV4)', 'b_01.uvproj'), xml, 'utf8');
+    const version = path.join(dir, 'User', 'common', 'yt_version.h');
+    const versionText = '#ifndef YT_VERSION_H\n#define YT_VERSION_H\n#define MODE 0\n#endif\n';
+    fs.writeFileSync(version, versionText, 'utf8');
+    const main = path.join(dir, 'app', 'main.c');
+    fs.writeFileSync(main, '#include "yt_version.h"\nint value = MODE;\n', 'utf8');
+    const plan = buildArmccPlan(dir, { files: [main], overrides: { MODE: 1 } });
+    assert.strictEqual(plan.available, true);
+    assert.strictEqual(plan.files.length, 1);
+    const args = plan.files[0].arguments;
+    assert.ok(args.includes('--cpu=Cortex-M4'));
+    assert.ok(args.includes('--fpu=fpv4-sp'));
+    assert.ok(args.includes('--c99'));
+    assert.ok(args.includes('--apcs=interwork'));
+    assert.ok(args.includes('-W'));
+    assert.ok(args.includes('-O1'));
+    assert.ok(args.includes('-Otime'));
+    assert.ok(args.includes('--split_ldm'));
+    assert.ok(args.includes('--split_sections'));
+    assert.ok(args.includes('--execute_only'));
+    assert.ok(args.includes('-DBOARD'));
+    assert.ok(args.includes('-DLEVEL=2'));
+    assert.ok(args.includes('-UOLD'));
+    assert.ok(args.includes('--diag_suppress=111'));
+    assert.ok(!args.some((item) => /build\.d|build\.lst/.test(item)));
+    assert.ok(args.some((item) => item === '-I' + path.normalize(path.join(dir, 'inc'))));
+    assert.strictEqual(plan.overrides.applied.MODE, 3);
+    assert.strictEqual(plan.overrides.header.guard, 'YT_VERSION_H');
+    assert.deepStrictEqual(plan.fidelity.omittedOptions, ['--depend=build.d', '--list=build.lst', '--via=old.rsp']);
+    assert.ok(plan.overrides.header.text.includes('#define MODE 1'));
+    assert.strictEqual(fs.readFileSync(version, 'utf8'), versionText);
+    const again = buildArmccPlan(dir, { files: [main], overrides: { MODE: 1 } });
+    const changed = buildArmccPlan(dir, { files: [main], overrides: { MODE: 0 } });
+    assert.strictEqual(again.digest, plan.digest);
+    assert.notStrictEqual(changed.digest, plan.digest);
+    assert.throws(() => buildArmccPlan(dir, { files: [main], overrides: { MODE: '1\\\n#error injected' } }),
+      /不能包含换行/);
+    fs.writeFileSync(version, '#ifndef YT_VERSION_H\n#define YT_VERSION_H\n#if EXTERNAL_MODE\n#define MODE 1\n#else\n#define MODE 0\n#endif\n#endif\n', 'utf8');
+    const risky = buildArmccPlan(dir, { files: [main], overrides: { MODE: 1 } });
+    assert.strictEqual(risky.available, false);
+    assert.strictEqual(risky.state, 'preinclude-risk');
+    assert.ok(risky.preinclude.risks.some((item) => /EXTERNAL_MODE/.test(item)));
+    assert.strictEqual(buildArmccPlan(dir, {
+      files: [main], overrides: { MODE: 1 }, allowPreincludeRisk: true
+    }).available, true);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 test('branch matrix compares changed lines across virtual scenarios and target membership', () => {

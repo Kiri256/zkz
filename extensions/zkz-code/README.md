@@ -18,7 +18,7 @@ MCP 协议在 `extensions/shared/agent_mcp.js`。本扩展启动时单独注册�
 | `zkz_explain_preprocessor` | 按当前或指定机型、Target 解释行范围的 `active` / `inactive` / `unknown`、条件路径、宏依据和未知宏提示 | 否 |
 | `zkz_refresh_compile_commands` | 按当前配置重建编译数据库，返回实际分支、机型、目标和版本 | 会写 `compile_commands.json` |
 | `zkz_code_switch_flavor` | 切换 F429 / H750，等待编译数据库同步；失败时回滚原机型 | 会写设置和 `compile_commands.json` |
-| `zkz_check_cpp` | 检查一个文件；摘要默认去重重复说明并按严重级别、数量返回诊断 | 当前模式数据库落后时会写它；虚拟模式不写 |
+| `zkz_check_cpp` | 默认用 clangd 检查；传 `overrides` 或 `compiler=armcc` 时用真实 ARMCC 直编 C 源文件，可在临时预包含头中覆盖版本宏 | 当前模式的 clangd 数据库落后时会写它；虚拟和 ARMCC 模式不写 |
 | `zkz_check_impact` | 找头文件影响的翻译单元；默认摘要和诊断增量，也可只发现不检查 | 否 |
 | `zkz_symbol_context` | 用 clangd 查询定义、引用、调用层次和头文件链接 | 否 |
 | `zkz_macro_impact` | 模拟修改 `yt_version.h` 宏，查找条件分支状态变化的文件和行 | 否 |
@@ -38,6 +38,8 @@ MCP 协议在 `extensions/shared/agent_mcp.js`。本扩展启动时单独注册�
 `zkz_code_context`、`zkz_file_context` 默认返回 `detail=summary` 的精简结果。代码上下文摘要自动带 `lists.macroKeys` 中的常用宏；`macroNames` 可覆盖或指定要取回值、来源和冲突的宏，未命中的名字列在 `missingMacros`，需要完整宏表时传 `detail=full`。`zkz_check_impact` 用当前 Target 的编译参数建立宏表，跳过确定未激活条件里的 include；标准头和库目录里未解析的 include 单独计入 `ignoredUnresolved`，不阻断覆盖，阻断项按名字聚合。宏 include、项目内缺失的引号 include 等无法确定的项仍会使覆盖不完整。默认摘要只带错误单元和截断诊断，并用计数字段保留警告数量；传 `includeWarnings=true` 才把警告单元和警告诊断放进摘要。发现截断或未解析项时生成 `followup.nextArgs`；`checkDiagnostics=false` 只做发现。`detail=full` 返回全部结果，同一文件再次检查或修改后复查会在 `delta` 返回新增、原有和消失数量。受影响的翻译单元在一个独立 clangd 进程中批量检查；头文件按这些翻译单元里不同的编译参数分别检查，最多 8 组，诊断去重。默认检查 64 个翻译单元、最多 256 个，截断、未确认或检查期间变化都返回 `verified=false`。
 
 `zkz_check_cpp` 启动独立的 clangd，用当前文件字节发出 `didOpen(version=1)`，只接受同一版本的 `publishDiagnostics`。文件或工程配置、宏、编译数据库在检查期间变化，结果标成 `source-changed` 或 `configuration-changed`；超时、clangd 不可用或没有当前版本诊断时都返回 `verified=false`，不会把空结果当成通过。摘要模式会去掉被其他诊断 note 重复表达的 information 项，默认只返回 warning 及以上并限制 20 条；可用 `detail=full`、`minSeverity`、`maxDiagnostics` 调整。clangd 命令优先读 `clangd.path`，默认名 `clangd` 还会查找 VS Code / Cursor 的托管安装。
+
+`zkz_check_cpp` 传非空 `overrides` 时会自动改用真实 ARMCC，也可显式传 `compiler=armcc`。该路径只接受当前 Target 会编译的 C 源文件，经 `zkz-keil` 公共命令调用 `armcc.exe`。覆盖沿用分支矩阵的规则，只改 `yt_version.h` 每个宏的首个定义；扩展要求版本头带标准 include guard，把改写后的头写到系统临时目录并用 `--preinclude` 设置 guard，使原版本头随后被跳过。风险分析会先去掉外层 guard，再检查内部条件；编译器自带或目标芯片的 `__*`、`STM32*xx` 宏不当作缺失。临时头和目标文件在编译后删除，编译器工作目录也是该临时目录，工作区版本头、设置、`compile_commands.json`、构建状态和固件产物都不改。会写依赖、列表、汇编、PCH 和 via 文件的 Misc 选项从直达 ARMCC 参数中省略并列入 `fidelity.omittedOptions`。如果内部条件依赖提前预包含时尚不可知的普通宏，默认返回 `preinclude-risk`；确认原 include 时点等价后可传 `allowPreincludeRisk=true`。编译前后计划摘要不同会返回 `verified=false`。ARMCC 结果不套用 clangd 基线，避免不同配置间把诊断误报成新增或原有；摘要仍按 `detail`、`minSeverity` 和 `maxDiagnostics` 整理。
 
 影响面缓存、影响面基线和 `check_cpp` 基线保存在工程 `.zkz/run/`，重载窗口后仍可复用。`check_cpp` 摘要一旦有基线，默认只返回相对上次新增的诊断；`showAll=true` 返回当前全部诊断。`zkz_check_impact` 的 `modules` 可按目录或子模块筛选，截断时按模块轮转选择而不是只取路径最前面的单元；`background=true` 立即返回 `jobId`，用 `zkz_job_status` 查询 `discovered / checking-header / checking / complete` 进度和最终结果。`zkz_symbol_context` 用同一份编译参数启动独立 clangd，返回定义、引用、头文件链接和调用层次，不读取或写入 clangd 后台索引。
 

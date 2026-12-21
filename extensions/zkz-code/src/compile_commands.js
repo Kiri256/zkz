@@ -89,7 +89,7 @@ function analyzeMiscControls(text, mdk, scope) {
   const tokens = splitCompilerArgs(text);
   const out = {
     defines: [], undefines: [], includes: [], preincludes: [], standard: [],
-    ignored: [], unsupported: []
+    ignored: [], unsupported: [], tokens: tokens
   };
   const add = (kind, option, reason) => out[kind].push({ scope: scope, option: option, reason: reason });
   for (let i = 0; i < tokens.length; i++) {
@@ -144,6 +144,7 @@ function flagsFromControls(vc, mdk, scope) {
     includes: includes,
     preincludes: misc.preincludes,
     standard: misc.standard,
+    miscTokens: misc.tokens,
     ignored: misc.ignored,
     unsupported: misc.unsupported
   };
@@ -203,6 +204,113 @@ function appendFlags(args, mdk, flags) {
   return args;
 }
 
+/** 判断 ARMCC 选项是否会把编译产物写到工程目录。 */
+function armccWritesOutputOption(token) {
+  if (token === '-S') return true;
+  const name = String(token || '').split('=')[0].toLowerCase();
+  return ['-o', '--output', '--depend', '--list', '--emit_asm', '--pch', '--create_pch', '--interleave', '--asm'].includes(name);
+}
+
+/** 找出 MiscControls 中已经由结构化字段转换的参数，透传其余选项并列出被省略的输出选项。 */
+function armccMiscPassThrough(tokens, omitted) {
+  const out = [];
+  for (let i = 0; i < (tokens || []).length; i++) {
+    const token = tokens[i];
+    if (token === '-D' || token === '-U' || token === '-I' || token === '-include' || token === '--preinclude') {
+      i += 1;
+      continue;
+    }
+    if (/^(?:-D|-U|-I).+/.test(token)
+      || /^--(?:define|undefine|preinclude)=/.test(token)
+      || /^(?:(?:--c|--std=)(?:90|99|11)|-std=(?:c|gnu)?(?:90|99|11))$/i.test(token)) continue;
+    if (armccWritesOutputOption(token)) {
+      if (omitted) omitted.push(token);
+      if (token.indexOf('=') < 0 && i + 1 < tokens.length && !/^[-/]/.test(tokens[i + 1])) i += 1;
+      continue;
+    }
+    if (token === '--via' || token === '-via') {
+      if (omitted) omitted.push(token);
+      i += 1;
+      continue;
+    }
+    if (/^(?:--via|-via)=/.test(token)) {
+      if (omitted) omitted.push(token);
+      continue;
+    }
+    out.push(token);
+  }
+  return out;
+}
+
+/** 把结构化宏、头文件、标准和 ARMCC 专用字段转换成真实 ARMCC 参数。 */
+function appendArmccFlags(args, mdk, flags, cads, omitted) {
+  const controls = cads || {};
+  if (tagText(controls, 'interw') === '1') args.push('--apcs=interwork');
+  if (tagText(controls, 'Ropi') === '1') args.push('--apcs=/ropi');
+  if (tagText(controls, 'Rwpi') === '1') args.push('--apcs=/rwpi');
+  const optim = tagText(controls, 'Optim');
+  const optimMap = { '1': '-O0', '2': '-O1', '3': '-O2', '4': '-O3' };
+  if (optimMap[optim]) args.push(optimMap[optim]);
+  if (tagText(controls, 'oTime') === '1') args.push('-Otime');
+  if (tagText(controls, 'SplitLS') === '1') args.push('--split_ldm');
+  if (tagText(controls, 'OneElfS') === '1') args.push('--split_sections');
+  if (tagText(controls, 'Strict') === '1') args.push('--strict');
+  if (tagText(controls, 'EnumInt') === '1') args.push('--enum_is_int');
+  if (tagText(controls, 'PlainCh') === '1') args.push('--signed_chars');
+  if (tagText(controls, 'useXO') === '1') args.push('--execute_only');
+  if (tagText(controls, 'wLevel') === '1') args.push('-W');
+  if (tagText(controls, 'uThumb') === '1') args.push('--thumb');
+  if (tagText(controls, 'uGnu') === '1') args.push('--gnu');
+  if (tagText(controls, 'uC99') === '1'
+    && !(flags.standard || []).some((item) => /^-std=(?:gnu|c)?99$/i.test(item))) args.push('--c99');
+  for (let i = 0; i < (flags.standard || []).length; i++) {
+    const standard = String(flags.standard[i] || '');
+    const match = standard.match(/^-std=(gnu|c)?(90|99|11)$/i);
+    if (!match) continue;
+    if (match[2] === '99') args.push('--c99');
+    else if (match[2] === '11') args.push('--c11');
+    if (/^gnu/i.test(match[1] || '') && tagText(controls, 'uGnu') !== '1') args.push('--gnu');
+  }
+  for (let i = 0; i < (flags.includes || []).length; i++) {
+    const include = path.isAbsolute(flags.includes[i]) ? flags.includes[i] : absFromMdk(mdk, flags.includes[i]);
+    if (include) args.push('-I' + include);
+  }
+  for (let i = 0; i < (flags.preincludes || []).length; i++) {
+    const include = path.isAbsolute(flags.preincludes[i]) ? flags.preincludes[i] : absFromMdk(mdk, flags.preincludes[i]);
+    if (include) args.push('--preinclude=' + include);
+  }
+  for (let i = 0; i < (flags.undefines || []).length; i++) args.push('-U' + flags.undefines[i]);
+  for (let i = 0; i < (flags.defines || []).length; i++) args.push('-D' + flags.defines[i]);
+  // 未映射成结构化字段的选项仍交给 ARMCC；是否合法由真实编译器判断。
+  args.push.apply(args, armccMiscPassThrough(flags.miscTokens, omitted));
+  return args;
+}
+
+/** 生成目标级 ARMCC CPU、浮点、字节序和 C 编译选项。 */
+function armccTargetArguments(targetXml, flags, mdk, omitted) {
+  const option = targetXml.TargetOption || {};
+  const arm = option.TargetArmAds || {};
+  const misc = arm.ArmAdsMisc || {};
+  const cads = arm.Cads || option.Cads || {};
+  const out = [];
+  const cpu = tagText(misc, 'AdsCpuType').replace(/^"|"$/g, '');
+  if (cpu) out.push('--cpu=' + cpu);
+  const vector = tagText(misc, 'RvdsVP');
+  if (/cortex-m7/i.test(cpu) && vector === '3') out.push('--fpu=fpv5-d16');
+  else if (/cortex-m7/i.test(cpu) && vector !== '' && vector !== '0') out.push('--fpu=fpv5-sp');
+  else if (/cortex-m4/i.test(cpu) && vector !== '' && vector !== '0') out.push('--fpu=fpv4-sp');
+  if (tagText(misc, 'BigEnd') === '1') out.push('--bigend');
+  if (compilerInfo(targetXml).family !== 'armcc5') return out;
+  return appendArmccFlags(out, mdk, flags, cads, omitted);
+}
+
+/** 生成单个文件额外的 ARMCC 宏、头文件和语言选项。 */
+function armccFileArguments(fileXml, flags, mdk, omitted) {
+  const cads = fileXml && fileXml.FileOption && fileXml.FileOption.FileArmAds
+    ? fileXml.FileOption.FileArmAds.Cads || {} : {};
+  return appendArmccFlags([], mdk, flags, cads, omitted);
+}
+
 /** 只用一层或合并后的标志生成 clang 参数，供虚拟 header 校验使用。 */
 function compileArguments(flags, mdk) {
   return appendFlags(['clang'], mdk, flags);
@@ -238,6 +346,8 @@ function buildCompileCommands(xml, mdk, targetName) {
   const project = parseProject(xml);
   const target = pickTarget(list(project.Targets && project.Targets.Target), targetName);
   const flags = compilerFlags(target, mdk);
+  const armccOmittedOptions = [];
+  const armccTarget = armccTargetArguments(target, flags, mdk, armccOmittedOptions);
   const baseArgs = compileArguments(flags, mdk);
   const dir = normPath(mdk);
   const entries = [];
@@ -270,6 +380,8 @@ function buildCompileCommands(xml, mdk, targetName) {
     const file = absFromMdk(mdk, rel);
     if (!file) continue;
     const own = fileLevelFlags(fileXml, mdk);
+    const fileOmittedOptions = [];
+    const armccArguments = armccTarget.concat(armccFileArguments(fileXml, own, mdk, fileOmittedOptions));
     entries.push({
       arguments: appendFlags(baseArgs.slice(), mdk, own),
       directory: dir,
@@ -281,7 +393,10 @@ function buildCompileCommands(xml, mdk, targetName) {
       fileFlags: own,
       unsupported: unsupported.concat(own.unsupported || []),
       ignored: ignored.concat(own.ignored || []),
-      compiler: compiler
+      compiler: compiler,
+      armccArguments: compiler.family === 'armcc5' ? armccArguments : [],
+      armccOmittedOptions: compiler.family === 'armcc5'
+        ? armccOmittedOptions.concat(fileOmittedOptions) : []
     });
   }
   return {

@@ -630,10 +630,11 @@ test('parseBuildDiagnostics returns stable file, line, code and message', () => 
     '.\\app\\main.c(18): warning:  #177-D: variable "unused" was declared but never referenced',
     '..\\inc\\head.h(7): fatal error: #5: cannot open source input file "missing.h"',
     '.\\Flash\\Obj\\output.axf: Error: L6218E: Undefined symbol foo (referred from main.o).',
-    'Error: L6406E: No space in execution regions with .ANY selector matching main.o.'
+    'Error: L6406E: No space in execution regions with .ANY selector matching main.o.',
+    '"' + path.join(dir, 'emWin', 'Include', 'Global.h') + '", line 33: Error:  #5: cannot open source input file "RTL.H": No such file or directory'
   ].join('\n');
   const out = parseBuildDiagnostics(text, dir);
-  assert.strictEqual(out.length, 5);
+  assert.strictEqual(out.length, 6);
   assert.strictEqual(out[0].file, path.join(dir, 'app', 'main.c'));
   assert.strictEqual(out[0].line, 12);
   assert.strictEqual(out[0].code, '#20');
@@ -642,10 +643,163 @@ test('parseBuildDiagnostics returns stable file, line, code and message', () => 
   assert.ok(/never referenced/.test(out[1].message));
   assert.strictEqual(out[2].fatal, true);
   assert.strictEqual(out[2].code, '#5');
-  assert.strictEqual(out[3].phase, 'link');
-  assert.strictEqual(out[3].code, 'L6218E');
-  assert.strictEqual(out[4].file, '');
+  assert.strictEqual(out[3].file, path.join(dir, 'emWin', 'Include', 'Global.h'));
+  assert.strictEqual(out[3].line, 33);
+  assert.strictEqual(out[3].code, '#5');
   assert.strictEqual(out[4].phase, 'link');
+  assert.strictEqual(out[4].code, 'L6218E');
+  assert.strictEqual(out[5].file, '');
+  assert.strictEqual(out[5].phase, 'link');
+});
+
+test('ARMCC subset check pre-includes the in-memory version header and remaps diagnostics', async () => {
+  const { runArmccCheck } = require('../src/armcc_check');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'zkz-armcc-check-'));
+  const source = path.join(dir, 'main.c');
+  const version = path.join(dir, 'yt_version.h');
+  fs.writeFileSync(source, 'int main(void) { return 0; }\n', 'utf8');
+  fs.writeFileSync(version, '#define MODE 0\n', 'utf8');
+  let seenArgs = [];
+  let tempHeader = '';
+  let compilerCwd = '';
+  const plan = {
+    schema: 1, available: true, digest: 'stable-plan',
+    configuration: { flavor: 'f429', target: 'Flash', projectFile: path.join(dir, 'b_01.uvproj'),
+      compiler: { family: 'armcc5', version: 'ARMCC 5.06' } },
+    files: [{ file: source, directory: dir, arguments: ['--cpu=Cortex-M4', '--c99', '-DFLAG=1'], digest: 'source' }],
+    overrides: {
+      requested: { MODE: 1 }, applied: { MODE: 1 },
+      header: { file: version, guard: 'YT_VERSION_H', encoding: 'utf8', bom: false,
+        text: '#ifndef YT_VERSION_H\n#define YT_VERSION_H\n#define MODE 1\n#endif\n' }
+    }
+  };
+  try {
+    const result = await runArmccCheck(dir, { files: [source], overrides: { MODE: 1 } }, {
+      plan: plan, executable: 'fake-armcc.exe',
+      execute: async (executable, args, options) => {
+        seenArgs = args.slice();
+        assert.strictEqual(executable, 'fake-armcc.exe');
+        assert.notStrictEqual(options.cwd, dir);
+        assert.ok(fs.existsSync(options.cwd));
+        compilerCwd = options.cwd;
+        const option = args.find((item) => item.startsWith('--preinclude='));
+        assert.ok(option);
+        tempHeader = option.slice('--preinclude='.length);
+        assert.ok(fs.readFileSync(tempHeader, 'utf8').includes('#define MODE 1'));
+        fs.writeFileSync(args[args.indexOf('-o') + 1], 'object', 'utf8');
+        return { code: 1, stdout: Buffer.from(tempHeader + '(3): error: #20: override rejected\n'), stderr: Buffer.alloc(0) };
+      }
+    });
+    assert.ok(seenArgs.includes('--cpu=Cortex-M4'));
+    assert.ok(seenArgs.includes('--c99'));
+    assert.ok(seenArgs.includes('-c'));
+    assert.ok(seenArgs.includes(source));
+    assert.strictEqual(result.verified, true);
+    assert.strictEqual(result.success, false);
+    assert.strictEqual(result.state, 'errors');
+    assert.strictEqual(result.diagnostics.length, 1);
+    assert.strictEqual(result.diagnostics[0].file, version);
+    assert.strictEqual(result.diagnostics[0].code, '#20');
+    assert.strictEqual(result.overrides.appliedInMemory, true);
+    assert.strictEqual(fs.existsSync(compilerCwd), false);
+    assert.strictEqual(fs.existsSync(tempHeader), false);
+    assert.strictEqual(fs.readFileSync(version, 'utf8'), '#define MODE 0\n');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('ARMCC subset deadline is shared across files and cancellation reaches the token', async () => {
+  const { runArmccCheck } = require('../src/armcc_check');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'zkz-armcc-deadline-'));
+  const plan = {
+    schema: 1, available: true, digest: 'deadline-plan',
+    configuration: { flavor: 'f429', target: 'Flash', projectFile: path.join(dir, 'b_01.uvproj'),
+      compiler: { family: 'armcc5', version: 'ARMCC 5.06' } },
+    files: ['a.c', 'b.c', 'c.c'].map((name) => ({ file: path.join(dir, name), directory: dir, arguments: [], digest: name })),
+    overrides: { requested: {}, applied: {}, header: null }
+  };
+  try {
+    let tick = 0;
+    const remaining = [];
+    const timed = await runArmccCheck(dir, { files: plan.files.map((item) => item.file), timeoutMs: 1000 }, {
+      plan: plan, executable: 'fake-armcc.exe', now: () => tick,
+      execute: async (_executable, _args, options) => {
+        remaining.push(options.timeoutMs);
+        tick += 700;
+        return { code: 0, stdout: Buffer.alloc(0), stderr: Buffer.alloc(0) };
+      }
+    });
+    assert.deepStrictEqual(remaining, [1000, 300]);
+    assert.strictEqual(timed.state, 'timeout');
+    assert.strictEqual(timed.verified, false);
+
+    let cancelled = false;
+    let notify = null;
+    const control = {
+      isCancelRequested: () => cancelled,
+      onCancel: (listener) => { notify = listener; return { dispose() { notify = null; } }; }
+    };
+    let callbackSeen = false;
+    const stopped = await runArmccCheck(dir, { files: [plan.files[0].file], timeoutMs: 1000 }, {
+      plan: Object.assign({}, plan, { files: [plan.files[0]] }), executable: 'fake-armcc.exe', control: control,
+      execute: async (_executable, _args, options) => {
+        const subscription = options.token.onCancellationRequested(() => { callbackSeen = true; });
+        cancelled = true;
+        notify();
+        subscription.dispose();
+        return { code: null, stdout: Buffer.alloc(0), stderr: Buffer.alloc(0), cancelled: true };
+      }
+    });
+    assert.strictEqual(callbackSeen, true);
+    assert.strictEqual(stopped.state, 'cancelled');
+    assert.strictEqual(stopped.verified, false);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('ARMCC child process stops promptly when the cancellation token fires', async () => {
+  const { runCompiler } = require('../src/armcc_check');
+  let requested = false;
+  let listener = null;
+  const token = {
+    get isCancellationRequested() { return requested; },
+    onCancellationRequested(fn) {
+      listener = fn;
+      return { dispose() { listener = null; } };
+    }
+  };
+  const started = Date.now();
+  const pending = runCompiler(process.execPath, ['-e', 'setTimeout(() => {}, 10000)'], {
+    cwd: os.tmpdir(), timeoutMs: 10000, token: token
+  });
+  setTimeout(() => { requested = true; if (listener) listener(); }, 30);
+  const result = await pending;
+  assert.strictEqual(result.cancelled, true);
+  assert.ok(Date.now() - started < 3000);
+});
+
+test('ARMCC executable discovery follows the configured UV4 installation', () => {
+  const { resolveArmccExecutable, armccBuiltinIncludeDirs } = require('../src/armcc_check');
+  const settings = require('../../shared/zkz_settings');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'zkz-armcc-path-'));
+  try {
+    const uv4 = path.join(dir, 'UV4', 'UV4.exe');
+    const armcc = path.join(dir, 'ARM', 'ARMCC', 'bin', 'armcc.exe');
+    const legacyInclude = path.join(dir, 'ARM', 'RV31', 'INC');
+    fs.mkdirSync(path.dirname(uv4), { recursive: true });
+    fs.mkdirSync(path.dirname(armcc), { recursive: true });
+    fs.mkdirSync(legacyInclude, { recursive: true });
+    fs.writeFileSync(uv4, '', 'utf8');
+    fs.writeFileSync(armcc, '', 'utf8');
+    settings.ensure(dir);
+    settings.set(dir, 'keil', 'uv4Path', uv4);
+    assert.strictEqual(resolveArmccExecutable(dir), armcc);
+    assert.ok(armccBuiltinIncludeDirs(armcc).includes(legacyInclude));
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 test('build state detects source and artifact changes and keeps diagnostics delta', () => {
@@ -718,6 +872,41 @@ test('incremental build reuses an up-to-date verified result unless forced or bu
   }), false), '');
 });
 
+test('removed files affect build reuse only when they are inside the current Target scope', () => {
+  const state = require('../src/build_state');
+  const root = path.resolve('scope-project');
+  const source = path.join(root, 'active', 'main.c');
+  const scope = {
+    available: true, root: root, files: [source],
+    sourceDirectories: [path.join(root, 'active')],
+    includeDirectories: [path.join(root, 'active', 'inc')]
+  };
+  const pre = {
+    fresh: false, reasons: ['source-changed'], inputChanges: [{ file: 'deleted/old/obsolete.c', change: 'removed' }],
+    inputChangesTruncated: false,
+    state: { status: 'success', result: { verified: true } },
+    artifacts: { hex: { exists: true } }
+  };
+  const ignored = state.classifyBuildChanges(pre, scope);
+  assert.strictEqual(ignored.required, false);
+  assert.strictEqual(ignored.irrelevantRemoved.length, 1);
+  assert.ok(!ignored.reasons.includes('source-changed'));
+  assert.strictEqual(state.reuseBuildReason('build', {}, pre, false, scope), 'up-to-date');
+  assert.strictEqual(state.reuseBuildReason('build', {}, pre, false, null), '');
+  const relevant = state.classifyBuildChanges({
+    fresh: false, reasons: ['source-changed'], inputChanges: [{ file: 'active/main.c', change: 'removed' }],
+    inputChangesTruncated: false, artifacts: { hex: { exists: true } }
+  }, scope);
+  assert.strictEqual(relevant.required, true);
+  assert.strictEqual(relevant.relevantRemoved.length, 1);
+  const relevantHeader = state.classifyBuildChanges({
+    fresh: false, reasons: ['source-changed'],
+    inputChanges: [{ file: 'active/inc/removed.h', change: 'removed' }],
+    inputChangesTruncated: false, artifacts: { hex: { exists: true } }
+  }, scope);
+  assert.strictEqual(relevantHeader.required, true);
+});
+
 test('build input snapshot ignores clean-file timestamp touches and detects dirty edits', () => {
   const fs = require('fs');
   const os = require('os');
@@ -733,6 +922,15 @@ test('build input snapshot ignores clean-file timestamp touches and detects dirt
     git(['add', 'main.c']);
     const layout = { relHex: 'out.hex', relAxf: 'out.axf', projectFile: path.join(root, 'b_01.uvproj') };
     const first = state.inputSnapshot(root, { layout, flavor: 'f429', target: 'Flash', nativeOn: false });
+    const caseVariant = Object.assign({}, layout, {
+      projectFile: process.platform === 'win32'
+        ? layout.projectFile.charAt(0).toLowerCase() + layout.projectFile.slice(1) : layout.projectFile
+    });
+    const caseVariantInput = state.inputSnapshot(root, {
+      layout: caseVariant, flavor: 'f429', target: 'Flash', nativeOn: false
+    });
+    assert.strictEqual(caseVariantInput.digest, first.digest);
+    assert.deepStrictEqual(state.compareSnapshots(first, caseVariantInput).reasons, []);
     assert.ok(/^b:/.test(first.files['main.c']));
     const future = new Date(Date.now() + 5000);
     fs.utimesSync(source, future, future);
@@ -742,6 +940,58 @@ test('build input snapshot ignores clean-file timestamp touches and detects dirt
     const edited = state.inputSnapshot(root, { layout, flavor: 'f429', target: 'Flash', nativeOn: false });
     assert.notStrictEqual(edited.digest, first.digest);
   } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('build plan summarizes removed inputs instead of mixing deleted directories into active changes', async () => {
+  const { buildPlanTool } = require('../src/extension');
+  const state = require('../src/build_state');
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'zkz-build-plan-removed-'));
+  const previousFolders = vscodeMock.workspace.workspaceFolders;
+  const previousExecute = vscodeMock.commands.executeCommand;
+  try {
+    const project = path.join(root, 'Project', 'MDK-ARM(uV4)', 'b_01.uvproj');
+    fs.mkdirSync(path.dirname(project), { recursive: true });
+    fs.writeFileSync(project, '<Project><Targets><Target><TargetName>Flash</TargetName></Target></Targets></Project>', 'utf8');
+    vscodeMock.workspace.workspaceFolders = [{ uri: { fsPath: root } }];
+    const layout = resolveKeilLayout(root);
+    const current = state.inputSnapshot(root, {
+      layout: layout, flavor: layout.flavor, target: layout.defaultTarget, nativeOn: false
+    });
+    for (const rel of [layout.relHex, layout.relAxf]) {
+      fs.mkdirSync(path.dirname(path.join(root, rel)), { recursive: true });
+      fs.writeFileSync(path.join(root, rel), 'artifact', 'utf8');
+    }
+    const artifacts = state.artifactSnapshot(root, layout);
+    const previous = JSON.parse(JSON.stringify(current));
+    for (let i = 0; i < 40; i++) previous.files['deleted/dir-' + i + '/old.c'] = 'b:dead';
+    previous.digest = 'removed-directory-snapshot';
+    state.writeBuildState(root, {
+      version: 1, status: 'success', action: 'build', flavor: layout.flavor, target: layout.defaultTarget,
+      input: previous, artifacts: artifacts,
+      result: { exitCode: 0, diagnostics: [], summary: { errors: 0, warnings: 0 }, verified: true }
+    });
+    vscodeMock.commands.executeCommand = async (name) => name === 'zkz-code.agentTargetInputs' ? {
+      available: true, root: root, files: [path.join(root, 'active', 'main.c')],
+      sourceDirectories: [path.join(root, 'active')], includeDirectories: [path.join(root, 'active', 'inc')]
+    } : undefined;
+    const view = await buildPlanTool({});
+    assert.strictEqual(view.changes.total, 0);
+    assert.strictEqual(view.changes.sources.length, 0);
+    assert.strictEqual(view.changes.other.length, 0);
+    assert.strictEqual(view.changes.removed.count, 40);
+    assert.strictEqual(view.changes.removed.relevantCount, 0);
+    assert.strictEqual(view.changes.removed.ignoredCount, 40);
+    assert.strictEqual(view.changes.removed.files.length, 8);
+    assert.strictEqual(view.changes.removed.truncated, true);
+    assert.strictEqual(view.required, false);
+    assert.strictEqual(view.canFastSkip, true);
+    assert.ok(!view.reasons.includes('source-changed'));
+    assert.deepStrictEqual(view.nextActions, []);
+  } finally {
+    vscodeMock.workspace.workspaceFolders = previousFolders;
+    vscodeMock.commands.executeCommand = previousExecute;
     fs.rmSync(root, { recursive: true, force: true });
   }
 });
@@ -966,7 +1216,8 @@ test('each extension registers its own mcp name', () => {
   assert.ok(native.indexOf("require('../../zkz-code") < 0);
   assert.ok(native.indexOf("'zkz-keil.agentStatus'") >= 0);
   assert.ok(native.indexOf("'zkz-code.agentContext'") >= 0);
-  assert.ok(code.indexOf('zkz-keil') < 0);
+  assert.ok(code.indexOf("require('../../zkz-keil") < 0);
+  assert.ok(code.indexOf("'zkz-code.agentArmccPlan'") >= 0);
   assert.ok(code.indexOf('zkz-native') < 0);
   assert.ok(keil.indexOf("require('../../zkz-code") < 0);
   assert.ok(keil.indexOf("'zkz-code.agentImpact'") >= 0);

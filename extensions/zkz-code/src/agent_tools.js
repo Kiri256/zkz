@@ -15,7 +15,7 @@ const { runClangdCheck, runClangdChecks, runClangdNavigation } = require('./clan
 const { switchFlavor } = require('./flavor_switch');
 const { buildVariantContext, variantSignature, compileInitialMacros } = require('./variant_context');
 const { listConfigurations, compileArguments, resolveTargetConfiguration } = require('./compile_commands');
-const { affectedTranslationUnits, normFile } = require('./include_graph');
+const { affectedTranslationUnits, includeDirs, normFile } = require('./include_graph');
 const {
   codeContextView,
   fileContextView,
@@ -142,6 +142,29 @@ function getCodeContextTool(args) {
   return codeContextView(buildCodeContext(activeRoot()), args, {
     defaultMacroNames: require('./lists').loadWorkspaceLists().macroKeys
   });
+}
+
+/** 返回指定机型和 Target 的直接源文件、源码目录和头文件搜索目录，供其他扩展判断删除路径是否相关。 */
+function targetInputsTool(args) {
+  const root = activeRoot();
+  const config = resolveTargetConfiguration(root, { flavor: args && args.flavor, target: args && args.target });
+  const entries = config.built && Array.isArray(config.built.entries) ? config.built.entries : [];
+  const files = entries.map((item) => path.resolve(item.file));
+  const includeDirectories = new Set();
+  for (const entry of entries) {
+    for (const directory of includeDirs(entry.arguments)) includeDirectories.add(path.resolve(directory));
+  }
+  const sourceDirectories = Array.from(new Set(files.map((file) => path.dirname(file))));
+  return {
+    schema: 1,
+    readOnly: true,
+    available: true,
+    root: root,
+    configuration: { flavor: config.flavor, target: config.target, project: config.projectFile },
+    files: files,
+    sourceDirectories: sourceDirectories,
+    includeDirectories: Array.from(includeDirectories)
+  };
 }
 
 /** 列出 F429、H750 的工程、Target 和当前选择，不写文件。 */
@@ -371,6 +394,65 @@ function settleVerification(checked, sourceDigest, afterSourceDigest, checkedRev
   });
 }
 
+/** 判断参数是否包含至少一项 yt_version 宏覆盖。 */
+function hasMacroOverrides(args) {
+  return !!(args && args.overrides && typeof args.overrides === 'object'
+    && !Array.isArray(args.overrides) && Object.keys(args.overrides).length);
+}
+
+/** 把公共命令字符串结果转成对象；不是对象时返回 null。 */
+function commandObject(value) {
+  if (value && typeof value === 'object') return value;
+  try {
+    const parsed = JSON.parse(String(value || ''));
+    return parsed && typeof parsed === 'object' ? parsed : null;
+  } catch (_) { return null; }
+}
+
+/** 经 zkz-keil 公共命令运行真实 ARMCC，并把结果补成 check_cpp 的统一结构。 */
+async function verifyCppWithArmcc(root, file, args, source) {
+  let revision = '';
+  try { revision = buildCodeContext(root).revision; } catch (_) { /* 配置可能只存在于虚拟参数中 */ }
+  const common = {
+    schema: 1, revision: revision, file: file, fileDigest: source.digest,
+    configurationMode: hasMacroOverrides(args) || args.flavor != null || args.target != null ? 'virtual' : 'current',
+    writesWorkspace: false, compileCommandsRefreshed: false, overrides: args.overrides || {}
+  };
+  if (args.compiler === 'clangd' && hasMacroOverrides(args)) {
+    return failedVerification('armcc-required', 'overrides 必须用真实 ARMCC 校验，不能由 clangd 结果代替', common);
+  }
+  let raw;
+  try {
+    raw = await vscode.commands.executeCommand('zkz-keil.agentArmccCheck', {
+      file: file, flavor: args.flavor, target: args.target,
+      overrides: args.overrides || {}, timeoutMs: args.timeoutMs || 45000,
+      allowPreincludeRisk: !!args.allowPreincludeRisk
+    });
+  } catch (error) {
+    return failedVerification('armcc-unavailable', '无法调用 zkz-keil 的真实 ARMCC 校验: '
+      + String(error && error.message ? error.message : error), common);
+  }
+  const result = commandObject(raw);
+  if (!result) return failedVerification('armcc-unavailable', 'zkz-keil 没有返回 ARMCC 结果', common);
+  if (!result.verified) {
+    return failedVerification(result.state || 'armcc-unavailable', result.error || 'ARMCC 校验未确认', Object.assign({}, common, {
+      configuration: result.configuration || null, compiler: result.compiler || null,
+      preinclude: result.preinclude || null, fidelity: result.fidelity || null,
+      diagnostics: result.diagnostics || [], summary: result.summary || { errors: 0, warnings: 0 }
+    }));
+  }
+  const summary = Object.assign({ errors: 0, warnings: 0, information: 0, hints: 0, unknown: 0 }, result.summary || {});
+  const checked = Object.assign({}, common, result, {
+    summary: summary,
+    message: result.state === 'clean' ? '真实 ARMCC 编译通过'
+      : (result.state === 'warnings' ? '真实 ARMCC 编译通过，有警告' : '真实 ARMCC 编译失败')
+  });
+  // ARMCC 结果不使用 clangd 基线；覆盖配置之间不会把诊断误判成新增或原有。
+  return checkCppView(checked, args, {
+    delta: { available: false, reason: 'compiler-verification-has-no-shared-baseline' }
+  });
+}
+
 /** 刷新落后的数据库并用独立 clangd 校验文件，返回当前版本结果。 */
 async function verifyCppTool(args) {
   const file = resolveFileArg(args, '');
@@ -378,6 +460,8 @@ async function verifyCppTool(args) {
   const root = rootForFile(file);
   const firstSource = readSource(file);
   if (!firstSource.exists) throw new Error('文件不存在: ' + file);
+  const armccRequested = !!args && (args.compiler === 'armcc' || hasMacroOverrides(args));
+  if (armccRequested) return verifyCppWithArmcc(root, file, args, firstSource);
 
   if (args && (args.flavor != null || args.target != null)) {
     let variant;
@@ -1692,6 +1776,7 @@ async function switchFlavorTool(args) {
 
 module.exports = {
   getCodeContextTool,
+  targetInputsTool,
   listConfigurationsTool,
   fileContextTool,
   explainPreprocessorTool,

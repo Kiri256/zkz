@@ -18,6 +18,7 @@ const DEFAULTS = {
   },
   keil: {
     uv4Path: 'D:/ruanjian/keil/UV4/UV4.exe',
+    armccPath: '',
     gdbPath: 'D:/ruanjian/arm-gnu-toolchain-15.2.rel1-mingw-w64-i686-arm-none-eabi/bin/arm-none-eabi-gdb.exe',
     packRoot: 'D:/ruanjian/Keil/Packs/Keil',
     speedKHz: 6000,
