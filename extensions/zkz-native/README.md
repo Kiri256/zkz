@@ -83,7 +83,7 @@ stamp 的失效条件包括算法版本、HEAD、分支、编码映射内容和�
 
 库源文件也保留元数据快照，只在变化时检查编码。已有库告警会在其他文件更新及缓存命中时继续保留，修复对应库文件后清除。项目辅助文件每次重新枚举，能发现 Git 忽略的新增链接脚本。普通业务文件的新建仍遵循 Git ignore；已经复制的文件即使被忽略，后续修改和删除仍会检查。
 
-缓存正确性、冷启动与重复操作耗时的检查见源码仓库中的 `extensions/validation.md`（三个扩展验收指南）。性能数据 `.zkz/run/performance.jsonl` 当前记录编码表构建、编烧树同步、compile_commands 生成，以及本地配置替身的准备和恢复（`zkz-native.localConfig`）。不记录每次 Git clean/smudge 耗时；Git 性能应单独计时。
+缓存正确性、冷启动与重复操作耗时的检查见源码仓库中的 `extensions/validation.md`（三个扩展验收指南）。性能数据 `.zkz/run/performance.jsonl` 记录编码表构建、编烧树同步、compile_commands 生成、各扩展 MCP 调用，以及本地配置替身的准备和恢复（`zkz-native.localConfig`）。`timings` 分开记录目录移动、Git 索引解除 skip 位、检出、刷新、还原和重新打 `skip-worktree` 等步骤。`update-index --refresh` 保持独立执行，确保连续 `reset` 前索引状态可靠。不记录每次 Git clean/smudge 耗时；Git 性能应单独计时。
 
 编烧树日志增加 `gitListMs`、`sourceScanMs`、`targetCheckMs` 和 `sourceReuse`。前三项分别记录 Git 文件枚举、源文件元数据及项目扫描、目标文件元数据检查耗时；`sourceReuse` 为真表示这次沿用了已跟踪文件的 blob 戳。总 `ms` 还包含配置、链接处理、转码写入等开销。
 

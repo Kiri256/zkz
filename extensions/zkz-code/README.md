@@ -42,6 +42,8 @@ MCP 协议在 `extensions/shared/agent_mcp.js`。本扩展启动时单独注册�
 
 影响面缓存、影响面基线和 `check_cpp` 基线保存在工程 `.zkz/run/`，重载窗口后仍可复用。`check_cpp` 摘要一旦有基线，默认只返回相对上次新增的诊断；`showAll=true` 返回当前全部诊断。`zkz_check_impact` 的 `modules` 可按目录或子模块筛选，截断时按模块轮转选择而不是只取路径最前面的单元；`background=true` 立即返回 `jobId`，用 `zkz_job action=status` 查询 `discovered / checking-header / checking / complete` 进度和最终结果。`zkz_symbol_context` 用同一份编译参数启动独立 clangd，返回定义、引用、头文件链接和调用层次，不读取或写入 clangd 后台索引。
 
+单文件 `zkz_check_cpp` 的 clangd 路径按工程、clangd 启动参数和编译参数复用只读诊断进程。每次检查仍以新的版本打开当前文本，只接受该版本诊断；配置变化时另建会话，超时、进程退出或扩展停用时销毁会话。
+
 影响面按翻译单元持久化 clangd 结果，键包含该单元的传递依赖摘要、编译参数、Target、宏表和 clangd 可执行文件版本信息；整次调用失效时，依赖未变化的单元仍可复用。`check_cpp` 首次没有基线且文件相对 Git HEAD 已修改时，会读取 `git.path` 指向的 Git 从 HEAD 旧文本建立基线，再只返回新增诊断；`seedBaseline=false` 可关闭。`zkz_macro_impact` 修改拟改宏的 `yt_version.h` 文本并重新解析依赖宏，比较修改前后各文件条件分支的 `active / inactive / unknown` 状态，返回变化文件、行号和条件。
 
 `zkz_branch_matrix` 默认读取 Git 改动行，也可以用 `changes` 显式指定文件和行范围。`scenarios` 中的每个场景可指定 F429/H750、Target 和 `overrides`；省略 `scenarios` 时读取 `.zkz/settings.jsonc` 的 `code.branchMatrix.scenarios`，没有预设时分析当前配置，`includeCurrent=true` 可在预设前补当前配置。覆盖只改写 `yt_version.h` 中每个宏的首个定义，后续客户块和组合机型块的 `#undef/#define` 仍按源码执行。结果逐个场景返回 `requested / effective / overriddenLater` 和常用宏最终值；源文件先判断是否属于该场景的 Keil Target，再计算 `active / inactive / unknown / not-in-target`。默认把状态相同的连续行合并成 `ranges`，并给出每个场景的生效行数和文件级中文结论；`detail=full` 额外返回逐行 `lines` 和条件帧。头文件只判断自身条件状态，不推导完整包含它的翻译单元。`maxFiles`、`maxLines` 限制扫描规模，截断时返回 `truncated=true`。
@@ -58,7 +60,7 @@ MCP 协议在 `extensions/shared/agent_mcp.js`。本扩展启动时单独注册�
 
 `.zkz/settings.jsonc` 的 `code.rtosStateMap.callbackOwners` 可为函数指针回调补充任务或中断归属，结构为 `callbackOwners.tasks.<任务名> = [函数名...]`、`callbackOwners.isrs.<中断名> = [函数名...]`；`ignoreStates` 可填状态名字符串或 `{ name, reason }`，命中的状态不进入结果并在 `ignoredStates` 中列明。`query` 可按变量、函数或文件过滤，`detail=full` 返回更多声明和访问点。静态结果会报告中断路径中的阻塞 FreeRTOS API、同一状态被任务和中断访问，以及多任务共享写入缺少共同保护等候选。函数指针未配置时、宏展开、汇编、间接写入和路径敏感的锁生命周期仍不在分析范围内，风险项需要人工或运行时复核。
 
-后台任务写入工程 `.zkz/run/jobs/`。任务接口统一由本扩展的 `zkz_job action=status`、`zkz_job action=cancel`、`zkz_job action=list` 提供，Keil 构建和 native 操作共享同一套任务记录；任务失去拥有者进程后标为 `interrupted`，支持合作式取消并自动清理超量或过期文件。每次 MCP 调用记录到 `.zkz/run/mcp-metrics.json`，包含耗时、响应大小和缓存命中；`zkz_cache_status` 汇总缓存条目、文件大小、任务数量和命中率；缓存裁剪通过 VS Code 命令 `zkz-code.pruneCaches` 执行。`zkz_symbol_impact` 从 Git diff 改动行匹配 `documentSymbol` 中的函数，再查询引用和调用层次，区分直接受影响文件并报告调用图可能漏报的置信限制。
+后台任务索引写入工程 `.zkz/run/jobs/`，完整结果分层写入 `.zkz/run/job-results/`；索引只保留状态、进度和结果摘要，`detail=full` 时再按任务号读取完整结果。任务接口统一由本扩展的 `zkz_job action=status`、`zkz_job action=cancel`、`zkz_job action=list` 提供，Keil 构建和 native 操作共享同一套任务记录；任务失去拥有者进程后标为 `interrupted`，支持合作式取消并自动清理超量、过期任务及其完整结果。每次 MCP 调用记录到 `.zkz/run/performance.jsonl` 的 `mcp.call`，同时保留 `.zkz/run/mcp-metrics.json` 聚合指标；`zkz_cache_status` 汇总缓存条目、文件大小、任务和完整结果大小以及命中率；缓存裁剪通过 VS Code 命令 `zkz-code.pruneCaches` 执行。`zkz_symbol_impact` 从 Git diff 改动行匹配 `documentSymbol` 中的函数，再查询引用和调用层次，区分直接受影响文件并报告调用图可能漏报的置信限制。
 
 ## 宏表
 
@@ -106,7 +108,7 @@ Agent 的指定机型分析和虚拟校验另建临时表，不替换这张表�
 
 `macroKeys` 读真源 `.zkz/settings.jsonc` 的 `lists`。同一节的 `libraryDirNames` 给 zkz-native 决定编烧树里哪些目录做成链接。
 
-`compile_commands` 使用 `fast-xml-parser` 校验并解析工程 XML，支持属性、注释、CDATA、自闭合节点和数字实体；只从 `Project/Targets/Target` 选择编译目标，忽略调试选项中的嵌套 Target。Cads 支持实际工程的 `TargetArmAds` 层级。格式损坏时报告行号，避免生成部分数据库。工程 XML、目录、机型和目标没变时，先用内存里的结果，没有再读 `.zkz/run/compile-commands-cache.json`。两边都没有才解析，并写回内存和这个文件。内容和现有 `compile_commands.json` 相同时不改写。
+`compile_commands` 使用 `fast-xml-parser` 校验并解析工程 XML，支持属性、注释、CDATA、自闭合节点和数字实体；只从 `Project/Targets/Target` 选择编译目标，忽略调试选项中的嵌套 Target。Cads 支持实际工程的 `TargetArmAds` 层级。格式损坏时报告行号，避免生成部分数据库。每个工程按最近使用保留最多 4 个槽位；索引在 `.zkz/run/compile-commands-cache.json`，数据在 `.zkz/run/compile-commands-cache/<key>.json`。工程 XML、目录、机型和目标不变时，先在内存槽位查找，没有再查磁盘对应槽位；都没有才解析，并写回内存与磁盘。内容和现有 `compile_commands.json` 相同时不改写。
 
 `MiscControls` 中能确定的 `-D`、`-U`、`-I`、预包含、C 标准和诊断类参数会转换或标记为仅诊断；`uC99/uGnu` 会转成 clang 语言标准。不能可靠映射的参数、CPU 预定义宏和 ARMCC/ARMCLANG 完整内置宏差异会写入 `unsupported`，不会静默当成完全等价。编译数据库标记已升级到 v2，旧标记会触发一次重建。
 

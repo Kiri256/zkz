@@ -15,6 +15,16 @@ function formatTimestamp(date) {
     + String(date.getUTCMilliseconds()).padStart(3, '0') + ' +0800';
 }
 
+/** 返回高精度计时起点，供调用方用 elapsedMs 计算耗时。扩展宿主、过滤进程和测试线程调用。 */
+function startTimer() {
+  return process.hrtime.bigint();
+}
+
+/** 返回从 startTimer 结果到当前时刻的毫秒数。扩展宿主、过滤进程和测试线程调用。 */
+function elapsedMs(start) {
+  return Number(process.hrtime.bigint() - start) / 1e6;
+}
+
 function record(root, phase, fields) {
   if (!root || !phase) return;
   try {
@@ -36,4 +46,4 @@ function record(root, phase, fields) {
   } catch (_) { /* performance logging must never affect the operation */ }
 }
 
-module.exports = { record, formatTimestamp };
+module.exports = { record, formatTimestamp, startTimer, elapsedMs };

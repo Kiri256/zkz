@@ -8,7 +8,10 @@ const { spawnSync } = require('child_process');
 const { buildStatus } = require('../src/status');
 const { prepareDevelopment, startDevelopment, preparePin, pinVersion } = require('../src/actions');
 const { checkEnvironment } = require('../src/environment');
-const { DEFAULT_COMPONENTS, validateComponents, looksLikeToolboxRoot } = require('../src/config');
+const {
+  GITMODULES_FILE, parseGitmodules, componentsFromGitmodules,
+  loadComponents, configReport, validateComponents, matchesBranch, matchesTag, looksLikeToolboxRoot
+} = require('../src/config');
 const { MCP_TOOLS, invokeMcpTool } = require('../src/mcp');
 const { handleMcp, portCandidates, startAgentBridge } = require('../../shared/agent_mcp');
 
@@ -79,7 +82,7 @@ function publishSecondVersion(fixture, root) {
 async function callMcpTool(name, args, repoRoot) {
   const response = await handleMcp({
     jsonrpc: '2.0', id: 7, method: 'tools/call', params: { name, arguments: args || {} }
-  }, MCP_TOOLS, (tool, input) => invokeMcpTool(tool, input, repoRoot), 'process-submodule-assistant');
+  }, MCP_TOOLS, (tool, input) => invokeMcpTool(tool, input, repoRoot), 'process-assistant');
   assert.strictEqual(response.status, 200);
   assert.strictEqual(response.body.result.isError, false, response.body.result.content[0].text);
   return JSON.parse(response.body.result.content[0].text);
@@ -87,22 +90,32 @@ async function callMcpTool(name, args, repoRoot) {
 
 /** 运行本扩展的端到端测试，结束时清理临时仓库并返回进程退出码。 */
 async function run() {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'process-submodule-assistant-'));
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'process-assistant-'));
   try {
     const manifest = JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'package.json'), 'utf8'));
     const extensionSource = fs.readFileSync(path.join(__dirname, '..', 'src', 'extension.js'), 'utf8');
     assert.strictEqual(manifest.name.startsWith('zkz-'), false);
-    assert.deepStrictEqual(portCandidates('process-submodule-assistant', ''), [48600]);
+    assert.deepStrictEqual(portCandidates('process-assistant', ''), [48600]);
     assert.strictEqual(looksLikeToolboxRoot(path.resolve(__dirname, '..', '..', '..')), true);
     for (const entry of manifest.contributes.commands) {
       assert(extensionSource.includes("registerCommand('" + entry.command + "'"), '未注册命令 ' + entry.command);
     }
     assert(extensionSource.includes("loadShared('agent_mcp')"), '未注册 MCP 服务');
+    const observed = [];
+    const timed = await handleMcp({
+      jsonrpc: '2.0', id: 1, method: 'tools/call',
+      params: { name: 'process_submodule_status', arguments: {} }
+    }, MCP_TOOLS, async () => '{"ok":true}', 'process-assistant', (event) => observed.push(event));
+    assert.strictEqual(timed.status, 200);
+    assert.strictEqual(observed.length, 1);
+    assert.strictEqual(observed[0].extension, 'process-assistant');
+    assert.strictEqual(observed[0].tool, 'process_submodule_status');
+    assert.strictEqual(observed[0].bytes, 11);
+    assert.ok(observed[0].ms >= 0);
 
     const fixture = createFixture(root);
     let status = await buildStatus(fixture.product);
     const screw = status.components.find((item) => item.name === 'screw');
-    assert.strictEqual(DEFAULT_COMPONENTS.length, 3);
     assert.strictEqual(status.components.length, 1);
     assert.strictEqual(status.mappingSource, 'product');
     assert.strictEqual(screw.initialized, true);
@@ -116,26 +129,41 @@ async function run() {
     assert.deepStrictEqual(report.counts, { error: 0, warning: 0, info: 0 });
     const init = await handleMcp({
       jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-11-25' }
-    }, MCP_TOOLS, (tool, input) => invokeMcpTool(tool, input, fixture.product), 'process-submodule-assistant');
-    assert.strictEqual(init.body.result.serverInfo.name, 'process-submodule-assistant');
+    }, MCP_TOOLS, (tool, input) => invokeMcpTool(tool, input, fixture.product), 'process-assistant');
+    assert.strictEqual(init.body.result.serverInfo.name, 'process-assistant');
     const listed = await handleMcp({ jsonrpc: '2.0', id: 2, method: 'tools/list', params: {} }, MCP_TOOLS, () => '');
     assert.deepStrictEqual(listed.body.result.tools.map((tool) => tool.name), [
-      'process_submodule_status', 'process_submodule_check',
+      'process_submodule_status', 'process_submodule_check', 'process_submodule_config',
       'process_submodule_start_development', 'process_submodule_pin_version'
     ]);
     const mcpStatus = await callMcpTool('process_submodule_status', {}, fixture.product);
     assert.strictEqual(mcpStatus.components[0].gitlink.committed, fixture.first);
     const mcpCheck = await callMcpTool('process_submodule_check', {}, fixture.product);
     assert.strictEqual(mcpCheck.ok, true);
+    const mcpConfig = await callMcpTool('process_submodule_config', {}, fixture.product);
+    assert.strictEqual(mcpConfig.mappingSource, 'product');
+    assert.deepStrictEqual(mcpConfig.added, ['screw']);
     const bridgeContext = {
       workspaceState: { get: () => undefined, update: async () => undefined },
       subscriptions: []
     };
+    fs.mkdirSync(path.join(fixture.product, '.cursor'), { recursive: true });
+    fs.writeFileSync(path.join(fixture.product, '.cursor', 'mcp.json'), JSON.stringify({ mcpServers: {
+      'process-submodule-assistant': { url: 'http://127.0.0.1:1/old' }
+    } }, null, 2) + '\n', 'utf8');
+    fs.mkdirSync(path.join(fixture.product, '.codex'), { recursive: true });
+    fs.writeFileSync(path.join(fixture.product, '.codex', 'config.toml'), [
+      '# >>> zkz mcp process-submodule-assistant',
+      '[mcp_servers.process-submodule-assistant]',
+      'url = "http://127.0.0.1:1/old"',
+      '# <<< zkz mcp process-submodule-assistant', ''
+    ].join('\n'), 'utf8');
     const bridge = await startAgentBridge({
       cursor: true,
       workspace: { workspaceFolders: [{ uri: { fsPath: fixture.product } }] }
     }, bridgeContext, {
-      name: 'process-submodule-assistant',
+      name: 'process-assistant',
+      legacyNames: ['process-submodule-assistant'],
       roots: [fixture.product],
       tools: MCP_TOOLS,
       invoke: (tool, input) => invokeMcpTool(tool, input, fixture.product)
@@ -143,9 +171,11 @@ async function run() {
     assert(bridge && bridge.url.startsWith('http://127.0.0.1:'));
     assert(bridgeContext.subscriptions.length > 0);
     const cursorConfig = JSON.parse(fs.readFileSync(path.join(fixture.product, '.cursor', 'mcp.json'), 'utf8'));
-    assert.strictEqual(cursorConfig.mcpServers['process-submodule-assistant'].url, bridge.url);
+    assert.strictEqual(cursorConfig.mcpServers['process-assistant'].url, bridge.url);
+    assert.strictEqual(cursorConfig.mcpServers['process-submodule-assistant'], undefined);
     const codexConfig = fs.readFileSync(path.join(fixture.product, '.codex', 'config.toml'), 'utf8');
-    assert(codexConfig.includes('[mcp_servers.process-submodule-assistant]'));
+    assert(codexConfig.includes('[mcp_servers.process-assistant]'));
+    assert.strictEqual(codexConfig.includes('process-submodule-assistant'), false);
     assert(codexConfig.includes(JSON.stringify(bridge.url)));
     for (const disposable of bridgeContext.subscriptions) disposable.dispose();
     const cliResult = spawnSync(process.execPath, [path.join(__dirname, '..', 'src', 'cli.js'), 'status', '--repo', fixture.product, '--json'], {
@@ -285,8 +315,62 @@ async function run() {
     assert.strictEqual(mcpPin.commit, mcpSecond);
     assert.strictEqual(mcpPin.stagedGitlink, mcpSecond);
 
+    const gitmodulesText = [
+      '[submodule "process_screw"]', '  path = process_screw', '  url = ../screw.git', '',
+      '[submodule "process_coat"]', '  path = "process_coat" # comment', '  url = ../coat.git', '',
+      '[submodule "library"]', '  path = Libraries', '  url = ../libs.git', '',
+      '[submodule "nested"]', '  path = modules/process_nested', '  url = ../nested.git', ''
+    ].join('\n');
+    assert.deepStrictEqual(parseGitmodules(gitmodulesText).map((item) => item.path), [
+      'process_screw', 'process_coat', 'Libraries', 'modules/process_nested'
+    ]);
+    const conventionProduct = path.join(root, 'convention-product');
+    fs.mkdirSync(conventionProduct);
+    git(conventionProduct, ['init', '-b', 'main']);
+    git(conventionProduct, ['config', 'user.name', 'Product User']);
+    git(conventionProduct, ['config', 'user.email', 'product@example.com']);
+    fs.writeFileSync(path.join(conventionProduct, GITMODULES_FILE), gitmodulesText, 'utf8');
+    git(conventionProduct, ['add', GITMODULES_FILE]);
+    git(conventionProduct, ['commit', '-m', 'add process submodules convention']);
+    git(conventionProduct, ['update-index', '--add', '--cacheinfo', '160000,' + fixture.first + ',process_screw']);
+    git(conventionProduct, ['update-index', '--add', '--cacheinfo', '160000,' + fixture.first + ',process_coat']);
+    git(conventionProduct, ['commit', '-m', 'add process gitlinks']);
+    const discovered = componentsFromGitmodules(conventionProduct).components;
+    assert.deepStrictEqual(discovered.map((item) => [item.name, item.path, item.branchPrefix, item.tagPrefix]), [
+      ['coat', 'process_coat', 'coat', 'coat-v'],
+      ['screw', 'process_screw', 'screw', 'screw-v']
+    ]);
+    const conventionStatus = await buildStatus(conventionProduct);
+    assert.strictEqual(conventionStatus.mappingSource, 'gitmodules');
+    assert.deepStrictEqual(conventionStatus.components.map((item) => item.name), ['coat', 'screw']);
+    fs.writeFileSync(path.join(conventionProduct, '.process-submodules.json'), JSON.stringify({ components: [
+      { name: 'coat', path: 'process_coat', branchPrefix: 'coat', tagPrefix: 'coat-release' },
+      { name: 'weld', path: 'process_weld', branchPrefix: 'weld', tagPrefix: 'weld-v' }
+    ] }), 'utf8');
+    const merged = loadComponents(conventionProduct);
+    assert.strictEqual(merged.source, 'product+gitmodules');
+    assert.deepStrictEqual(merged.components.map((item) => [item.name, item.tagPrefix]), [
+      ['coat', 'coat-release'], ['screw', 'screw-v'], ['weld', 'weld-v']
+    ]);
+    const reportConfig = configReport(conventionProduct);
+    assert.strictEqual(reportConfig.discoveredCount, 2);
+    assert.deepStrictEqual(reportConfig.overrides, ['coat']);
+    assert.deepStrictEqual(reportConfig.added, ['weld']);
+
+    const patterned = validateComponents([{
+      name: 'coat', path: 'process_coat', branchPrefix: '', tagPrefix: '',
+      branchPattern: '^coat(?:/|$)', tagPattern: '^coat-v\\d+\\.'
+    }])[0];
+    assert.strictEqual(matchesBranch('coat/fix', patterned), true);
+    assert.strictEqual(matchesBranch('coatfix', patterned), false);
+    assert.strictEqual(matchesTag('coat-v1.2.3', patterned), true);
+    assert.strictEqual(matchesTag('other-v1.2.3', patterned), false);
+    const emptyProduct = path.join(root, 'empty-product');
+    fs.mkdirSync(emptyProduct);
+    assert.deepStrictEqual(loadComponents(emptyProduct), { components: [], source: 'none', file: '' });
+
     assert.throws(() => validateComponents([{ name: 'screw', path: 'process_screw', branchPrefix: 'screw', tagPrefix: 'screw-v', commit: 'abc' }]), /不允许记录 commit/);
-    console.log('process-submodule-assistant tests passed');
+    console.log('process-assistant tests passed');
     return 0;
   } finally {
     fs.rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });

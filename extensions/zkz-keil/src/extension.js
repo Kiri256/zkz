@@ -255,7 +255,7 @@ async function runAgentBuildResult(action, args, onProgress, control) {
       },
       token: token,
       cancel() { }, progress: null,
-      timeoutMs: args && args.timeoutMs
+      timeoutMs: args && args.timeoutMs, force: !!(args && args.force)
     });
   } catch (e) {
     failure = e;

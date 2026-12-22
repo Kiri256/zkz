@@ -508,6 +508,7 @@ async function invokeAgentTool(name, args) {
 }
 
 function deactivate() {
+  try { require('./clangd_check').closeClangdSessions(); } catch (_) { /* ignore */ }
   try { status.deactivate(); } catch (_) { /* ignore */ }
   void vscode.commands.executeCommand('setContext', 'zkzCode.enabled', false);
 }

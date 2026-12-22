@@ -6,6 +6,7 @@ const { buildStatus } = require('./status');
 const { prepareDevelopment, startDevelopment, pinVersion } = require('./actions');
 const { checkEnvironment } = require('./environment');
 const { formatStatus, formatEnvironment } = require('./format');
+const { configReport } = require('./config');
 
 /** 解析命令行参数，返回位置参数和 --name 值映射；命令层同步调用。 */
 function parseArgs(argv) {
@@ -41,10 +42,11 @@ function emit(value, asJson, textFormatter) {
 function usage() {
   return [
     '用法:',
-    '  process-submodule-assistant status --repo <产品仓> [--json]',
-    '  process-submodule-assistant check --repo <产品仓> [--json]',
-    '  process-submodule-assistant start --repo <产品仓> --component <工艺> --base <分支或标签> --branch <新分支> [--json]',
-    '  process-submodule-assistant pin --repo <产品仓> --component <工艺> (--tag <标签> | --commit <提交号>) [--json]',
+    '  process-assistant status --repo <产品仓> [--json]',
+    '  process-assistant check --repo <产品仓> [--json]',
+    '  process-assistant config --repo <产品仓> [--json]',
+    '  process-assistant start --repo <产品仓> --component <工艺> --base <分支或标签> --branch <新分支> [--json]',
+    '  process-assistant pin --repo <产品仓> --component <工艺> (--tag <标签> | --commit <提交号>) [--json]',
     '',
     'start 会先获取 origin，再建立本地分支，不推送。',
     'pin 会更新子模块并只暂存产品仓 gitlink，不提交、不推送、不移动标签。'
@@ -63,6 +65,10 @@ async function main(argv) {
   const repoRoot = path.resolve(String(flags.repo || process.cwd()));
   if (command === 'status') {
     emit(await buildStatus(repoRoot), !!flags.json, formatStatus);
+    return 0;
+  }
+  if (command === 'config') {
+    emit(configReport(repoRoot), true);
     return 0;
   }
   if (command === 'check') {

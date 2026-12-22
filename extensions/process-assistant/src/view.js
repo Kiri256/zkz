@@ -53,7 +53,7 @@ function componentChildren(component) {
   }
   const repo = component.repository;
   items.push(detailItem('当前提交', repo.shortCommit + (repo.subject ? ' · ' + repo.subject : ''), 'git-commit'));
-  items.push(detailItem('当前分支', repo.branch ? repo.branch.name + (repo.branch.matchesPrefix ? '' : ' · 前缀不匹配') : 'detached HEAD', repo.branch && !repo.branch.matchesPrefix ? 'warning' : 'git-branch'));
+  items.push(detailItem('当前分支', repo.branch ? repo.branch.name + (repo.branch.matchesPrefix ? '' : ' · 规则不匹配') : 'detached HEAD', repo.branch && !repo.branch.matchesPrefix ? 'warning' : 'git-branch'));
   items.push(detailItem('当前标签', repo.tags.atHead.length ? repo.tags.atHead.join(', ') + (repo.tags.mismatchedAtHead.length ? ' · 前缀不匹配' : '') : '无', repo.tags.mismatchedAtHead.length ? 'warning' : 'tag'));
   items.push(detailItem('产品仓已提交 gitlink', shortCommit(component.gitlink.committed), 'pin'));
   items.push(detailItem('产品仓已暂存 gitlink', shortCommit(component.gitlink.staged) + (component.relation.pendingPin ? ' · 待提交' : ''), 'pin'));

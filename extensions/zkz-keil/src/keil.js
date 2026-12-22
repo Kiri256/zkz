@@ -5,6 +5,7 @@ const fs = require('fs');
 const path = require('path');
 const { spawn } = require('child_process');
 const loadShared = require('./load_shared');
+const { record: recordPerf, startTimer, elapsedMs } = loadShared('perf');
 const { resolvePair } = loadShared('pair');
 const { resolveKeilLayout } = require('./keil_layout');
 const { isNativeInstalled } = loadShared('native_installed');
@@ -488,6 +489,9 @@ async function runBuild(pair, mode, token, emit, cancel, options) {
   const titles = buildPhaseTitles(mode, nativeOn);
   const startedAt = new Date().toISOString();
   const startMs = Date.now();
+  const buildStarted = startTimer();
+  const timings = {};
+  let mark = startTimer();
   const initialLayout = resolveKeilLayout(pair.root);
   const previous = buildState.readBuildState(pair.root);
   const baseline = previous && previous.status === 'running'
@@ -495,6 +499,37 @@ async function runBuild(pair, mode, token, emit, cancel, options) {
   const before = buildState.inputSnapshot(pair.root, {
     layout: initialLayout, flavor: initialLayout.flavor, target: initialLayout.defaultTarget, nativeOn: nativeOn
   });
+  timings.beforeSnapshotMs = elapsedMs(mark);
+  mark = startTimer();
+  const sincePrevious = previous && previous.input
+    ? buildState.compareSnapshots(previous.input, before)
+    : { same: false, reasons: ['no-previous-input'], changedFiles: [] };
+  const preBuild = {
+    same: !!sincePrevious.same,
+    reasons: sincePrevious.reasons || [],
+    changedCount: Array.isArray(sincePrevious.changedFiles) ? sincePrevious.changedFiles.length : 0,
+    changedFiles: Array.isArray(sincePrevious.changedFiles) ? sincePrevious.changedFiles.slice(0, 100) : [],
+    truncated: Array.isArray(sincePrevious.changedFiles) && sincePrevious.changedFiles.length > 100
+  };
+  timings.preBuildCompareMs = elapsedMs(mark);
+  mark = startTimer();
+  const currentArtifacts = buildState.artifactSnapshot(pair.root, initialLayout);
+  timings.artifactCheckMs = elapsedMs(mark);
+  const artifactCompare = previous && previous.artifacts
+    ? buildState.compareArtifacts(previous.artifacts, currentArtifacts)
+    : { same: false, reasons: ['no-previous-input'] };
+  const canReuse = mode === 'build' && !(options && options.force)
+    && previous && previous.status === 'success' && previous.result && previous.result.verified
+    && preBuild.same && artifactCompare.same && currentArtifacts.hex.exists;
+  if (canReuse) {
+    const totalMs = elapsedMs(buildStarted);
+    emit('无需编译：输入和产物均未变化');
+    recordPerf(pair.root, 'zkz-keil.buildReuse', {
+      ms: totalMs, action: mode, reason: 'up-to-date', flavor: initialLayout.flavor,
+      target: initialLayout.defaultTarget, timings: Object.assign({}, timings)
+    });
+    return 0;
+  }
   let finalized = false;
   const writeFailure = (error, timedOut) => {
     if (finalized) return;
@@ -505,6 +540,8 @@ async function runBuild(pair, mode, token, emit, cancel, options) {
       flavor: initialLayout.flavor, target: initialLayout.defaultTarget,
       projectFile: initialLayout.projectFile, nativeOn: nativeOn,
       startedAt: startedAt, finishedAt: finishedAt, durationMs: Date.now() - startMs, pid: process.pid,
+      timings: Object.assign({}, timings),
+      preBuild: preBuild,
       input: before, baselineDiagnostics: baseline,
       error: String(error && error.message ? error.message : error),
       result: { exitCode: timedOut ? 124 : 1, diagnostics: [], summary: { errors: timedOut ? 1 : 0, warnings: 0 } },
@@ -521,13 +558,18 @@ async function runBuild(pair, mode, token, emit, cancel, options) {
   });
   let prep = { native: false };
   try {
-    if (nativeOn) {
-      await withPhase(titles[0], token, cancel, async () => {
-        throwIfCancelled(token);
+    mark = startTimer();
+    try {
+      if (nativeOn) {
+        await withPhase(titles[0], token, cancel, async () => {
+          throwIfCancelled(token);
+          prep = await prepareBuildTree(pair, emit, options && options.operationToken);
+        });
+      } else {
         prep = await prepareBuildTree(pair, emit, options && options.operationToken);
-      });
-    } else {
-      prep = await prepareBuildTree(pair, emit, options && options.operationToken);
+      }
+    } finally {
+      timings.prepareMs = elapsedMs(mark);
     }
     throwIfCancelled(token);
     return await withPhase(titles[titles.length - 1], token, cancel, async (progress) => {
@@ -548,15 +590,19 @@ async function runBuild(pair, mode, token, emit, cancel, options) {
       emit('============================================');
       emit('');
       let keilCode;
+      mark = startTimer();
       try {
         keilCode = await spawnUv4(keilExe, args, logFile, layout.projectDir, token, emit,
           (options && options.timeoutMs) || buildTimeoutMs(pair.root));
       } catch (e) {
+        timings.uv4Ms = elapsedMs(mark);
         writeFailure(e, e && e.code === 'ZKZ_BUILD_TIMEOUT');
         throw e;
       }
+      timings.uv4Ms = elapsedMs(mark);
       emit('');
       emit('============================================');
+      mark = startTimer();
       const exitCode = summarizeBuild(logFile, layout.projectDir, keilCode, emit);
       if (!exitCode && prep && prep.native) copyBuildArtifacts(pair.root, layout, emit);
       const trueLayout = resolveKeilLayout(pair.root);
@@ -571,12 +617,15 @@ async function runBuild(pair, mode, token, emit, cancel, options) {
       const artifacts = buildState.artifactSnapshot(pair.root, trueLayout);
       const status = exitCode ? 'failed' : (inputCompare.same ? 'success' : 'inputs-changed');
       const counts = diagnosticCounts(diagnostics);
+      timings.analyzeMs = elapsedMs(mark);
       const finishedAt = new Date().toISOString();
       const state = {
         version: 1, updatedAt: finishedAt, status: status, action: mode,
         flavor: trueLayout.flavor, target: trueLayout.defaultTarget,
         projectFile: trueLayout.projectFile, nativeOn: nativeOn,
         startedAt: startedAt, finishedAt: finishedAt, durationMs: Date.now() - startMs, pid: process.pid,
+        timings: Object.assign({}, timings),
+        preBuild: preBuild,
         input: before, baselineDiagnostics: baseline,
         result: {
           exitCode: exitCode, diagnostics: diagnostics, summary: counts,

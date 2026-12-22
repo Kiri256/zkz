@@ -7,11 +7,12 @@ const crypto = require('crypto');
 const { spawnSync } = require('child_process');
 const vscode = require('vscode');
 const loadShared = require('./load_shared');
+const { record: recordPerf, startTimer, elapsedMs } = loadShared('perf');
 const { resolveMacroRoot, parseFullMacroTable, getYtVersionText } = require('./macros');
 const { buildCodeContext, readSource, compileCommandCovers } = require('./code_context');
 const { explainPreprocessor } = require('./preprocessor');
 const { requestCompileCommands } = require('./refresh_controller');
-const { runClangdCheck, runClangdChecks, runClangdNavigation } = require('./clangd_check');
+const { runClangdCheck, runClangdCheckReusable, runClangdChecks, runClangdNavigation } = require('./clangd_check');
 const { switchFlavor } = require('./flavor_switch');
 const { buildVariantContext, variantSignature, compileInitialMacros } = require('./variant_context');
 const { listConfigurations, compileArguments, resolveTargetConfiguration } = require('./compile_commands');
@@ -409,8 +410,48 @@ function commandObject(value) {
   } catch (_) { return null; }
 }
 
+/** 记录一次 clangd 检查耗时；检查异常仍原样抛给调用方。扩展宿主调用。 */
+async function timedCppClangdCheck(root, mode, options) {
+  const started = startTimer();
+  try {
+    const checked = await runClangdCheckReusable(options);
+    recordPerf(root, 'zkz-code.checkCpp.clangd', {
+      ms: elapsedMs(started), mode: mode, state: checked.state,
+      confirmed: !!checked.confirmed, diagnostics: Array.isArray(checked.diagnostics) ? checked.diagnostics.length : 0,
+      reusedSession: !!checked.reusedSession, sessionChecks: checked.sessionChecks || 0
+    });
+    return checked;
+  } catch (error) {
+    recordPerf(root, 'zkz-code.checkCpp.clangd', {
+      ms: elapsedMs(started), mode: mode, ok: false,
+      error: String(error && error.message ? error.message : error).slice(0, 200)
+    });
+    throw error;
+  }
+}
+
 /** 经 zkz-keil 公共命令运行真实 ARMCC，并把结果补成 check_cpp 的统一结构。 */
 async function verifyCppWithArmcc(root, file, args, source) {
+  const started = startTimer();
+  try {
+    const result = await verifyCppWithArmccRequest(root, file, args, source);
+    recordPerf(root, 'zkz-code.checkCpp.armcc', {
+      ms: elapsedMs(started), state: result.state, verified: !!result.verified,
+      errors: result.summary ? Number(result.summary.errors) || 0 : 0,
+      warnings: result.summary ? Number(result.summary.warnings) || 0 : 0
+    });
+    return result;
+  } catch (error) {
+    recordPerf(root, 'zkz-code.checkCpp.armcc', {
+      ms: elapsedMs(started), ok: false,
+      error: String(error && error.message ? error.message : error).slice(0, 200)
+    });
+    throw error;
+  }
+}
+
+/** 请求 zkz-keil 执行真实 ARMCC 检查并整理返回值。扩展宿主调用。 */
+async function verifyCppWithArmccRequest(root, file, args, source) {
   let revision = '';
   try { revision = buildCodeContext(root).revision; } catch (_) { /* 配置可能只存在于虚拟参数中 */ }
   const common = {
@@ -492,7 +533,7 @@ async function verifyCppTool(args) {
     const settings = clangdSettings(root);
     let checked;
     try {
-      checked = await runClangdCheck({
+      checked = await timedCppClangdCheck(root, 'virtual', {
         root: root,
         file: file,
         text: source.text,
@@ -500,6 +541,7 @@ async function verifyCppTool(args) {
         clangdArgs: settings.args,
         fallbackFlags: settings.fallbackFlags,
         compileCommands: [entry],
+        sessionRevision: checkedSignature,
         timeoutMs: args.timeoutMs
       });
     } catch (e) {
@@ -607,13 +649,14 @@ async function verifyCppTool(args) {
   } catch (_) { /* 使用已经验证可用的磁盘编译数据库 */ }
   let checked;
   try {
-    checked = await runClangdCheck({
+    checked = await timedCppClangdCheck(root, 'workspace', {
       root: root,
       file: file,
       text: source.text,
       command: settings.command,
       clangdArgs: settings.args,
       fallbackFlags: settings.fallbackFlags,
+      sessionRevision: checkedRevision,
       timeoutMs: args && args.timeoutMs
     });
   } catch (e) {
@@ -1257,26 +1300,7 @@ function jobListTool(args) {
 
 /** 压缩后台任务结果，只保留类型、大小、顶层字段和少量摘要，完整结果需显式请求。 */
 function compactJobResult(value) {
-  if (value == null) return null;
-  if (typeof value !== 'object') return String(value).slice(0, 512);
-  let bytes = 0;
-  try { bytes = Buffer.byteLength(JSON.stringify(value), 'utf8'); } catch (_) { bytes = 0; }
-  const out = { bytes, type: Array.isArray(value) ? 'array' : 'object' };
-  if (Array.isArray(value)) {
-    out.items = value.length;
-    return out;
-  }
-  out.fields = Object.keys(value).slice(0, 12);
-  for (const key of ['state', 'status', 'success', 'ok', 'verified', 'revision']) {
-    const item = value[key];
-    if (typeof item === 'string') out[key] = item.slice(0, 120);
-    else if (typeof item === 'number' || typeof item === 'boolean') out[key] = item;
-  }
-  for (const key of ['summary', 'coverage', 'counts']) {
-    const item = value[key];
-    if (item && typeof item === 'object' && JSON.stringify(item).length <= 800) out[key] = item;
-  }
-  return out;
+  return jobs.compactJobResult(value);
 }
 
 /** 统一执行后台任务 status、cancel、list，并默认压缩完整结果返回体积。扩展宿主调用。 */

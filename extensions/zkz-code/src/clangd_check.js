@@ -271,6 +271,294 @@ function runClangdCheck(options) {
   }));
 }
 
+const reusableClangdSessions = new Map();
+const spawnSessionIds = new WeakMap();
+let nextSpawnSessionId = 1;
+const CLANGD_SESSION_LIMIT = 2;
+const CLANGD_SESSION_IDLE_MS = 60000;
+
+/** 返回函数实现的稳定会话标识，便于测试注入和避免不同函数误复用。 */
+function spawnSessionId(fn) {
+  if (!fn) return 0;
+  if (!spawnSessionIds.has(fn)) spawnSessionIds.set(fn, nextSpawnSessionId++);
+  return spawnSessionIds.get(fn);
+}
+
+/** 把单文件编译参数转换成 clangd 初始化选项，供独立会话生成稳定缓存键。 */
+function compilationDatabaseChanges(options) {
+  const changes = {};
+  for (const entry of (Array.isArray(options.compileCommands) ? options.compileCommands : [])) {
+    if (!entry || !entry.file || !entry.directory || !Array.isArray(entry.arguments)) continue;
+    changes[path.resolve(entry.file)] = {
+      workingDirectory: path.resolve(entry.directory),
+      compilationCommand: entry.arguments.map(String)
+    };
+  }
+  return changes;
+}
+
+/** 生成可复用 clangd 会话键；配置、根目录或启动方式变化时不复用。 */
+function clangdSessionKey(options, root, args, changes) {
+  const normalizedChanges = Object.keys(changes).sort().map((key) => [key, changes[key]]);
+  return JSON.stringify([
+    process.platform, root, options.command || 'clangd', args,
+    Array.isArray(options.fallbackFlags) ? options.fallbackFlags : [], options.sessionRevision || '',
+    spawnSessionId(options.spawnImpl), normalizedChanges
+  ]);
+}
+
+/** 管理一个只读 clangd 诊断会话；请求串行执行，超时或退出后整会话作废。 */
+class ClangdCheckSession {
+  constructor(options, root, args, changes, key) {
+    this.key = key;
+    this.root = root;
+    this.command = options.command || 'clangd';
+    this.args = args;
+    this.changes = changes;
+    this.fallbackFlags = Array.isArray(options.fallbackFlags) ? options.fallbackFlags : [];
+    this.spawnImpl = options.spawnImpl || spawn;
+    this.initTimeoutMs = Math.min(120000, Math.max(1000, Number(options.timeoutMs) || 45000));
+    this.child = null;
+    this.reader = new LspMessageReader();
+    this.stderr = '';
+    this.pending = null;
+    this.closed = false;
+    this.version = 0;
+    this.checks = 0;
+    this.queue = Promise.resolve();
+    this.active = 0;
+    this.idleTimer = null;
+    this.startTimer = null;
+    this.startReject = null;
+    this.ready = this.start();
+    this.ready.catch(() => { /* 调用方通过 enqueue 收到错误 */ });
+  }
+
+  start() {
+    return new Promise((resolve, reject) => {
+      this.startReject = reject;
+      try {
+        this.child = this.spawnImpl(this.command, this.args, {
+          cwd: this.root, windowsHide: true, stdio: ['pipe', 'pipe', 'pipe']
+        });
+      } catch (error) {
+        this.closed = true;
+        reject(error);
+        return;
+      }
+      const child = this.child;
+      if (child.stdin && child.stdin.on) child.stdin.on('error', () => { /* 由 exit/error 统一处理 */ });
+      child.on('error', (error) => {
+        const wrapped = new Error('无法启动 clangd（' + this.command + '）: ' + String(error && error.message ? error.message : error));
+        wrapped.code = error && error.code;
+        this.fail(wrapped);
+      });
+      child.on('exit', (code, signal) => {
+        if (!this.closed) this.fail(new Error('clangd 会话提前退出（code=' + code + ', signal=' + (signal || '') + '）'));
+      });
+      child.stdout.on('data', (chunk) => {
+        try {
+          for (const message of this.reader.push(chunk)) this.onMessage(message, resolve);
+        } catch (error) { this.fail(error); }
+      });
+      child.stderr.on('data', (chunk) => {
+        this.stderr += Buffer.from(chunk).toString('utf8');
+        if (this.stderr.length > 32000) this.stderr = this.stderr.slice(-16000);
+      });
+      this.startTimer = setTimeout(() => {
+        this.fail(new Error('clangd 初始化未在 ' + this.initTimeoutMs + 'ms 内完成'));
+      }, this.initTimeoutMs);
+      try {
+        this.send({
+          jsonrpc: '2.0', id: 1, method: 'initialize',
+          params: {
+            processId: process.pid, rootUri: pathToFileURL(this.root).href,
+            capabilities: { textDocument: { publishDiagnostics: { versionSupport: true, relatedInformation: false } } },
+            initializationOptions: {
+              clangdFileStatus: false, compilationDatabasePath: this.root,
+              fallbackFlags: this.fallbackFlags, compilationDatabaseChanges: Object.keys(this.changes).length ? this.changes : undefined
+            }
+          }
+        });
+      } catch (error) { this.fail(error); }
+    });
+  }
+
+  send(message) {
+    if (this.closed || !this.child || !this.child.stdin) throw new Error('clangd 会话已结束');
+    writeMessage(this.child, message);
+  }
+
+  fail(error) {
+    if (this.closed) return;
+    this.closed = true;
+    if (this.startTimer) clearTimeout(this.startTimer);
+    this.startTimer = null;
+    if (this.idleTimer) clearTimeout(this.idleTimer);
+    this.idleTimer = null;
+    if (reusableClangdSessions.get(this.key) === this) reusableClangdSessions.delete(this.key);
+    const startReject = this.startReject;
+    this.startReject = null;
+    if (startReject) startReject(error);
+    const pending = this.pending;
+    this.pending = null;
+    if (pending) {
+      clearTimeout(pending.timer);
+      pending.reject(error);
+    }
+    try { if (this.child && this.child.stdin && !this.child.stdin.destroyed) this.child.stdin.end(); } catch (_) { /* ignore */ }
+    try { if (this.child && !this.child.killed) this.child.kill(); } catch (_) { /* ignore */ }
+  }
+
+  stop() {
+    this.closed = true;
+    if (this.startTimer) clearTimeout(this.startTimer);
+    this.startTimer = null;
+    if (this.idleTimer) clearTimeout(this.idleTimer);
+    this.idleTimer = null;
+    if (reusableClangdSessions.get(this.key) === this) reusableClangdSessions.delete(this.key);
+    const startReject = this.startReject;
+    this.startReject = null;
+    if (startReject) startReject(new Error('clangd 会话已关闭'));
+    const pending = this.pending;
+    this.pending = null;
+    if (pending) {
+      clearTimeout(pending.timer);
+      pending.reject(new Error('clangd 会话已关闭'));
+    }
+    try { if (this.child && this.child.stdin && !this.child.stdin.destroyed) this.child.stdin.end(); } catch (_) { /* ignore */ }
+    try { if (this.child && !this.child.killed) this.child.kill(); } catch (_) { /* ignore */ }
+  }
+
+  onMessage(message, resolveReady) {
+    if (!message || typeof message !== 'object') return;
+    if (message.id != null && message.method) {
+      let result = null;
+      if (message.method === 'workspace/configuration') {
+        const items = (message.params && message.params.items) || [];
+        result = items.map(() => null);
+      }
+      try { this.send({ jsonrpc: '2.0', id: message.id, result: result }); } catch (error) { this.fail(error); }
+      return;
+    }
+    if (message.id === 1 && message.method == null) {
+      if (message.error) {
+        this.fail(new Error('clangd 初始化失败: ' + (message.error.message || JSON.stringify(message.error))));
+        return;
+      }
+      try {
+        this.send({ jsonrpc: '2.0', method: 'initialized', params: {} });
+        if (this.startTimer) clearTimeout(this.startTimer);
+        this.startTimer = null;
+        this.startReject = null;
+        resolveReady();
+      } catch (error) { this.fail(error); }
+      return;
+    }
+    if (message.method !== 'textDocument/publishDiagnostics' || !message.params || !this.pending) return;
+    const pending = this.pending;
+    if (!sameDocumentUri(pending.uri, message.params.uri)) return;
+    if (message.params.version == null || Number(message.params.version) !== pending.version) return;
+    clearTimeout(pending.timer);
+    this.pending = null;
+    const diagnostics = (message.params.diagnostics || []).map(normalizeDiagnostic);
+    const summary = diagnosticSummary(diagnostics);
+    pending.resolve({
+      state: summary.errors ? 'errors' : 'clean', confirmed: true,
+      version: pending.version, diagnostics: diagnostics, summary: summary,
+      stderr: this.stderr.slice(-4000),
+      message: summary.errors ? 'clangd 返回了错误诊断' : 'clangd 已完成当前版本检查'
+    });
+  }
+
+  scheduleIdle() {
+    if (this.closed || this.active) return;
+    if (this.idleTimer) clearTimeout(this.idleTimer);
+    this.idleTimer = setTimeout(() => this.stop(), CLANGD_SESSION_IDLE_MS);
+    if (this.idleTimer.unref) this.idleTimer.unref();
+  }
+
+  check(options) {
+    this.active += 1;
+    if (this.idleTimer) clearTimeout(this.idleTimer);
+    this.idleTimer = null;
+    this.checks += 1;
+    const file = path.resolve(options.file);
+    const uri = pathToFileURL(file).href;
+    const languageId = /\.(cpp|cc|cxx|hpp|hh|hxx)$/i.test(file) ? 'cpp' : 'c';
+    const timeoutMs = Math.min(120000, Math.max(1000, Number(options.timeoutMs) || 45000));
+    const version = ++this.version;
+    const task = this.queue.then(async () => {
+      await this.ready;
+      if (this.closed) throw new Error('clangd 会话已结束');
+      return new Promise((resolve, reject) => {
+        const timer = setTimeout(() => {
+          const error = new Error('clangd 未在 ' + timeoutMs + 'ms 内返回当前版本诊断');
+          this.fail(error);
+        }, timeoutMs);
+        this.pending = { uri: uri, version: version, timer: timer, resolve: resolve, reject: reject };
+        try {
+          this.send({
+            jsonrpc: '2.0', method: 'textDocument/didOpen',
+            params: { textDocument: { uri: uri, languageId: languageId, version: version, text: String(options.text == null ? '' : options.text) } }
+          });
+        } catch (error) {
+          clearTimeout(timer);
+          this.pending = null;
+          reject(error);
+        }
+      });
+    }).finally(() => {
+      if (!this.closed) {
+        try { this.send({ jsonrpc: '2.0', method: 'textDocument/didClose', params: { textDocument: { uri: uri } } }); }
+        catch (_) { /* 会话已由退出事件清理 */ }
+      }
+    });
+    this.queue = task.catch(() => { /* 后续请求继续按会话状态处理 */ });
+    return task.then((result) => Object.assign(result, {
+      command: this.command, args: this.args, file: file,
+      reusedSession: this.checks > 1, sessionChecks: this.checks
+    })).finally(() => {
+      this.active -= 1;
+      this.scheduleIdle();
+    });
+  }
+}
+
+/** 取得相同工程和参数的可复用诊断会话，超过上限时关闭最旧会话。 */
+function reusableClangdSession(options, root, args, changes, key) {
+  let session = reusableClangdSessions.get(key);
+  if (session && !session.closed) {
+    reusableClangdSessions.delete(key);
+    reusableClangdSessions.set(key, session);
+    return session;
+  }
+  while (reusableClangdSessions.size >= CLANGD_SESSION_LIMIT) {
+    const oldest = reusableClangdSessions.values().next().value;
+    if (!oldest) break;
+    oldest.stop();
+  }
+  session = new ClangdCheckSession(options, root, args, changes, key);
+  reusableClangdSessions.set(key, session);
+  return session;
+}
+
+/** 用持久 clangd 会话检查单个文件，适合同配置连续校验。扩展宿主调用。 */
+function runClangdCheckReusable(options) {
+  const opts = options || {};
+  const root = path.resolve(opts.root);
+  const args = cleanArgs(opts.clangdArgs, root);
+  const changes = compilationDatabaseChanges(opts);
+  const key = clangdSessionKey(opts, root, args, changes);
+  return reusableClangdSession(opts, root, args, changes, key).check(opts);
+}
+
+/** 关闭全部可复用 clangd 会话；扩展停用或测试结束时调用。 */
+function closeClangdSessions() {
+  for (const session of Array.from(reusableClangdSessions.values())) session.stop();
+  reusableClangdSessions.clear();
+}
+
 /**
  * 在一个独立 clangd 进程中同时打开多个文件，等每个文件自己的 version=1 诊断。
  * 用于头文件改动后批量检查受影响的翻译单元。
@@ -729,6 +1017,8 @@ module.exports = {
   diagnosticSummary,
   cleanArgs,
   runClangdCheck,
+  runClangdCheckReusable,
+  closeClangdSessions,
   runClangdChecks,
   runClangdNavigation,
   normalizeLocation,

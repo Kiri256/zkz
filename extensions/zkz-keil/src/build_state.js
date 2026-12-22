@@ -137,10 +137,14 @@ function inputSnapshot(root, context) {
   const visited = new Set();
   const gitState = gitInputState(resolved);
   let overflow = false;
-  const walk = (dir, relDir, depth) => {
+  let fileCount = 0;
+  const normalizeReal = (value) => process.platform === 'win32' ? value.toLowerCase() : value;
+  let rootReal = '';
+  try { rootReal = normalizeReal(fs.realpathSync(resolved)); } catch (_) { return null; }
+  const walk = (dir, relDir, depth, knownReal) => {
     if (depth > 32 || overflow) { overflow = true; return; }
-    let real = '';
-    try { real = fs.realpathSync(dir).toLowerCase(); } catch (_) { return; }
+    const real = knownReal || '';
+    if (!real) return;
     if (visited.has(real)) return;
     visited.add(real);
     let entries = [];
@@ -157,23 +161,31 @@ function inputSnapshot(root, context) {
       }
       if (inOutput && lowAbs !== path.resolve(resolved).toLowerCase()) continue;
       let isDir = entry.isDirectory();
+      let childReal = '';
       if (entry.isSymbolicLink()) {
-        try { isDir = fs.statSync(abs).isDirectory(); } catch (_) { continue; }
+        try {
+          isDir = fs.statSync(abs).isDirectory();
+          if (isDir) childReal = normalizeReal(fs.realpathSync(abs));
+        } catch (_) { continue; }
+      } else if (isDir) {
+        childReal = normalizeReal(path.join(real, entry.name));
       }
-      if (isDir) { walk(abs, rel, depth + 1); continue; }
+      if (isDir) { walk(abs, rel, depth + 1, childReal); continue; }
       if (!INPUT_EXT_RE.test(entry.name)) continue;
-      if (Object.keys(files).length >= 30000) { overflow = true; return; }
+      if (fileCount >= 30000) { overflow = true; return; }
       if (gitState && gitState.oids.has(rel) && !gitState.worktreeDirty.has(rel) && !gitState.untracked.has(rel)) {
         files[rel] = 'b:' + gitState.oids.get(rel);
+        fileCount += 1;
         continue;
       }
       try {
         const st = fs.statSync(abs);
         files[rel] = [st.size, Math.trunc(st.mtimeMs), Math.trunc(st.ctimeMs)];
+        fileCount += 1;
       } catch (_) { /* 文件在扫描中消失 */ }
     }
   };
-  walk(resolved, '', 0);
+  walk(resolved, '', 0, rootReal);
   const head = gitHead(resolved);
   const projectFile = layout.projectFile || '';
   const project = fileArtifact(projectFile);
@@ -185,7 +197,7 @@ function inputSnapshot(root, context) {
     head: head,
     projectFile: projectFile ? canonicalPath(projectFile) : '',
     projectDigest: project.digest,
-    fileCount: Object.keys(files).length,
+    fileCount: fileCount,
     overflow: overflow,
     files: files
   };
@@ -196,6 +208,10 @@ function inputSnapshot(root, context) {
 
 /** 比较两次输入快照，返回配置和文件变化原因。 */
 function compareSnapshots(previous, current) {
+  if (previous && current && previous.version === current.version
+    && previous.digest && previous.digest === current.digest) {
+    return { same: true, reasons: [], changedFiles: [] };
+  }
   const reasons = [];
   const changed = [];
   if (!previous || !current) return { same: false, reasons: ['missing-snapshot'], changedFiles: changed };
@@ -384,6 +400,9 @@ function recordBuildHistory(root, state, limit) {
     finishedAt: state.finishedAt || '',
     durationMs: Number(state.durationMs) || 0,
     inputChangedCount: Array.isArray(result.inputChanges) ? result.inputChanges.length : 0,
+    preBuildChangedCount: state.preBuild ? Number(state.preBuild.changedCount) || 0 : 0,
+    preBuildReasons: state.preBuild && Array.isArray(state.preBuild.reasons) ? state.preBuild.reasons : [],
+    preBuildChanges: state.preBuild && Array.isArray(state.preBuild.changedFiles) ? state.preBuild.changedFiles.slice(0, 20) : [],
     compiledCount: result.activity ? Number(result.activity.compiledCount) || 0 : 0,
     assembledCount: result.activity ? Number(result.activity.assembledCount) || 0 : 0,
     linked: !!(result.activity && result.activity.linked),
@@ -391,7 +410,8 @@ function recordBuildHistory(root, state, limit) {
     warnings: result.summary ? Number(result.summary.warnings) || 0 : 0,
     verified: !!result.verified,
     flavor: state.flavor || '',
-    target: state.target || ''
+    target: state.target || '',
+    timings: state.timings && typeof state.timings === 'object' ? state.timings : {}
   };
   const entries = readBuildHistory(root);
   const duplicate = entries.findIndex((item) => item && item.action === record.action

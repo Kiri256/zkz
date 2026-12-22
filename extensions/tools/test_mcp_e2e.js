@@ -43,14 +43,14 @@ const vscode = {
   commands: {
     getCommands: async () => [],
     executeCommand: async (name, args) => {
-      const code = require('./zkz-code/src/agent_tools');
+      const code = require('../zkz-code/src/agent_tools');
       if (name === 'zkz-code.agentContext') return code.getCodeContextTool(args || {});
       if (name === 'zkz-code.agentImpact') return await code.checkImpactTool(args || {});
       if (name === 'zkz-code.agentMacroImpact') return code.macroImpactTool(args || {});
       if (name === 'zkz-code.agentSymbolImpact') return await code.symbolImpactTool(args || {});
       if (name === 'zkz-code.agentCheckCpp') return await code.verifyCppTool(args || {});
-      if (name === 'zkz-keil.agentStatus') return JSON.parse(await require('./zkz-keil/src/extension').keilStatusText(args || {}));
-      if (name === 'zkz-keil.agentDiagnostics') return require('./zkz-keil/src/extension').agentBuildDiagnostics();
+      if (name === 'zkz-keil.agentStatus') return JSON.parse(await require('../zkz-keil/src/extension').keilStatusText(args || {}));
+      if (name === 'zkz-keil.agentDiagnostics') return require('../zkz-keil/src/extension').agentBuildDiagnostics();
       return undefined;
     }
   },
@@ -86,7 +86,7 @@ function rpc(url, payload) {
 }
 
 async function exercise(name, toolName, args, tools, invoke) {
-  const { startAgentMcp } = require('./shared/agent_mcp');
+  const { startAgentMcp } = require('../shared/agent_mcp');
   const session = await startAgentMcp(tools, invoke, [0]);
   const started = Date.now();
   try {
@@ -114,11 +114,11 @@ async function exercise(name, toolName, args, tools, invoke) {
 }
 
 async function main() {
-  const codeTools = require('./zkz-code/src/agent_tools');
-  const cacheAdmin = require('./zkz-code/src/cache_admin');
-  const keil = require('./zkz-keil/src/extension');
-  const native = require('./zkz-native/src/agent_audit');
-  const nativeExt = require('./zkz-native/src/extension');
+  const codeTools = require('../zkz-code/src/agent_tools');
+  const cacheAdmin = require('../zkz-code/src/cache_admin');
+  const keil = require('../zkz-keil/src/extension');
+  const native = require('../zkz-native/src/agent_audit');
+  const nativeExt = require('../zkz-native/src/extension');
   const results = [];
   results.push(await exercise('zkz-code', 'zkz_code_context', {},
     [{ name: 'zkz_code_context', description: '代码上下文', inputSchema: { type: 'object', properties: {} } }],

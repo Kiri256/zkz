@@ -9,8 +9,8 @@ const { spawnSync } = require('child_process');
 
 const positional = process.argv.slice(2).filter((arg) => !arg.startsWith('--'));
 const root = path.resolve(positional[0] || '');
-const nativeSrc = path.resolve(positional[1] || path.join(__dirname, 'zkz-native', 'src'));
-const codeSrc = path.resolve(positional[2] || path.join(__dirname, 'zkz-code', 'src'));
+const nativeSrc = path.resolve(positional[1] || path.join(__dirname, '..', 'zkz-native', 'src'));
+const codeSrc = path.resolve(positional[2] || path.join(__dirname, '..', 'zkz-code', 'src'));
 const count = 5;
 const configIndex = Number(process.env.GIT_CONFIG_COUNT || 0);
 process.env.GIT_CONFIG_COUNT = String(configIndex + 1);
@@ -221,7 +221,7 @@ async function main() {
     report.checks.headUnchanged = git(['rev-parse', 'HEAD']).toString().trim() === head;
     report.finishedAt = new Date().toISOString();
     report.summary = summarize();
-    const output = path.join(__dirname, 'benchmark-results');
+    const output = path.join(__dirname, '..', 'dist', 'benchmark-results');
     fs.mkdirSync(output, { recursive: true });
     const file = path.join(output, path.basename(root) + '-' + new Date().toISOString().replace(/[:.]/g, '-') + '.json');
     fs.writeFileSync(file, JSON.stringify(report, null, 2) + '\n');

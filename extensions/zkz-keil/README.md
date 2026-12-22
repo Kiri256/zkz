@@ -23,7 +23,7 @@ UV4 / J-Link / FLM / GDB / SVD / 设备名 / 速度 / QSPI 窗口的默认值在
 
 构建、重建、烧录、准备调试、切换机型、`zkz-code` 切换机型和 `zkz-native` 同步编烧树共用 `.zkz/run/project-operation.lock`。同一调用内的嵌套步骤复用外层锁；其他窗口或操作排队等待。锁的 `owner.json` 记录进程、用途、开始时间和随机令牌；进程退出后的死锁会自动清理。
 
-每次构建开始写 `.zkz/run/keil-build-state.json`，完成后更新为 `success`、`failed`、`inputs-changed`、`timeout` 或 `error`。状态包含机型、Target、工程、native 模式、Git HEAD、工程摘要、源码/头文件/库/链接脚本的元数据快照、退出码、诊断、诊断增量、HEX/AXF 大小和 SHA-256。构建前后快照不一致或产物被替换时，不会把产物当成当前源码对应版本。
+每次构建开始写 `.zkz/run/keil-build-state.json`，完成后更新为 `success`、`failed`、`inputs-changed`、`timeout` 或 `error`。状态包含机型、Target、工程、native 模式、Git HEAD、工程摘要、源码/头文件/库/链接脚本的元数据快照、退出码、诊断、诊断增量、HEX/AXF 大小、SHA-256，以及 `timings.beforeSnapshotMs`、`prepareMs`、`uv4Ms`、`analyzeMs` 分段耗时。构建历史保留 `timings`、`preBuildChangedCount`、`preBuildReasons` 和部分 `preBuildChanges`，用于区分正常增量编译与 UV4 意外全量编译。构建前后快照不一致或产物被替换时，不会把产物当成当前源码对应版本。
 
 默认构建超时 10 分钟，可用 `.zkz/settings.jsonc` 的 `keil.buildTimeoutMs` 调整；Agent 调用还可单独传 `timeoutMs`。超时会终止 UV4 并写入 `timeout` 状态。MCP 调用会等待同工程的其他独占操作，锁等待和构建都受超时限制。
 
@@ -31,7 +31,7 @@ UV4 / J-Link / FLM / GDB / SVD / 设备名 / 速度 / QSPI 窗口的默认值在
 
 | 命令 | 说明 |
 | --- | --- |
-| `zkz-keil.keilBuild` | 增量编译，跑任务 Keil Build |
+| `zkz-keil.keilBuild` | 增量编译，跑任务 Keil Build；上次成功、输入快照和产物摘要均未变化时直接复用，不启动 UV4 |
 | `zkz-keil.keilRebuild` | 重新编译 |
 | `zkz-keil.keilFlash` | 烧录。先核对成功构建状态、源码/工程变化、HEX/AXF 摘要和地址范围；旧产物默认拒绝。调试还开着时在右下角问是否断开 |
 | `zkz-keil.prepareCortexDebug` | 准备 axf / gdb map，跑任务 Prepare Cortex Debug |

@@ -1,9 +1,13 @@
 """Regression checks for package version updates without invoking npm."""
 import json
+import io
 from pathlib import Path
 import tempfile
+import threading
+import time
 from types import SimpleNamespace
 import unittest
+from contextlib import redirect_stderr
 from unittest.mock import patch
 
 import _package_extension as pack
@@ -19,7 +23,9 @@ class PackageVersionTests(unittest.TestCase):
             manifest.write_text(json.dumps({"name": "test-extension", "version": "1.2.3"}), encoding="utf-8")
             (source / "README.md").write_text("Test extension\n", encoding="utf-8")
 
-            def invoke(command, cwd):
+            def invoke(command, cwd, **kwargs):
+                self.assertIn("--prefer-offline", command)
+                self.assertEqual(kwargs.get("timeout"), 180)
                 staged = json.loads((Path(cwd) / "package.json").read_text(encoding="utf-8"))
                 self.assertEqual(staged["version"], "1.2.4")
                 self.assertEqual(json.loads(manifest.read_text(encoding="utf-8"))["version"], "1.2.3")
@@ -28,7 +34,8 @@ class PackageVersionTests(unittest.TestCase):
                 return SimpleNamespace(returncode=exit_code)
 
             with patch.object(pack, "ROOT", str(root)), patch.object(pack.subprocess, "run", side_effect=invoke):
-                result = pack.main("test-extension", ())
+                with redirect_stderr(io.StringIO()):
+                    result = pack.main("test-extension", ())
             succeeded = exit_code == 0 and produce_vsix
             self.assertEqual(result, 0 if succeeded else (exit_code or 1))
             self.assertEqual(json.loads(manifest.read_text(encoding="utf-8"))["version"], "1.2.4" if succeeded else "1.2.3")
@@ -46,10 +53,31 @@ class PackageVersionTests(unittest.TestCase):
         root = Path(__file__).resolve().parent
         texts = [
             (root / name / "src" / "load_shared.js").read_bytes().replace(b"\r\n", b"\n")
-            for name in ("zkz-native", "zkz-code", "zkz-keil", "process-submodule-assistant")
+            for name in ("zkz-native", "zkz-code", "zkz-keil", "process-assistant")
         ]
         for text in texts[1:]:
             self.assertEqual(texts[0], text)
+
+    def test_package_lock_serializes_concurrent_callers(self):
+        events = []
+        guard = threading.Lock()
+
+        def worker(name):
+            with pack.package_lock():
+                with guard:
+                    events.append((name, "start", time.monotonic()))
+                time.sleep(0.05)
+                with guard:
+                    events.append((name, "end", time.monotonic()))
+
+        threads = [threading.Thread(target=worker, args=(name,)) for name in ("A", "B")]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+        events.sort(key=lambda item: item[2])
+        self.assertEqual(events[0][0], events[1][0])
+        self.assertEqual([item[1] for item in events[:2]], ["start", "end"])
 
     def test_stage_keeps_source_and_copies_shared_closure(self):
         with tempfile.TemporaryDirectory(prefix="zkz-package-shared-") as directory:
@@ -68,7 +96,7 @@ class PackageVersionTests(unittest.TestCase):
             (root / "shared" / "alpha.js").write_text("require('./beta');\n", encoding="utf-8", newline="\n")
             (root / "shared" / "beta.js").write_text("'use strict';\n", encoding="utf-8", newline="\n")
 
-            def invoke(command, cwd):
+            def invoke(command, cwd, **kwargs):
                 staged = Path(cwd)
                 self.assertEqual((staged / "src" / "main.js").read_text(encoding="utf-8"), src_js)
                 self.assertTrue((staged / "src" / "shared" / "alpha.js").is_file())

@@ -2,7 +2,7 @@
   "name": "zkz-keil",
   "displayName": "zkz Keil",
   "description": "Keil UV4 build, J-Link flash, Cortex-Debug prepare, control, and MCP inspection. True-source + zkz-native builds the keil-native tree.",
-  "version": "0.2.12",
+  "version": "0.2.15",
   "publisher": "zkz",
   "icon": "media/zkz-keil.png",
   "engines": {

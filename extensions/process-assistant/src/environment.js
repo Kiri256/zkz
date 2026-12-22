@@ -1,7 +1,7 @@
 'use strict';
 
 const { buildStatus } = require('./status');
-const { matchesPrefix } = require('./config');
+const { matchesBranch, matchesTag } = require('./config');
 
 /** 添加一条带组件、类型和严重程度的环境问题；检查层调用。 */
 function addIssue(issues, component, severity, code, message) {
@@ -34,7 +34,7 @@ function checkComponent(status, allComponents, issues) {
   }
   if (repo.branch && !repo.branch.matchesPrefix) {
     addIssue(issues, component, 'error', 'wrong-branch',
-      '当前分支 ' + repo.branch.name + ' 不符合工艺分支前缀 ' + status.branchPrefix);
+      '当前分支 ' + repo.branch.name + ' 不符合工艺分支规则 ' + (status.branchPattern || status.branchPrefix));
   }
   if (repo.branch && repo.unpushed > 0) {
     addIssue(issues, component, 'warning', 'unpushed', '当前分支有 ' + repo.unpushed + ' 个未推送提交');
@@ -44,19 +44,19 @@ function checkComponent(status, allComponents, issues) {
   }
   const otherBranches = allComponents.filter((item) => item.name !== status.name);
   for (const name of repo.allBranches) {
-    if (matchesPrefix(name, status.branchPrefix)) continue;
-    if (otherBranches.some((item) => matchesPrefix(name, item.branchPrefix))) {
+    if (matchesBranch(name, status)) continue;
+    if (otherBranches.some((item) => matchesBranch(name, item))) {
       addIssue(issues, component, 'error', 'foreign-branch', '本地分支 ' + name + ' 使用了其他工艺的分支前缀');
     }
   }
   for (const name of repo.tags.mismatchedAtHead) {
-    const foreign = otherBranches.some((item) => matchesPrefix(name, item.tagPrefix));
+    const foreign = otherBranches.some((item) => matchesTag(name, item));
     addIssue(issues, component, foreign ? 'error' : 'warning', 'wrong-tag',
       '当前提交带有不符合工艺标签前缀的标签 ' + name);
   }
   for (const name of repo.tags.allLocal) {
-    if (matchesPrefix(name, status.tagPrefix) || repo.tags.mismatchedAtHead.includes(name)) continue;
-    if (otherBranches.some((item) => matchesPrefix(name, item.tagPrefix))) {
+    if (matchesTag(name, status) || repo.tags.mismatchedAtHead.includes(name)) continue;
+    if (otherBranches.some((item) => matchesTag(name, item))) {
       addIssue(issues, component, 'error', 'foreign-tag', '仓库中存在其他工艺前缀的标签 ' + name);
     }
   }

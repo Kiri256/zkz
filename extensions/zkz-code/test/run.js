@@ -284,14 +284,19 @@ test('compile_commands reparses and skips identical writes', () => {
     const cc = require(modulePath);
     const mdk = path.join(root, 'Project', 'MDK-ARM(uV4)');
     fs.mkdirSync(mdk, { recursive: true });
+    fs.mkdirSync(path.join(root, '.zkz'), { recursive: true });
+    fs.writeFileSync(path.join(root, '.zkz', 'settings.jsonc'), '{"flavor":"f429"}\n');
     const project = path.join(mdk, 'b_01.uvproj');
     const xml = '<Project><Targets><Target><TargetName>Flash</TargetName><Groups><Group><Files><File><FileType>1</FileType><FilePath>../../User/main.c</FilePath></File></Files></Group></Groups></Target></Targets></Project>';
     fs.writeFileSync(project, xml);
     const cachePath = path.join(root, '.zkz', 'run', 'compile-commands-cache.json');
     await cc.refreshCompileCommands(root, { force: true });
     const saved = JSON.parse(fs.readFileSync(cachePath, 'utf8'));
-    assert.strictEqual(saved.target, 'Flash');
-    assert.strictEqual(JSON.parse(saved.text)[0].file, path.join(root, 'User', 'main.c'));
+    assert.strictEqual(saved.version, 2);
+    assert.strictEqual(saved.entries.length, 1);
+    assert.strictEqual(saved.entries[0].target, 'Flash');
+    const slot = JSON.parse(fs.readFileSync(path.join(root, '.zkz', 'run', 'compile-commands-cache', saved.entries[0].key + '.json'), 'utf8'));
+    assert.strictEqual(JSON.parse(slot.text)[0].file, path.join(root, 'User', 'main.c'));
     const originalWrite = fs.writeFileSync;
     let outputWrites = 0;
     fs.writeFileSync = function (p, ...args) {
@@ -316,6 +321,8 @@ test('compile_commands reparses and skips identical writes', () => {
     const moved = path.join(root, 'moved');
     const movedMdk = path.join(moved, 'Project', 'MDK-ARM(uV4)');
     fs.mkdirSync(movedMdk, { recursive: true });
+    fs.mkdirSync(path.join(moved, '.zkz'), { recursive: true });
+    fs.writeFileSync(path.join(moved, '.zkz', 'settings.jsonc'), '{"flavor":"f429"}\n');
     fs.writeFileSync(path.join(movedMdk, 'b_01.uvproj'), xml);
     await cc.refreshCompileCommands(moved, { force: true });
     let entries = JSON.parse(fs.readFileSync(path.join(moved, 'compile_commands.json')));
@@ -328,9 +335,20 @@ test('compile_commands reparses and skips identical writes', () => {
     catch (e) { missing = e; }
     assert.ok(missing && missing.code === 'ZKZ_NO_PROJECT');
     fs.writeFileSync(project, xml.replace('main.c', 'changed.c'));
-    await cc.refreshCompileCommands(root, { force: true });
+    const changed = await cc.refreshCompileCommands(root, { force: true });
+    assert.strictEqual(changed.memoryHit, false);
     entries = JSON.parse(fs.readFileSync(path.join(root, 'compile_commands.json')));
     assert.strictEqual(entries[0].file, path.join(root, 'User', 'changed.c'));
+    fs.writeFileSync(project, xml);
+    const restored = await cc.refreshCompileCommands(root, { force: true });
+    assert.strictEqual(restored.cacheHit, true);
+    assert.strictEqual(restored.memoryHit, true);
+    delete require.cache[require.resolve(modulePath)];
+    const diskReload = require(modulePath);
+    const fromDisk = await diskReload.refreshCompileCommands(root, { force: true });
+    assert.strictEqual(fromDisk.cacheHit, true);
+    assert.strictEqual(fromDisk.memoryHit, false);
+    assert.strictEqual(JSON.parse(fs.readFileSync(cachePath, 'utf8')).entries.length, 2);
   };
   try {
     const r = spawnSync(process.execPath, ['-e', '(' + script.toString() + ')().catch(e => { console.error(e); process.exitCode = 1; })', root, require.resolve('../src/compile_commands')], { windowsHide: true, encoding: 'utf8' });
@@ -574,7 +592,7 @@ test('findProjectRoot requires a Keil project among workspace folders', () => {
   }
 });
 
-test('keil layout defaults to f429 when both projects exist', () => {
+test('keil layout defaults to h750 when both projects exist', () => {
   const os = require('os');
   const path = require('path');
   const fs = require('fs');
@@ -588,14 +606,14 @@ test('keil layout defaults to f429 when both projects exist', () => {
     fs.mkdirSync(path.dirname(f429), { recursive: true });
     fs.writeFileSync(f429, '<Project/>', 'utf8');
     const layout = resolveKeilLayout(root);
-    assert.strictEqual(layout.flavor, 'f429');
-    assert.strictEqual(layout.projectFile, f429);
-    assert.strictEqual(layout.defaultTarget, 'Flash');
+    assert.strictEqual(layout.flavor, 'h750');
+    assert.strictEqual(layout.projectFile, h750);
+    assert.strictEqual(layout.defaultTarget, 'H750_N');
     const { set } = require('../../shared/zkz_settings');
-    set(root, '', 'flavor', 'h750');
-    const h = resolveKeilLayout(root);
-    assert.strictEqual(h.flavor, 'h750');
-    assert.strictEqual(h.projectFile, h750);
+    set(root, '', 'flavor', 'f429');
+    const f = resolveKeilLayout(root);
+    assert.strictEqual(f.flavor, 'f429');
+    assert.strictEqual(f.projectFile, f429);
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }
@@ -637,6 +655,7 @@ test('compile_commands stamp follows the branch, not the commit', () => {
     assert.ok(isCompileCommandsBranchStale(dir));
     const { set } = require('../../shared/zkz_settings');
     const { isCompileCommandsLayoutStale } = require('../src/cc_stamp');
+    set(dir, '', 'flavor', 'f429');
     writeCompileCommandsStamp(dir, { flavor: 'f429', target: 'Flash' });
     assert.ok(!isCompileCommandsLayoutStale(dir));
     set(dir, '', 'flavor', 'h750');
@@ -725,6 +744,8 @@ test('code context records macro origins and changes revision with compile_comma
   try {
     fs.mkdirSync(path.join(dir, 'User', 'common'), { recursive: true });
     fs.mkdirSync(path.join(dir, 'Project', 'MDK-ARM(uV4)'), { recursive: true });
+    fs.mkdirSync(path.join(dir, '.zkz'), { recursive: true });
+    fs.writeFileSync(path.join(dir, '.zkz', 'settings.jsonc'), '{"flavor":"f429"}\n');
     const projectFile = path.join(dir, 'Project', 'MDK-ARM(uV4)', 'b_01.uvproj');
     const xml = '<Project><Targets><Target><TargetName>Flash</TargetName><TargetOption><Cads><VariousControls>' +
       '<Define>FOO=1</Define><Undefine></Undefine><IncludePath></IncludePath>' +
@@ -1052,6 +1073,31 @@ test('agent store persists maps atomically and agent jobs expose progress and re
     const done = jobs.jobStatus(started.jobId);
     assert.strictEqual(done.status, 'complete');
     assert.deepStrictEqual(done.result, { ok: true });
+    const layered = jobs.startJob('layered', async () => ({ ok: true, payload: 'x'.repeat(10000), summary: { errors: 0 } }), {
+      root: root, extension: 'test'
+    });
+    await new Promise((resolve) => setImmediate(resolve));
+    await new Promise((resolve) => setImmediate(resolve));
+    const jobRecord = JSON.parse(fs.readFileSync(jobs.jobFile(root, layered.jobId), 'utf8'));
+    assert.strictEqual(jobRecord.resultStored, true);
+    assert.strictEqual(jobRecord.result, undefined);
+    assert.strictEqual(jobRecord.resultSummary.bytes > 10000, true);
+    assert.strictEqual(fs.existsSync(jobs.jobResultFile(root, layered.jobId)), true);
+    const { spawnSync } = require('child_process');
+    const reloaded = spawnSync(process.execPath, ['-e',
+      'const jobs=require(process.argv[1]);const value=jobs.jobStatus(process.argv[2],process.argv[3]);process.stdout.write(String(value.result.payload.length));',
+      require.resolve('../src/agent_jobs'), root, layered.jobId], { windowsHide: true, encoding: 'utf8' });
+    assert.strictEqual(reloaded.status, 0, reloaded.stderr);
+    assert.strictEqual(reloaded.stdout, '10000');
+    const jobCache = require('../src/cache_admin').cacheStatus(root);
+    assert.strictEqual(jobCache.jobs.resultFiles, 1);
+    assert.strictEqual(jobCache.jobs.resultBytes > 10000, true);
+    const empty = jobs.startJob('empty', async () => undefined, { root: root, extension: 'test' });
+    await new Promise((resolve) => setImmediate(resolve));
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.strictEqual(jobs.jobStatus(root, empty.jobId).status, 'complete');
+    assert.strictEqual(fs.existsSync(jobs.jobResultFile(root, empty.jobId)), false);
+    assert.strictEqual(JSON.parse(fs.readFileSync(jobs.jobFile(root, empty.jobId), 'utf8')).status, 'complete');
     const tools = require('../src/agent_tools');
     const summary = tools.jobActionTool({ action: 'status', jobId: started.jobId }, root);
     assert.strictEqual(summary.status, 'complete');
@@ -1081,6 +1127,10 @@ test('agent store persists maps atomically and agent jobs expose progress and re
       startMs: Date.now(), startedAt: new Date().toISOString(), updatedAt: new Date().toISOString()
     }), 'utf8');
     assert.strictEqual(jobs.jobStatus(root, 'dead-job').status, 'interrupted');
+    fs.mkdirSync(jobs.jobResultDir(root), { recursive: true });
+    fs.writeFileSync(jobs.jobResultFile(root, 'orphan-result'), '{}', 'utf8');
+    jobs.pruneJobFiles(root);
+    assert.strictEqual(fs.existsSync(jobs.jobResultFile(root, 'orphan-result')), false);
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }
@@ -1196,6 +1246,8 @@ test('switching flavor refreshes compile_commands and rolls back a failed target
     fs.mkdirSync(path.dirname(f429), { recursive: true });
     fs.mkdirSync(path.dirname(h750), { recursive: true });
     fs.mkdirSync(path.join(dir, 'app'), { recursive: true });
+    fs.mkdirSync(path.join(dir, '.zkz'), { recursive: true });
+    fs.writeFileSync(path.join(dir, '.zkz', 'settings.jsonc'), '{"flavor":"f429"}\n');
     fs.writeFileSync(f429, xml('Flash', '../../app/main.c'), 'utf8');
     fs.writeFileSync(h750, xml('H750_N', '../../../app/main.c'), 'utf8');
     const changed = await switchFlavor(dir, 'H750');
@@ -1272,6 +1324,55 @@ test('clangd check accepts only diagnostics for the forced current version', asy
   assert.strictEqual(result.state, 'clean');
   assert.strictEqual(result.confirmed, true);
   assert.strictEqual(result.summary.errors, 0);
+});
+
+test('reusable clangd session keeps one process across current-version checks', async () => {
+  const EventEmitter = require('events');
+  const { PassThrough } = require('stream');
+  const path = require('path');
+  const { LspMessageReader, runClangdCheckReusable, closeClangdSessions } = require('../src/clangd_check');
+  let spawnCount = 0;
+  const opened = [];
+  let closed = 0;
+  const fakeSpawn = () => {
+    spawnCount += 1;
+    const child = new EventEmitter();
+    child.stdin = new PassThrough(); child.stdout = new PassThrough(); child.stderr = new PassThrough();
+    child.killed = false; child.kill = () => { child.killed = true; };
+    const write = (message) => {
+      const body = Buffer.from(JSON.stringify(message), 'utf8');
+      child.stdout.write(Buffer.concat([Buffer.from('Content-Length: ' + body.length + '\r\n\r\n'), body]));
+    };
+    const reader = new LspMessageReader();
+    child.stdin.on('data', (chunk) => {
+      for (const message of reader.push(chunk)) {
+        if (message.method === 'initialize') write({ jsonrpc: '2.0', id: message.id, result: { capabilities: {} } });
+        else if (message.method === 'textDocument/didOpen') {
+          opened.push(message.params.textDocument.version);
+          write({ jsonrpc: '2.0', method: 'textDocument/publishDiagnostics', params: {
+            uri: message.params.textDocument.uri, version: message.params.textDocument.version, diagnostics: []
+          } });
+        } else if (message.method === 'textDocument/didClose') closed += 1;
+      }
+    });
+    return child;
+  };
+  const options = {
+    root: path.resolve('.'), file: path.resolve('session.c'), text: 'int value;\n',
+    command: 'fake-clangd', spawnImpl: fakeSpawn, timeoutMs: 2000
+  };
+  try {
+    const first = await runClangdCheckReusable(options);
+    const second = await runClangdCheckReusable(options);
+    assert.strictEqual(spawnCount, 1);
+    assert.deepStrictEqual(opened, [1, 2]);
+    assert.strictEqual(first.reusedSession, false);
+    assert.strictEqual(second.reusedSession, true);
+    assert.strictEqual(second.confirmed, true);
+    assert.strictEqual(closed, 2);
+  } finally {
+    closeClangdSessions();
+  }
 });
 
 test('clangd batch check collects each file version and watched header diagnostics', async () => {
@@ -1394,6 +1495,8 @@ test('target input scope returns direct files and include directories without re
   try {
     const projectDir = path.join(dir, 'Project', 'MDK-ARM(uV4)');
     fs.mkdirSync(projectDir, { recursive: true });
+    fs.mkdirSync(path.join(dir, '.zkz'), { recursive: true });
+    fs.writeFileSync(path.join(dir, '.zkz', 'settings.jsonc'), '{"flavor":"f429"}\n');
     fs.writeFileSync(path.join(projectDir, 'b_01.uvproj'),
       '<Project><Targets><Target><TargetName>Flash</TargetName><TargetOption><Cads><VariousControls>' +
       '<MiscControls></MiscControls><Define></Define><Undefine></Undefine><IncludePath>..\\..\\inc</IncludePath>' +
@@ -1444,6 +1547,8 @@ test('ARMCC plan keeps version-header overrides in memory and maps target compil
     fs.mkdirSync(path.join(dir, 'User', 'common'), { recursive: true });
     fs.mkdirSync(path.join(dir, 'app'), { recursive: true });
     fs.mkdirSync(path.join(dir, 'inc'), { recursive: true });
+    fs.mkdirSync(path.join(dir, '.zkz'), { recursive: true });
+    fs.writeFileSync(path.join(dir, '.zkz', 'settings.jsonc'), '{"flavor":"f429"}\n');
     fs.writeFileSync(path.join(dir, 'Project', 'MDK-ARM(uV4)', 'b_01.uvproj'), xml, 'utf8');
     const version = path.join(dir, 'User', 'common', 'yt_version.h');
     const versionText = '#ifndef YT_VERSION_H\n#define YT_VERSION_H\n#define MODE 0\n#endif\n';
@@ -1510,6 +1615,8 @@ test('branch matrix compares changed lines across virtual scenarios and target m
     fs.mkdirSync(path.join(dir, 'Project', 'MDK-ARM(uV4)'), { recursive: true });
     fs.mkdirSync(path.join(dir, 'User', 'common'), { recursive: true });
     fs.mkdirSync(path.join(dir, 'app'), { recursive: true });
+    fs.mkdirSync(path.join(dir, '.zkz'), { recursive: true });
+    fs.writeFileSync(path.join(dir, '.zkz', 'settings.jsonc'), '{"flavor":"f429"}\n');
     fs.writeFileSync(path.join(dir, 'Project', 'MDK-ARM(uV4)', 'b_01.uvproj'), xml, 'utf8');
     fs.writeFileSync(path.join(dir, 'User', 'common', 'yt_version.h'),
       '#define MACHINE_VALUE MLS\n#define MLS 1\n#define MODE 0\n' +
@@ -1589,6 +1696,8 @@ test('feature atlas maps targets, exclusive branches and tasks across scenarios'
     fs.mkdirSync(path.join(dir, 'Project', 'MDK-ARM(uV4)'), { recursive: true });
     fs.mkdirSync(path.join(dir, 'User', 'common'), { recursive: true });
     fs.mkdirSync(path.join(dir, 'app'), { recursive: true });
+    fs.mkdirSync(path.join(dir, '.zkz'), { recursive: true });
+    fs.writeFileSync(path.join(dir, '.zkz', 'settings.jsonc'), '{"flavor":"f429"}\n');
     fs.writeFileSync(path.join(dir, 'Project', 'MDK-ARM(uV4)', 'b_01.uvproj'), xml, 'utf8');
     fs.writeFileSync(path.join(dir, 'User', 'common', 'yt_version.h'), '#define MODE 0\n', 'utf8');
     fs.writeFileSync(path.join(dir, 'app', 'main.c'), [
@@ -1654,6 +1763,8 @@ test('config sandbox compares macros, tasks, units and branch activation without
     fs.mkdirSync(path.join(dir, 'Project', 'MDK-ARM(uV4)'), { recursive: true });
     fs.mkdirSync(path.join(dir, 'User', 'common'), { recursive: true });
     fs.mkdirSync(path.join(dir, 'app'), { recursive: true });
+    fs.mkdirSync(path.join(dir, '.zkz'), { recursive: true });
+    fs.writeFileSync(path.join(dir, '.zkz', 'settings.jsonc'), '{"flavor":"f429"}\n');
     fs.writeFileSync(path.join(dir, 'Project', 'MDK-ARM(uV4)', 'b_01.uvproj'), xml, 'utf8');
     fs.writeFileSync(path.join(dir, 'User', 'common', 'yt_version.h'), '#define MODE 0\n', 'utf8');
     fs.writeFileSync(path.join(dir, 'app', 'main.c'), [

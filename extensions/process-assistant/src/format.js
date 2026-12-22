@@ -17,7 +17,7 @@ function formatComponent(component) {
     return lines;
   }
   lines.push('  当前提交: ' + repo.shortCommit + (repo.subject ? ' ' + repo.subject : ''));
-  lines.push('  当前分支: ' + (repo.branch ? repo.branch.name + (repo.branch.matchesPrefix ? '' : '（前缀不匹配）') : 'detached HEAD'));
+  lines.push('  当前分支: ' + (repo.branch ? repo.branch.name + (repo.branch.matchesPrefix ? '' : '（规则不匹配）') : 'detached HEAD'));
   lines.push('  当前标签: ' + (repo.tags.atHead.length ? repo.tags.atHead.join(', ') : '无'));
   lines.push('  产品仓已提交: ' + shortCommit(component.gitlink.committed));
   lines.push('  产品仓已暂存: ' + shortCommit(component.gitlink.staged) + (component.relation.pendingPin ? '（待提交）' : ''));

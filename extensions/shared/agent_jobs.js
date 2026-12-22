@@ -7,6 +7,7 @@ const memoryJobs = new Map();
 const cancelHandlers = new Map();
 const JOB_FILE_LIMIT = 100;
 const JOB_MAX_AGE_MS = 24 * 60 * 60 * 1000;
+const JOB_RESULT_DIR_NAME = 'job-results';
 
 /** 清理超量内存中的已结束任务，避免扩展宿主长期运行积累旧对象。扩展宿主和测试线程调用。 */
 function pruneMemoryJobs() {
@@ -29,6 +30,25 @@ function jobFile(root, jobId) {
   return dir ? path.join(dir, String(jobId) + '.json') : '';
 }
 
+/** 返回工程后台任务完整结果目录。扩展宿主和测试线程调用。 */
+function jobResultDir(root) {
+  if (!root) return '';
+  return path.join(path.dirname(jobDir(root)), JOB_RESULT_DIR_NAME);
+}
+
+/** 返回单个后台任务完整结果文件路径。扩展宿主和测试线程调用。 */
+function jobResultFile(root, jobId) {
+  const dir = jobResultDir(root);
+  return dir ? path.join(dir, String(jobId) + '.json') : '';
+}
+
+/** 从任务对象生成写入任务的索引记录，完整结果已经分层保存时不再重复写入。 */
+function jobDiskRecord(job) {
+  const record = Object.assign({}, job);
+  if (job.resultStored) delete record.result;
+  return record;
+}
+
 /** 原子写入任务 JSON，失败时忽略持久化但保留内存状态。扩展宿主和测试线程调用。 */
 function writeJobFile(root, job) {
   const file = jobFile(root, job.id);
@@ -36,9 +56,39 @@ function writeJobFile(root, job) {
   try {
     fs.mkdirSync(path.dirname(file), { recursive: true });
     const temp = file + '.' + process.pid + '.tmp';
-    fs.writeFileSync(temp, JSON.stringify(job, null, 2) + '\n', 'utf8');
+    fs.writeFileSync(temp, JSON.stringify(jobDiskRecord(job), null, 2) + '\n', 'utf8');
     fs.renameSync(temp, file);
   } catch (_) { /* 持久化失败不影响任务 */ }
+}
+
+/** 把任务完整结果单独写入结果目录，失败返回 false，让任务文件保守保留结果。扩展宿主和测试线程调用。 */
+function writeJobResultFile(root, jobId, result) {
+  const file = jobResultFile(root, jobId);
+  if (!file || result === undefined) return false;
+  try {
+    const body = JSON.stringify(result);
+    if (body === undefined) return false;
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    const temp = file + '.' + process.pid + '.tmp';
+    fs.writeFileSync(temp, body + '\n', 'utf8');
+    fs.renameSync(temp, file);
+    return true;
+  } catch (_) { return false; }
+}
+
+/** 读取分层保存的完整任务结果，返回是否成功找到，允许结果本身为 null。扩展宿主和测试线程调用。 */
+function readJobResultFile(root, jobId) {
+  const file = jobResultFile(root, jobId);
+  if (!file) return { found: false, value: undefined };
+  try { return { found: true, value: JSON.parse(fs.readFileSync(file, 'utf8')) }; }
+  catch (_) { return { found: false, value: undefined }; }
+}
+
+/** 删除单个任务的完整结果文件。扩展宿主和测试线程调用。 */
+function removeJobResultFile(root, jobId) {
+  const file = jobResultFile(root, jobId);
+  if (!file) return false;
+  try { fs.unlinkSync(file); return true; } catch (_) { return false; }
 }
 
 /** 判断任务记录里的拥有者进程是否仍存活。扩展宿主和测试线程调用。 */
@@ -68,8 +118,32 @@ function readJob(root, jobId) {
   return job;
 }
 
-/** 生成后台任务返回值，完成时附带结果。扩展宿主和测试线程调用。 */
-function jobView(job, includeResult) {
+/** 压缩任务结果，只保留大小、类型、状态字段和受限摘要。扩展宿主和测试线程调用。 */
+function compactJobResult(value) {
+  if (value == null) return null;
+  if (typeof value !== 'object') return String(value).slice(0, 512);
+  let bytes = 0;
+  try { bytes = Buffer.byteLength(JSON.stringify(value), 'utf8'); } catch (_) { bytes = 0; }
+  const out = { bytes: bytes, type: Array.isArray(value) ? 'array' : 'object' };
+  if (Array.isArray(value)) {
+    out.items = value.length;
+    return out;
+  }
+  out.fields = Object.keys(value).slice(0, 12);
+  for (const key of ['state', 'status', 'success', 'ok', 'verified', 'revision']) {
+    const item = value[key];
+    if (typeof item === 'string') out[key] = item.slice(0, 120);
+    else if (typeof item === 'number' || typeof item === 'boolean') out[key] = item;
+  }
+  for (const key of ['summary', 'coverage', 'counts']) {
+    const item = value[key];
+    if (item && typeof item === 'object' && JSON.stringify(item).length <= 800) out[key] = item;
+  }
+  return out;
+}
+
+/** 生成后台任务返回值，完成时附带完整结果或读取分层保存的结果。扩展宿主和测试线程调用。 */
+function jobView(job, includeResult, root) {
   const out = {
     schema: 1, jobId: job.id, kind: job.kind, extension: job.extension || '',
     status: job.status, phase: job.phase || '', progress: job.progress || null,
@@ -77,7 +151,15 @@ function jobView(job, includeResult) {
     startedAt: job.startedAt, updatedAt: job.updatedAt, finishedAt: job.finishedAt || null,
     elapsedMs: Number.isFinite(job.elapsedMs) ? job.elapsedMs : Math.max(0, Date.now() - Number(job.startMs || Date.now()))
   };
-  if (includeResult && job.status === 'complete') out.result = job.result;
+  if (includeResult && job.status === 'complete') {
+    if (Object.prototype.hasOwnProperty.call(job, 'result')) {
+      out.result = job.result;
+    } else if (job.resultStored && root) {
+      const loaded = readJobResultFile(root, job.id);
+      if (loaded.found) out.result = loaded.value;
+    }
+    if (!Object.prototype.hasOwnProperty.call(out, 'result') && job.resultSummary) out.resultSummary = job.resultSummary;
+  }
   if (includeResult && (job.status === 'error' || job.status === 'cancelled' || job.status === 'interrupted')) out.error = job.error;
   return out;
 }
@@ -87,7 +169,7 @@ function pruneJobFiles(root) {
   const dir = jobDir(root);
   if (!dir) return 0;
   let files = [];
-  try { files = fs.readdirSync(dir).filter((name) => name.endsWith('.json')); } catch (_) { return 0; }
+  try { files = fs.readdirSync(dir).filter((name) => name.endsWith('.json')); } catch (_) { files = []; }
   const now = Date.now();
   const kept = [];
   let removed = 0;
@@ -98,12 +180,20 @@ function pruneJobFiles(root) {
     const finished = job && job.finishedAt ? Date.parse(job.finishedAt) : 0;
     if (!job || (job.status !== 'running' && finished && now - finished > JOB_MAX_AGE_MS)) {
       try { fs.unlinkSync(file); removed += 1; } catch (_) { /* ignore */ }
+      removeJobResultFile(root, name.slice(0, -5));
     } else kept.push({ file: file, job: job, at: finished || Number(job.startMs) || 0 });
   }
   kept.sort((a, b) => b.at - a.at);
   for (let i = JOB_FILE_LIMIT; i < kept.length; i++) {
     if (kept[i].job.status === 'running') continue;
     try { fs.unlinkSync(kept[i].file); removed += 1; } catch (_) { /* ignore */ }
+    removeJobResultFile(root, path.basename(kept[i].file, '.json'));
+  }
+  const active = new Set(kept.map((item) => path.basename(item.file, '.json')));
+  let resultNames = [];
+  try { resultNames = fs.readdirSync(jobResultDir(root)).filter((name) => name.endsWith('.json')); } catch (_) { resultNames = []; }
+  for (const name of resultNames) {
+    if (!active.has(name.slice(0, -5))) removeJobResultFile(root, name.slice(0, -5));
   }
   return removed;
 }
@@ -184,7 +274,12 @@ function startJob(kind, work, options) {
     job.finishedAt = job.updatedAt;
     job.elapsedMs = Date.now() - job.startMs;
     if (job.status === 'cancelled') job.error = '任务已取消';
-    else job.result = result;
+    else {
+      job.result = result;
+      job.resultSummary = compactJobResult(result);
+      job.resultStored = !!root && writeJobResultFile(root, id, result);
+      if (job.resultStored) job.resultFile = 'job-results/' + id + '.json';
+    }
     persist(true);
     pruneMemoryJobs();
     pruneJobFiles(root);
@@ -203,7 +298,7 @@ function startJob(kind, work, options) {
     pruneMemoryJobs();
     pruneJobFiles(root);
   });
-  return jobView(job, false);
+  return jobView(job, false, root);
 }
 
 /** 查询后台任务状态，完成时返回结果；支持 (jobId) 或 (root, jobId)。扩展宿主和测试线程调用。 */
@@ -211,7 +306,7 @@ function jobStatus(rootOrId, maybeId) {
   const root = maybeId !== undefined ? rootOrId : '';
   const id = String(maybeId !== undefined ? maybeId : rootOrId || '');
   const job = readJob(root, id);
-  return job ? jobView(job, true) : null;
+  return job ? jobView(job, true, root) : null;
 }
 
 /** 请求取消后台任务，返回最新任务状态；未知任务返回 null。扩展宿主和测试线程调用。 */
@@ -229,7 +324,7 @@ function cancelJob(root, jobId) {
       }
     }
   }
-  return jobView(job, true);
+  return jobView(job, true, root);
 }
 
 /** 列出工程中的后台任务，按更新时间倒序。扩展宿主和测试线程调用。 */
@@ -242,7 +337,7 @@ function listJobs(root, limit) {
   const out = [];
   for (const name of names) {
     const job = readJob(root, name.slice(0, -5));
-    if (job) out.push(jobView(job, false));
+    if (job) out.push(jobView(job, false, root));
   }
   out.sort((a, b) => String(b.updatedAt || '').localeCompare(String(a.updatedAt || '')));
   return out.slice(0, max);
@@ -253,4 +348,7 @@ function jobCount() {
   return memoryJobs.size;
 }
 
-module.exports = { startJob, jobStatus, cancelJob, listJobs, jobCount, jobDir, jobFile, pruneJobFiles };
+module.exports = {
+  startJob, jobStatus, cancelJob, listJobs, jobCount, pruneJobFiles,
+  jobDir, jobFile, jobResultDir, jobResultFile, compactJobResult
+};

@@ -7,6 +7,12 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
+from contextlib import contextmanager
+
+if os.name == "nt":
+    import ctypes
+    from ctypes import wintypes
 
 ROOT = os.path.dirname(os.path.abspath(__file__))
 
@@ -14,6 +20,63 @@ ROOT = os.path.dirname(os.path.abspath(__file__))
 LOAD_SHARED_RE = re.compile(r"loadShared\(\s*'([A-Za-z0-9_]+)'\s*\)")
 REL_SHARED_RE = re.compile(r"require\(\s*'\./([A-Za-z0-9_]+)'\s*\)")
 FORBIDDEN_SHARED_RE = re.compile(r"""require\(\s*['"](?:\.\./\.\./shared|\./shared)/""")
+
+
+def _pid_alive(pid):
+    value = int(pid)
+    if value <= 0:
+        return False
+    if os.name == "nt":
+        process_query_limited_information = 0x1000
+        still_active = 259
+        handle = ctypes.windll.kernel32.OpenProcess(process_query_limited_information, False, value)
+        if not handle:
+            return False
+        code = wintypes.DWORD()
+        try:
+            return bool(ctypes.windll.kernel32.GetExitCodeProcess(handle, ctypes.byref(code))) and code.value == still_active
+        finally:
+            ctypes.windll.kernel32.CloseHandle(handle)
+    try:
+        os.kill(value, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+
+
+@contextmanager
+def package_lock():
+    lock = os.path.join(tempfile.gettempdir(), "zkz-vsce-package.lock")
+    deadline = time.time() + 300
+    while True:
+        try:
+            os.mkdir(lock)
+            with open(os.path.join(lock, "owner"), "w", encoding="utf-8") as f:
+                f.write(str(os.getpid()))
+            break
+        except FileExistsError:
+            owner = os.path.join(lock, "owner")
+            try:
+                with open(owner, "r", encoding="utf-8") as f:
+                    pid = int(f.read().strip())
+            except (OSError, ValueError):
+                pid = 0
+            try:
+                age = time.time() - os.path.getmtime(lock)
+            except OSError:
+                continue
+            if (pid and not _pid_alive(pid)) or age > 600 or (not pid and age > 5):
+                shutil.rmtree(lock, ignore_errors=True)
+                continue
+            if time.time() >= deadline:
+                raise SystemExit("等待其他 VSIX 打包进程超时: %s" % lock)
+            time.sleep(0.2)
+    try:
+        yield
+    finally:
+        shutil.rmtree(lock, ignore_errors=True)
 
 
 def _copy(src, dst):
@@ -90,7 +153,7 @@ def write_version(pkg_json, new_version):
         f.write(new_text)
 
 
-def main(name, files, prune_node_modules=None):
+def _package_main(name, files, prune_node_modules=None):
     src = os.path.join(ROOT, name)
     pkg_json = os.path.join(src, "package.json")
     readme = os.path.join(src, "README.md")
@@ -103,7 +166,9 @@ def main(name, files, prune_node_modules=None):
     with open(pkg_json, "r", encoding="utf-8") as f:
         meta = json.load(f)
     version = bump_patch(meta.get("version") or "0.0.0")
-    out_vsix = os.path.join(ROOT, "%s-%s.vsix" % (name, version))
+    out_dir = os.path.join(ROOT, "dist")
+    os.makedirs(out_dir, exist_ok=True)
+    out_vsix = os.path.join(out_dir, "%s-%s.vsix" % (name, version))
 
     stage = tempfile.mkdtemp(prefix="zkz-vsix-")
     try:
@@ -147,13 +212,18 @@ def main(name, files, prune_node_modules=None):
 
         npx = "npx.cmd" if os.name == "nt" else "npx"
         cmd = [
-            npx, "--yes", "@vscode/vsce", "package",
+            npx, "--yes", "--prefer-offline", "@vscode/vsce", "package",
             "--allow-missing-repository",
             "--out", out_vsix,
         ]
         print("packing %s %s" % (name, version), flush=True)
-        r = subprocess.run(cmd, cwd=stage)
+        try:
+            r = subprocess.run(cmd, cwd=stage, timeout=180)
+        except subprocess.TimeoutExpired:
+            sys.stderr.write("vsce package 超时（180 秒）: %s %s\n" % (name, version))
+            return 124
         if r.returncode != 0:
+            sys.stderr.write("vsce package 失败（退出码 %s）: %s %s\n" % (r.returncode, name, version))
             return r.returncode
         if not os.path.isfile(out_vsix):
             sys.stderr.write("packaging succeeded but VSIX is missing: %s\n" % out_vsix)
@@ -164,3 +234,8 @@ def main(name, files, prune_node_modules=None):
 
     print("wrote %s" % out_vsix)
     return 0
+
+
+def main(name, files, prune_node_modules=None):
+    with package_lock():
+        return _package_main(name, files, prune_node_modules)

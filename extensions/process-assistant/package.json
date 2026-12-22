@@ -1,8 +1,8 @@
 {
-  "name": "process-submodule-assistant",
-  "displayName": "工艺子模块流程助手",
+  "name": "process-assistant",
+  "displayName": "Process Assistant",
   "description": "检查并协助维护产品仓中的工艺子模块，版本始终以产品仓 gitlink 为准。",
-  "version": "0.1.6",
+  "version": "0.1.13",
   "publisher": "local",
   "engines": {
     "vscode": "^1.80.0"

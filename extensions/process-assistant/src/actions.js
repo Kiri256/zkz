@@ -2,7 +2,7 @@
 
 const fs = require('fs');
 const { runGit, gitText, tryGit, findGitRoot, inside, samePath } = require('./git');
-const { loadComponents, findComponent, matchesPrefix } = require('./config');
+const { loadComponents, findComponent, matchesBranch, matchesTag } = require('./config');
 const { readChanges, parseTreeGitlink, parseIndexGitlink } = require('./status');
 
 /** 查找产品仓、组件和子模块绝对路径，供各流程动作复用。 */
@@ -72,14 +72,14 @@ async function listRemoteBases(submoduleRoot, component, knownRemoteRefs) {
     const [ref] = line.split('\0');
     if (!ref || ref.endsWith('/HEAD')) continue;
     const name = ref.replace(/^refs\/remotes\/origin\//, '');
-    if (!matchesPrefix(name, component.branchPrefix) || !remoteRefs.has('refs/heads/' + name)) continue;
+    if (!matchesBranch(name, component) || !remoteRefs.has('refs/heads/' + name)) continue;
     bases.push({ type: 'branch', name, ref, label: name, description: '远程工艺分支 ' + ref });
   }
   for (const line of tagResult.stdout.split(/\r?\n/).filter(Boolean)) {
     const [ref] = line.split('\0');
     if (!ref) continue;
     const name = ref.replace(/^refs\/tags\//, '');
-    if (!matchesPrefix(name, component.tagPrefix) || !remoteRefs.has('refs/tags/' + name)) continue;
+    if (!matchesTag(name, component) || !remoteRefs.has('refs/tags/' + name)) continue;
     bases.push({ type: 'tag', name, ref, label: name, description: '工艺标签 ' + ref });
   }
   return bases.sort((left, right) => left.type.localeCompare(right.type) || left.label.localeCompare(right.label));
@@ -109,8 +109,8 @@ async function startDevelopment(options) {
   await assertClean(prepared.submoduleRoot);
   const branchName = String(opts.branchName || '').trim();
   if (!branchName) throw new Error('缺少新功能分支名');
-  if (!matchesPrefix(branchName, component.branchPrefix)) {
-    throw new Error('新分支 ' + branchName + ' 不以工艺分支前缀 ' + component.branchPrefix + ' 开头');
+  if (!matchesBranch(branchName, component)) {
+    throw new Error('新分支 ' + branchName + ' 不符合工艺分支规则 ' + (component.branchPattern || component.branchPrefix));
   }
   const base = prepared.bases.find((item) => item.ref === opts.baseRef || item.name === opts.baseRef ||
     (item.type === 'branch' && ('origin/' + item.name) === opts.baseRef));
@@ -159,7 +159,7 @@ async function listRemoteTags(submoduleRoot, component, knownRefs) {
   for (const ref of refs.keys()) {
     if (!ref.startsWith('refs/tags/') || ref.endsWith('^{}')) continue;
     const name = ref.slice('refs/tags/'.length);
-    if (matchesPrefix(name, component.tagPrefix)) names.push(name);
+    if (matchesTag(name, component)) names.push(name);
   }
   return [...new Set(names)].sort().map((name) => ({
     type: 'tag', name, ref: 'refs/tags/' + name, label: name, description: '远端标签 refs/tags/' + name
@@ -184,7 +184,7 @@ async function preparePin(repoRoot, componentName) {
 
 /** 验证目标标签确实存在于 origin，且本地标签对象与远端一致，返回其提交号。 */
 async function resolveRemoteTag(submoduleRoot, component, name, remoteRefs) {
-  if (!matchesPrefix(name, component.tagPrefix)) throw new Error('标签 ' + name + ' 不符合工艺标签前缀 ' + component.tagPrefix);
+  if (!matchesTag(name, component)) throw new Error('标签 ' + name + ' 不符合工艺标签规则 ' + (component.tagPattern || component.tagPrefix));
   const remoteKey = 'refs/tags/' + name;
   const remoteObject = remoteRefs.get(remoteKey);
   if (!remoteObject) throw new Error('标签不在 origin 上: ' + name);

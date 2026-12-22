@@ -540,10 +540,50 @@ function writeIfChanged(file, text) {
   return true;
 }
 
-let compileCache = null;
+const compileCaches = new Map();
+const COMPILE_CACHE_SLOTS = 4;
 
 function compileCommandsCachePath(root) {
   return path.join(root, '.zkz', 'run', 'compile-commands-cache.json');
+}
+
+/** 返回编译数据库分槽缓存的数据目录。扩展宿主线程调用。 */
+function compileCommandsCacheDir(root) {
+  return path.join(root, '.zkz', 'run', 'compile-commands-cache');
+}
+
+/** 返回指定缓存键的数据文件路径。扩展宿主线程调用。 */
+function compileCommandsCacheDataPath(root, key) {
+  return path.join(compileCommandsCacheDir(root), String(key) + '.json');
+}
+
+/** 返回按工程隔离的内存缓存表，并按最近使用维护最多四个槽位。扩展宿主线程调用。 */
+function compileCacheMap(root, create) {
+  const key = process.platform === 'win32' ? path.resolve(root).toLowerCase() : path.resolve(root);
+  let map = compileCaches.get(key);
+  if (!map && create) {
+    map = new Map();
+    compileCaches.set(key, map);
+  }
+  return map || null;
+}
+
+/** 从当前工程的内存多槽缓存读取一个键，命中后移到最近使用位置。扩展宿主线程调用。 */
+function readMemoryCompileCommands(root, key) {
+  const map = compileCacheMap(root, false);
+  if (!map || !map.has(key)) return null;
+  const value = map.get(key);
+  map.delete(key);
+  map.set(key, value);
+  return value;
+}
+
+/** 把一个结果放入当前工程的内存多槽缓存并裁掉最旧槽位。扩展宿主线程调用。 */
+function rememberMemoryCompileCommands(root, cached) {
+  const map = compileCacheMap(root, true);
+  map.delete(cached.key);
+  map.set(cached.key, cached);
+  while (map.size > COMPILE_CACHE_SLOTS) map.delete(map.keys().next().value);
 }
 
 /** 这次工程内容的摘要。生成规则变了就换版本前缀，避免用上旧结果。扩展宿主线程调用。 */
@@ -556,10 +596,8 @@ function compileCommandsCacheKey(mdk, xml, flavor, targetName) {
     .digest('hex');
 }
 
-/** 磁盘缓存能否当这次的编译数据库。摘要不一致或内容坏了返回 null。扩展宿主线程调用。 */
-function readPersistedCompileCommands(file, key) {
-  let obj;
-  try { obj = JSON.parse(fs.readFileSync(file, 'utf8')); } catch (_) { return null; }
+/** 校验一个缓存对象并解析内嵌编译数据库，内容坏了返回 null。扩展宿主线程调用。 */
+function validatePersistedCompileCommands(obj, key) {
   if (!obj || obj.key !== key || typeof obj.text !== 'string') return null;
   let entries;
   try { entries = JSON.parse(obj.text); } catch (_) { return null; }
@@ -573,14 +611,53 @@ function readPersistedCompileCommands(file, key) {
   return { key: key, text: obj.text, entries: entries, target: obj.target || '' };
 }
 
-/** 把这次解析结果写到磁盘。写失败不影响编译数据库。扩展宿主线程调用。 */
-function writePersistedCompileCommands(file, cached) {
+/** 返回磁盘索引里的缓存槽元数据；旧单槽格式只返回它的键。扩展宿主线程调用。 */
+function readCompileCacheIndex(file) {
+  let obj;
+  try { obj = JSON.parse(fs.readFileSync(file, 'utf8')); } catch (_) { return []; }
+  if (obj && obj.version === 2 && Array.isArray(obj.entries)) {
+    return obj.entries.filter((item) => item && typeof item.key === 'string')
+      .map((item) => ({ key: item.key, target: item.target || '', updatedAt: item.updatedAt || '' }));
+  }
+  if (obj && typeof obj.key === 'string') return [{ key: obj.key, target: obj.target || '', updatedAt: '' }];
+  return [];
+}
+
+/** 从多槽磁盘缓存读取指定键，兼容旧的单槽文件；内容坏了返回 null。扩展宿主线程调用。 */
+function readPersistedCompileCommands(root, key) {
+  const file = compileCommandsCachePath(root);
+  let obj;
+  try { obj = JSON.parse(fs.readFileSync(file, 'utf8')); } catch (_) { return null; }
+  if (obj && obj.key === key) {
+    const legacy = validatePersistedCompileCommands(obj, key);
+    if (legacy) legacy.legacy = true;
+    return legacy;
+  }
+  const metadata = readCompileCacheIndex(file).find((item) => item.key === key);
+  if (!metadata) return null;
+  try { return validatePersistedCompileCommands(JSON.parse(fs.readFileSync(compileCommandsCacheDataPath(root, key), 'utf8')), key); }
+  catch (_) { return null; }
+}
+
+/** 把这次解析结果写入分槽数据文件，并更新至多四个槽位的索引。写失败不影响编译数据库。扩展宿主线程调用。 */
+function writePersistedCompileCommands(root, cached) {
   try {
-    writeIfChanged(file, JSON.stringify({
+    writeIfChanged(compileCommandsCacheDataPath(root, cached.key), JSON.stringify({
       key: cached.key,
       text: cached.text,
       target: cached.target
     }, null, 2) + '\n');
+    const file = compileCommandsCachePath(root);
+    const entries = readCompileCacheIndex(file).filter((item) => item.key !== cached.key);
+    entries.unshift({ key: cached.key, target: cached.target || '', updatedAt: new Date().toISOString() });
+    const kept = entries.slice(0, COMPILE_CACHE_SLOTS);
+    writeIfChanged(file, JSON.stringify({ version: 2, entries: kept }, null, 2) + '\n');
+    const active = new Set(kept.map((item) => item.key + '.json'));
+    try {
+      for (const name of fs.readdirSync(compileCommandsCacheDir(root))) {
+        if (name.endsWith('.json') && !active.has(name)) fs.unlinkSync(path.join(compileCommandsCacheDir(root), name));
+      }
+    } catch (_) { /* 数据目录不存在或清理失败时不影响本次缓存 */ }
   } catch (_) { /* 持久化失败仍继续写出 compile_commands */ }
 }
 
@@ -602,19 +679,22 @@ async function generateOnRoot(root, log) {
   const xml = fs.readFileSync(proj, 'utf8').replace(/^\uFEFF/, '');
   const projectDigest = crypto.createHash('sha1').update(xml, 'utf8').digest('hex');
   const cacheKey = compileCommandsCacheKey(mdk, xml, flavor, targetName);
-  const cacheFile = compileCommandsCachePath(root);
   let memoryHit = false;
   let cacheHit = false;
   let cached = null;
-  if (compileCache && compileCache.key === cacheKey) {
-    cached = compileCache;
+  cached = readMemoryCompileCommands(root, cacheKey);
+  if (cached) {
     memoryHit = true;
     cacheHit = true;
   } else {
-    cached = readPersistedCompileCommands(cacheFile, cacheKey);
+    cached = readPersistedCompileCommands(root, cacheKey);
     if (cached) {
-      compileCache = cached;
+      rememberMemoryCompileCommands(root, cached);
       cacheHit = true;
+      if (cached.legacy) {
+        delete cached.legacy;
+        writePersistedCompileCommands(root, cached);
+      }
     }
   }
   if (!cached) {
@@ -626,8 +706,8 @@ async function generateOnRoot(root, log) {
       entries: built.entries,
       target: built.target
     };
-    compileCache = cached;
-    writePersistedCompileCommands(cacheFile, cached);
+    rememberMemoryCompileCommands(root, cached);
+    writePersistedCompileCommands(root, cached);
   }
   const text = cached.text;
   const src = path.join(mdk, 'compile_commands.json');

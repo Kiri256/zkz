@@ -6,6 +6,7 @@ const path = require('path');
 const crypto = require('crypto');
 const { findProjectRoot } = require('./project_root');
 const jsonc = require('./jsonc');
+const { record: recordPerf, startTimer, elapsedMs } = require('./perf');
 
 function rpcResult(id, result) {
   return { jsonrpc: '2.0', id: id, result: result };
@@ -23,8 +24,21 @@ function knownTool(tools, name) {
   return false;
 }
 
-// 处理一条 MCP JSON-RPC。tools 是本服务的工具。invoke 执行并返回文本。serverName 用于表明扩展身份。通知返回 202。扩展宿主调用。
-async function handleMcp(msg, tools, invoke, serverName) {
+// 收窄 MCP 参数，写入性能日志时保留能区分调用路径的字段。
+function timingArgs(args) {
+  const source = args && typeof args === 'object' ? args : {};
+  const out = {};
+  for (const key of ['action', 'detail', 'background', 'compiler', 'includeFlash', 'force', 'flavor', 'target']) {
+    const value = source[key];
+    if (typeof value === 'string' || typeof value === 'number' || typeof value === 'boolean') {
+      out[key] = typeof value === 'string' ? value.slice(0, 120) : value;
+    }
+  }
+  return out;
+}
+
+// 处理一条 MCP JSON-RPC。tools 是本服务的工具。invoke 执行并返回文本。serverName 用于表明扩展身份。observe 接收每次调用的耗时和返回大小。通知返回 202。扩展宿主调用。
+async function handleMcp(msg, tools, invoke, serverName, observe) {
   if (!msg || msg.jsonrpc !== '2.0' || !msg.method) {
     return { status: 400, body: rpcError(null, -32600, 'invalid request') };
   }
@@ -53,8 +67,17 @@ async function handleMcp(msg, tools, invoke, serverName) {
         })
       };
     }
+    const started = startTimer();
     try {
       const text = await invoke(name, (msg.params && msg.params.arguments) || {});
+      if (typeof observe === 'function') {
+        try {
+          observe(Object.assign({
+            extension: String(serverName || ''), tool: String(name || ''),
+            ms: elapsedMs(started), bytes: Buffer.byteLength(String(text == null ? '' : text), 'utf8'), ok: true
+          }, timingArgs(msg.params && msg.params.arguments)));
+        } catch (_) { /* 计时失败不影响 MCP 返回 */ }
+      }
       return {
         status: 200,
         body: rpcResult(msg.id, {
@@ -63,6 +86,15 @@ async function handleMcp(msg, tools, invoke, serverName) {
         })
       };
     } catch (e) {
+      if (typeof observe === 'function') {
+        try {
+          observe(Object.assign({
+            extension: String(serverName || ''), tool: String(name || ''),
+            ms: elapsedMs(started), bytes: 0, ok: false,
+            error: String(e && e.message ? e.message : e).slice(0, 200)
+          }, timingArgs(msg.params && msg.params.arguments)));
+        } catch (_) { /* 计时失败不影响 MCP 返回 */ }
+      }
       return {
         status: 200,
         body: rpcResult(msg.id, {
@@ -111,7 +143,7 @@ const MCP_PORT = {
   'zkz-native': 47100,
   'zkz-keil': 47642,
   'zkz-code': 48100,
-  'process-submodule-assistant': 48600
+  'process-assistant': 48600
 };
 const MCP_SPAN = 32;
 
@@ -149,7 +181,7 @@ function portCandidates(name, seed) {
 }
 
 // 在 127.0.0.1 上听端口。第一个端口会短等，给同一窗口重载让端口；仍被占就换下一个。返回 url 和 server。扩展宿主调用。
-function startAgentMcp(tools, invoke, ports, serverName) {
+function startAgentMcp(tools, invoke, ports, serverName, observe) {
   const sessionId = crypto.randomBytes(12).toString('hex');
   const server = http.createServer((req, res) => {
     if (req.method === 'DELETE') {
@@ -171,7 +203,7 @@ function startAgentMcp(tools, invoke, ports, serverName) {
         sendJson(res, 400, rpcError(null, -32600, 'invalid request'), sessionId);
         return null;
       }
-      return handleMcp(msg, tools, invoke, serverName).then((out) => sendJson(res, out.status, out.body, sessionId));
+      return handleMcp(msg, tools, invoke, serverName, observe).then((out) => sendJson(res, out.status, out.body, sessionId));
     }).catch((e) => {
       sendJson(res, 400, rpcError(null, -32700, String(e && e.message ? e.message : e)), sessionId);
     });
@@ -431,7 +463,10 @@ function startAgentBridge(vscode, context, spec) {
   const ports = portCandidates(name, workspaceSeed(vscode));
   if (!name || typeof invoke !== 'function' || !ports.length) return Promise.resolve();
   if (!roots.length) return Promise.resolve();
-  const pending = startAgentMcp(tools, invoke, ports, name).then(async (session) => {
+  const observe = typeof spec.observe === 'function'
+    ? spec.observe
+    : (event) => recordPerf(roots[0], 'mcp.call', event);
+  const pending = startAgentMcp(tools, invoke, ports, name, observe).then(async (session) => {
     const disposers = [];
     const written = [];
     const codexWritten = [];
@@ -449,6 +484,12 @@ function startAgentBridge(vscode, context, spec) {
         written.push(roots[i]);
       }
       if (setCodexMcp(roots[i], name, session.url)) codexWritten.push(roots[i]);
+      const legacyNames = Array.isArray(spec.legacyNames) ? spec.legacyNames : [];
+      for (const legacyName of legacyNames) {
+        if (!legacyName || legacyName === name) continue;
+        try { setWorkspaceMcp(roots[i], legacyName, '', target); } catch (_) { /* 旧配置损坏时不挡新服务 */ }
+        try { setCodexMcp(roots[i], legacyName, ''); } catch (_) { /* 旧配置损坏时不挡新服务 */ }
+      }
     }
     if (written.length) {
       disposers.push(() => {

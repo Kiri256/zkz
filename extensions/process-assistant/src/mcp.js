@@ -3,6 +3,7 @@
 const { buildStatus } = require('./status');
 const { checkEnvironment } = require('./environment');
 const { prepareDevelopment, startDevelopment, pinVersion } = require('./actions');
+const { configReport } = require('./config');
 
 const MCP_TOOLS = Object.freeze([
   Object.freeze({
@@ -14,6 +15,12 @@ const MCP_TOOLS = Object.freeze([
   Object.freeze({
     name: 'process_submodule_check',
     description: '只读检查工艺子模块环境，报告缺少 gitlink 或子模块、固定值不一致、待提交 gitlink、脏工作区、未推送提交、错误工艺分支和错误前缀标签。不获取远程。',
+    inputSchema: { type: 'object', properties: {}, additionalProperties: false },
+    annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true }
+  }),
+  Object.freeze({
+    name: 'process_submodule_config',
+    description: '只读返回组件映射来源、.gitmodules 约定发现数量、产品清单覆盖项、追加项和最终组件列表。',
     inputSchema: { type: 'object', properties: {}, additionalProperties: false },
     annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true }
   }),
@@ -66,6 +73,7 @@ async function invokeMcpTool(name, args, repoRoot) {
     const report = await checkEnvironment(repoRoot);
     return textResult({ schema: 1, readOnly: true, ...report });
   }
+  if (name === 'process_submodule_config') return textResult(configReport(repoRoot));
   if (name === 'process_submodule_start_development') {
     const component = String(input.component || '').trim();
     const base = String(input.base || '').trim();

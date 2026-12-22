@@ -10,6 +10,7 @@ const { slashRel, localKeepRoot, runDir, atomicWriteFile } = require('./paths');
 const { git, gitConfigGet, indexOidMap } = require('./git_exec');
 
 const loadShared = require('./load_shared');
+const { startTimer, elapsedMs } = loadShared('perf');
 
 /** 记一条性能日志。失败时返回空，不挡切换。扩展宿主或过滤进程调用。 */
 function recordPerf(root, phase, fields) {
@@ -454,8 +455,9 @@ function shimPrepare(argv) {
   const moved = [];
   const copied = [];
   let trackedCount = 0;
+  const timings = {};
   try {
-    return prepareLocal(repo, moved, copied, function (n) { trackedCount = n; });
+    return prepareLocal(repo, moved, copied, function (n) { trackedCount = n; }, timings);
   } finally {
     recordPerf(repo, 'zkz-native.localConfig', {
       ms: Number(process.hrtime.bigint() - perfStart) / 1e6,
@@ -463,16 +465,21 @@ function shimPrepare(argv) {
       command: shimCommand(argv),
       moved: moved.length,
       copied: copied.length,
-      tracked: trackedCount
+      tracked: trackedCount,
+      timings: timings
     });
   }
 }
 
-function prepareLocal(repo, moved, copied, setTracked) {
+function prepareLocal(repo, moved, copied, setTracked, timings) {
+  let mark = startTimer();
   sweepOldSnaps(repo);
+  timings.sweepMs = elapsedMs(mark);
+  mark = startTimer();
   const list = localList(repo).map(slashRel).filter(Boolean).sort(function (a, b) {
     return a.length - b.length;
   });
+  timings.listMs = elapsedMs(mark);
   const parked = [];
   const snapFile = snapListPath(repo, process.env.ZKZ_SHIM_TOKEN);
   // 挪到一半失败时也要把已挪走的路径写进清单，恢复才能放回来。
@@ -484,6 +491,7 @@ function prepareLocal(repo, moved, copied, setTracked) {
   }
   let listed = false;
   try {
+    mark = startTimer();
     for (let i = 0; i < list.length; i++) {
       const rel = list[i];
       if (underPrefix(rel, parked) || !canPark(rel)) continue;
@@ -497,18 +505,31 @@ function prepareLocal(repo, moved, copied, setTracked) {
         parked.push(rel);
       }
     }
+    timings.parkMs = elapsedMs(mark);
+    mark = startTimer();
     writeSnap();
+    timings.snapMs = elapsedMs(mark);
     listed = true;
+    mark = startTimer();
     const tracked = trackedLocalFiles(repo);
+    timings.trackedMs = elapsedMs(mark);
     setTracked(tracked.length);
     if (tracked.length) {
+      mark = startTimer();
       git(repo, ['update-index', '--no-skip-worktree', '--'].concat(tracked), { allowFail: true });
+      timings.unskipMs = elapsedMs(mark);
+      mark = startTimer();
       const wrote = git(repo, ['checkout-index', '-f', '--ignore-skip-worktree-bits', '--'].concat(tracked), { allowFail: true });
+      timings.checkoutMs = elapsedMs(mark);
       if (!wrote || wrote.status !== 0) throw new Error('把本地配置写成索引内容失败');
       // 内容已经和索引一致，但 Git 仍可能凭时间戳当成改过。刷新后这次切换才会继续。
+      mark = startTimer();
       git(repo, ['update-index', '--refresh', '--'].concat(tracked), { allowFail: true });
+      timings.refreshMs = elapsedMs(mark);
     }
+    mark = startTimer();
     hideUntrackedLocal(repo, copied);
+    timings.hideMs = elapsedMs(mark);
   } catch (err) {
     if (!listed) {
       try { writeSnap(); } catch (_) { /* 清单写不进去，调用方仍会再尝试恢复 */ }
@@ -565,8 +586,9 @@ function shimRestore(argv) {
   const perfStart = process.hrtime.bigint();
   const parsed = parseSnap(text);
   let fallback = 0;
+  const timings = {};
   try {
-    return restoreLocal(repo, file, parsed, function () { fallback += 1; });
+    return restoreLocal(repo, file, parsed, function () { fallback += 1; }, timings);
   } finally {
     recordPerf(repo, 'zkz-native.localConfig', {
       ms: Number(process.hrtime.bigint() - perfStart) / 1e6,
@@ -574,7 +596,8 @@ function shimRestore(argv) {
       command: shimCommand(argv),
       moved: parsed.moved.length,
       copied: parsed.copied.length,
-      fallback: fallback
+      fallback: fallback,
+      timings: timings
     });
   }
 }
@@ -592,14 +615,17 @@ function restoreCopiedFile(repo, rel) {
   }
 }
 
-function restoreLocal(repo, file, parsed, noteFallback) {
+function restoreLocal(repo, file, parsed, noteFallback, timings) {
   const restored = [];
   let held = false;
+  let mark = startTimer();
   for (let i = 0; i < parsed.copied.length; i++) {
     const rel = parsed.copied[i];
     if (restoreCopiedFile(repo, rel)) restored.push(rel);
     else if (pathExists(keepFile(repo, rel))) held = true;
   }
+  timings.copiedMs = elapsedMs(mark);
+  mark = startTimer();
   for (let i = 0; i < parsed.moved.length; i++) {
     const rel = parsed.moved[i];
     if (unparkPrefix(repo, rel)) {
@@ -620,6 +646,8 @@ function restoreLocal(repo, file, parsed, noteFallback) {
     dropExtraUnder(repo, rel, have);
     try { fs.rmSync(keepFile(repo, rel), { recursive: true, force: true }); } catch (_) { /* 副本还在，下次再放回 */ }
   }
+  timings.movedMs = elapsedMs(mark);
+  mark = startTimer();
   if (!held) {
     const have = {};
     for (let i = 0; i < parsed.copied.length; i++) have[parsed.copied[i]] = true;
@@ -629,9 +657,14 @@ function restoreLocal(repo, file, parsed, noteFallback) {
       if (!rel || !canPark(rel) || underPrefix(rel, parsed.moved)) continue;
       dropExtraUnder(repo, rel, have);
     }
+    timings.dropExtraMs = elapsedMs(mark);
+    mark = startTimer();
     forgetSnapList(repo, file);
+    timings.cleanupMs = elapsedMs(mark);
   }
+  mark = startTimer();
   try { applySkipWorktree(repo); } catch (_) { /* 位打不上不挡写回 */ }
+  timings.skipWorktreeMs = elapsedMs(mark);
   return restored;
 }
 

@@ -168,7 +168,7 @@ test('parseIntelHex rejects length mismatch', () => {
   assert.ok(threw);
 });
 
-test('resolveKeilLayout defaults to f429 unless flavor is h750', () => {
+test('resolveKeilLayout defaults to h750 unless flavor is f429', () => {
   const { set } = require('../../shared/zkz_settings');
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'zkz-layout-'));
   const h750 = path.join(root, 'H750', 'Projects', 'MDK-ARM', 'H750_N.uvprojx');
@@ -178,14 +178,14 @@ test('resolveKeilLayout defaults to f429 unless flavor is h750', () => {
     fs.writeFileSync(h750, '<Project/>', 'utf8');
     fs.mkdirSync(path.dirname(f429), { recursive: true });
     fs.writeFileSync(f429, '<Project/>', 'utf8');
-    assert.strictEqual(discoverFlavor(root), 'f429');
+    assert.strictEqual(discoverFlavor(root), 'h750');
     const f = resolveKeilLayout(root);
-    assert.strictEqual(f.flavor, 'f429');
-    assert.strictEqual(f.projectFile, f429);
-    assert.strictEqual(f.defaultTarget, 'Flash');
+    assert.strictEqual(f.flavor, 'h750');
+    assert.strictEqual(f.projectFile, h750);
+    assert.strictEqual(f.defaultTarget, 'H750_N');
 
     set(root, '', 'flavor', 'auto');
-    assert.strictEqual(discoverFlavor(root), 'f429');
+    assert.strictEqual(discoverFlavor(root), 'h750');
     set(root, '', 'flavor', 'f429');
     assert.strictEqual(resolveKeilLayout(root).flavor, 'f429');
     set(root, '', 'flavor', 'h750');
@@ -321,7 +321,7 @@ test('switchFlavor keeps the other flavor commented', () => {
   assert.deepStrictEqual(buildPhaseTitles('build', false), ['Keil 编译']);
   assert.strictEqual(flavorBarText('h750'), 'zkz-keil H750');
   assert.strictEqual(flavorBarText('f429'), 'zkz-keil F429');
-  assert.strictEqual(flavorBarText('other'), 'zkz-keil F429');
+  assert.strictEqual(flavorBarText('other'), 'zkz-keil H750');
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'zkz-switch-flavor-'));
   const file = settingsFile(root);
   try {
@@ -815,15 +815,15 @@ test('build state detects source and artifact changes and keeps diagnostics delt
     fs.writeFileSync(source, 'int main(void) { return 0; }\n', 'utf8');
     fs.writeFileSync(path.join(root, layout.relAxf), 'axf-one', 'utf8');
     fs.writeFileSync(path.join(root, layout.relHex), ':00000001FF\n', 'utf8');
-    const input = state.inputSnapshot(root, { layout, flavor: 'f429', target: 'Flash', nativeOn: false });
+    const input = state.inputSnapshot(root, { layout, flavor: 'h750', target: 'H750_N', nativeOn: false });
     const artifacts = state.artifactSnapshot(root, layout);
     state.writeBuildState(root, {
-      version: 1, status: 'success', action: 'build', flavor: 'f429', target: 'Flash',
+      version: 1, status: 'success', action: 'build', flavor: 'h750', target: 'H750_N',
       input: input, artifacts: artifacts, result: { exitCode: 0, diagnostics: [], summary: { errors: 0, warnings: 0 } }
     });
     assert.strictEqual(state.buildPreflight(root, layout, false).fresh, true);
     fs.writeFileSync(path.join(root, layout.relHex), ':00000002FE\n', 'utf8');
-    assert.strictEqual(state.inputSnapshot(root, { layout, flavor: 'f429', target: 'Flash', nativeOn: false }).digest, input.digest);
+    assert.strictEqual(state.inputSnapshot(root, { layout, flavor: 'h750', target: 'H750_N', nativeOn: false }).digest, input.digest);
     let pre = state.buildPreflight(root, layout, false);
     assert.ok(pre.reasons.indexOf('hex-changed') >= 0);
     fs.writeFileSync(source, 'int main(void) { return 1; }\n', 'utf8');
@@ -840,6 +840,8 @@ test('build state detects source and artifact changes and keeps diagnostics delt
     state.recordBuildHistory(root, {
       action: 'build', status: 'success', startedAt: '2026-12-19T01:00:00Z', finishedAt: '2026-12-19T01:00:02Z',
       durationMs: 2000, flavor: 'f429', target: 'Flash',
+      timings: { prepareMs: 100, uv4Ms: 1500, analyzeMs: 300 },
+      preBuild: { same: false, reasons: ['source-changed'], changedCount: 1, changedFiles: [{ file: source, change: 'modified' }] },
       result: { verified: true, inputChanges: [source], summary: { errors: 0, warnings: 1 },
         activity: state.summarizeBuildActivity('compiling main.c...\nassembling startup.s...\nlinking...') }
     });
@@ -850,6 +852,9 @@ test('build state detects source and artifact changes and keeps diagnostics delt
     assert.strictEqual(history[0].compiledCount, 1);
     assert.strictEqual(history[0].assembledCount, 1);
     assert.strictEqual(history[0].linked, true);
+    assert.strictEqual(history[0].timings.uv4Ms, 1500);
+    assert.strictEqual(history[0].preBuildChangedCount, 1);
+    assert.deepStrictEqual(history[0].preBuildReasons, ['source-changed']);
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }
@@ -870,6 +875,35 @@ test('incremental build reuses an up-to-date verified result unless forced or bu
   assert.strictEqual(state.reuseBuildReason('build', {}, Object.assign({}, pre, {
     state: { status: 'success', result: { verified: false } }
   }), false), '');
+});
+
+test('normal build action skips UV4 when verified input and artifacts are unchanged', async () => {
+  const state = require('../src/build_state');
+  const { resolveKeilLayout } = require('../src/keil_layout');
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'zkz-build-reuse-'));
+  const oldFolders = vscodeMock.workspace.workspaceFolders;
+  try {
+    const layout = resolveKeilLayout(root);
+    fs.mkdirSync(path.dirname(layout.projectFile), { recursive: true });
+    fs.mkdirSync(path.dirname(path.join(root, layout.relAxf)), { recursive: true });
+    fs.writeFileSync(layout.projectFile, '<Project />', 'utf8');
+    fs.writeFileSync(path.join(root, layout.relAxf), 'axf', 'utf8');
+    fs.writeFileSync(path.join(root, layout.relHex), ':00000001FF\n', 'utf8');
+    const input = state.inputSnapshot(root, { layout, flavor: layout.flavor, target: layout.defaultTarget, nativeOn: false });
+    state.writeBuildState(root, {
+      version: 1, status: 'success', action: 'build', flavor: layout.flavor, target: layout.defaultTarget,
+      input: input, artifacts: state.artifactSnapshot(root, layout), recommendedAction: 'none',
+      result: { verified: true, exitCode: 0, diagnostics: [], summary: { errors: 0, warnings: 0 } }
+    });
+    vscodeMock.workspace.workspaceFolders = [{ uri: { fsPath: root } }];
+    const lines = [];
+    const code = await require('../src/keil').runKeilAction('build', { log: (line) => lines.push(String(line)) });
+    assert.strictEqual(code, 0);
+    assert.ok(lines.some((line) => /无需编译/.test(line)));
+  } finally {
+    vscodeMock.workspace.workspaceFolders = oldFolders;
+    fs.rmSync(root, { recursive: true, force: true });
+  }
 });
 
 test('removed files affect build reuse only when they are inside the current Target scope', () => {

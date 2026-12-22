@@ -2,6 +2,7 @@ cache
 _archive_tmp
 __pycache__
 *.vsix
+extensions/dist/
 .vscode
 extensions/zkz-native/bin/
 *.hex

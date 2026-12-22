@@ -4,7 +4,7 @@ const path = require('path');
 const { spawnSync } = require('child_process');
 
 const workspaceArg = process.argv[2] && !process.argv[2].startsWith('-') ? path.resolve(process.argv[2]) : '';
-const base = __dirname;
+const base = path.resolve(__dirname, '..');
 const results = [];
 
 function run(label, script, args, cwd) {
@@ -17,11 +17,11 @@ function run(label, script, args, cwd) {
 }
 
 let ok = true;
-for (const pkg of ['process-submodule-assistant', 'zkz-code', 'zkz-keil', 'zkz-native']) {
+for (const pkg of ['process-assistant', 'zkz-code', 'zkz-keil', 'zkz-native']) {
   ok = run(pkg + ' unit', 'test/run.js', [], path.join(base, pkg)) && ok;
 }
 if (workspaceArg) {
-  ok = run('mcp-e2e', 'test_mcp_e2e.js', [workspaceArg], base) && ok;
+  ok = run('mcp-e2e', path.join(__dirname, 'test_mcp_e2e.js'), [workspaceArg], base) && ok;
 }
 console.log(JSON.stringify({ ok: ok, workspace: workspaceArg || null, results: results }, null, 2));
 process.exit(ok ? 0 : 1);

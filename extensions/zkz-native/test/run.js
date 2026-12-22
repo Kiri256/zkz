@@ -2335,6 +2335,8 @@ test('shim writes back a listed file the other commit deletes', () => {
     assert.strictEqual(back[0].moved, 1);
     assert.strictEqual(back[0].fallback, 0);
     assert.ok(prep[0].ms >= 0 && back[0].ms >= 0);
+    assert.ok(prep[0].timings && typeof prep[0].timings.parkMs === 'number');
+    assert.ok(back[0].timings && typeof back[0].timings.movedMs === 'number');
     assert.strictEqual(git(['ls-files', '--', 'keep.txt']), '');
     assert.ok(git(['status', '--porcelain', '--', 'keep.txt']).indexOf('??') >= 0);
   } finally {

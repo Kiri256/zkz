@@ -58,6 +58,7 @@ function cacheStatus(root) {
     totalBytes += stat.bytes;
   }
   const jobsDir = path.join(path.resolve(root), '.zkz', 'run', 'jobs');
+  const jobResultsDir = path.join(path.resolve(root), '.zkz', 'run', 'job-results');
   let jobFiles = 0;
   let jobBytes = 0;
   try {
@@ -67,7 +68,16 @@ function cacheStatus(root) {
       jobBytes += stat.bytes;
     }
   } catch (_) { /* 没有任务目录 */ }
-  totalBytes += jobBytes;
+  let jobResultFiles = 0;
+  let jobResultBytes = 0;
+  try {
+    for (const name of fs.readdirSync(jobResultsDir).filter((item) => item.endsWith('.json'))) {
+      const stat = fileStat(path.join(jobResultsDir, name));
+      jobResultFiles += 1;
+      jobResultBytes += stat.bytes;
+    }
+  } catch (_) { /* 没有完整结果目录 */ }
+  totalBytes += jobBytes + jobResultBytes;
   const metrics = readMetrics(root);
   const tools = {};
   for (const name of Object.keys(metrics.tools)) {
@@ -80,7 +90,9 @@ function cacheStatus(root) {
   }
   return {
     schema: 1, readOnly: true, root: path.resolve(root), totalBytes: totalBytes,
-    caches: caches, jobs: { files: jobFiles, bytes: jobBytes }, metrics: { file: stateFile(root, METRICS_FILE), tools: tools }
+    caches: caches,
+    jobs: { files: jobFiles, bytes: jobBytes, resultFiles: jobResultFiles, resultBytes: jobResultBytes },
+    metrics: { file: stateFile(root, METRICS_FILE), tools: tools }
   };
 }
 

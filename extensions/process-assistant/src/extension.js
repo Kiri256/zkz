@@ -4,7 +4,7 @@ const fs = require('fs');
 const path = require('path');
 const vscode = require('vscode');
 const { findGitRoot } = require('./git');
-const { CONFIG_FILE, DEFAULT_COMPONENTS, looksLikeToolboxRoot } = require('./config');
+const { CONFIG_FILE, GITMODULES_FILE, looksLikeToolboxRoot } = require('./config');
 const { buildStatus } = require('./status');
 const { prepareDevelopment, startDevelopment, preparePin, pinVersion } = require('./actions');
 const { checkEnvironment } = require('./environment');
@@ -13,7 +13,7 @@ const { StatusTreeProvider } = require('./view');
 const loadShared = require('./load_shared');
 const { MCP_TOOLS, invokeMcpTool } = require('./mcp');
 
-const MCP_NAME = 'process-submodule-assistant';
+const MCP_NAME = 'process-assistant';
 
 /** 把用户选择、树节点或组件名统一成工艺组件名称；扩展宿主线程调用。 */
 function componentNameFrom(arg) {
@@ -25,7 +25,7 @@ function componentNameFrom(arg) {
 /** 判断工作区根目录是否具有产品仓特征，用于多根工作区自动识别。 */
 function looksLikeProduct(root) {
   if (fs.existsSync(path.join(root, CONFIG_FILE))) return true;
-  return DEFAULT_COMPONENTS.some((item) => fs.existsSync(path.join(root, item.path)));
+  return fs.existsSync(path.join(root, GITMODULES_FILE));
 }
 
 /** 从配置或工作区中确定唯一产品仓，多候选时允许用户明确选择；扩展宿主线程调用。 */
@@ -283,6 +283,7 @@ async function startProcessMcp(context, provider) {
   };
   return loadShared('agent_mcp').startAgentBridge(vscode, context, {
     name: MCP_NAME,
+    legacyNames: ['process-submodule-assistant'],
     roots: [repoRoot],
     tools: MCP_TOOLS,
     invoke
