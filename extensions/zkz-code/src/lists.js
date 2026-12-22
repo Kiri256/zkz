@@ -16,7 +16,7 @@ const FALLBACK = {
   excludeDirNames: ['.git', '.svn', '.hg', '.vscode', '.cursor', '.codex', '.claude', '.continue', '.windsurf', '.idea', '.vs', '.cache', '.clangd', '.clangd-index', '.clangd-cache', 'Flash', 'Obj', 'Listings', 'DebugConfig', 'node_modules', '__pycache__', 'ai_dialog', 'tools', '.zkz'],
   excludeFileNames: ['JLinkLog.txt', 'JLinkSettings.ini', 'build_output.txt', 'flash_output.txt'],
   scanTops: ['core', 'application', 'driver', 'User', 'emWin'],
-  macroKeys: ['MACHINE_VALUE', 'SCREEN_800_480', 'MALL_DOUBLE', 'MALL_MULTI', 'MALL_EXPAND_AXIS', 'MALL_EXPAND_IO', 'CUSTOMER_SET', 'GROUP_MACHINE', 'MLS_BLOW_SUCTION', 'MLS_610']
+  macroKeys: ['MACHINE_VALUE', 'SCREEN_800_480', 'MALL_DOUBLE', 'MALL_MULTI', 'MALL_EXPAND_AXIS', 'MALL_EXPAND_IO', 'CUSTOMER_SET', 'GROUP_MACHINE', 'MLS_610', 'MLS_510', 'MALL_SCREEN', 'SCREEN_MODEL']
 };
 
 let cached = { key: '', data: null };

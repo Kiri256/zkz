@@ -3,8 +3,9 @@
 const fs = require('fs');
 const path = require('path');
 
+// 归一化机型名，f429 返回该值，缺省或其它值返回 h750。扩展宿主线程调用。
 function normalizeFlavor(flavor) {
-  return String(flavor || '').trim().toLowerCase() === 'h750' ? 'h750' : 'f429';
+  return String(flavor || '').trim().toLowerCase() === 'f429' ? 'f429' : 'h750';
 }
 
 // 状态栏上的机型文字。返回 zkz-keil F429 或 zkz-keil H750。扩展宿主调用。
@@ -12,9 +13,10 @@ function flavorBarText(flavor) {
   return 'zkz-keil ' + (normalizeFlavor(flavor) === 'h750' ? 'H750' : 'F429');
 }
 
+// 从设置读取函数组装机型参数，返回 flavor 和 target。扩展宿主线程调用。
 function layoutOptionsFromGet(get) {
   const read = typeof get === 'function' ? get : function (_key, fallback) { return fallback; };
-  const flavor = normalizeFlavor(read('flavor', 'f429'));
+  const flavor = normalizeFlavor(read('flavor', 'h750'));
   const target = read(
     flavor === 'h750' ? 'h750.target' : 'f429.target',
     flavor === 'h750' ? 'H750_N' : 'Flash'

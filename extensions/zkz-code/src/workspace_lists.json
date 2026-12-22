@@ -105,7 +105,9 @@
     "MALL_EXPAND_IO",
     "CUSTOMER_SET",
     "GROUP_MACHINE",
-    "MLS_BLOW_SUCTION",
-    "MLS_610"
+    "MLS_610",
+    "MLS_510",
+    "MALL_SCREEN",
+    "SCREEN_MODEL"
   ]
 }

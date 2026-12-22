@@ -11,15 +11,19 @@ const DEFAULTS = {
     local: false,
     glob: '*.c,*.h',
     paths: [
-      ".cursor",
-      ".vscode",
-      "AGENTS.md"
+      '.claude',
+      '.codex',
+      '.cursor',
+      '.vscode/settings.json',
+      'ai_dialog',
+      'AGENTS.md',
+      'CLAUDE.md'
     ]
   },
   keil: {
     uv4Path: 'D:/ruanjian/keil/UV4/UV4.exe',
     armccPath: '',
-    gdbPath: 'D:/ruanjian/arm-gnu-toolchain-15.2.rel1-mingw-w64-i686-arm-none-eabi/bin/arm-none-eabi-gdb.exe',
+    gdbPath: 'D:/ruanjian/arm-gnu-toolchain/bin/arm-none-eabi-gdb.exe',
     packRoot: 'D:/ruanjian/Keil/Packs/Keil',
     speedKHz: 6000,
     debugSpeedKHz: 4000,
@@ -28,7 +32,7 @@ const DEFAULTS = {
       enabled: false,
       memoryRanges: []
     },
-    patchGlobalJLinkDevices: true,
+    patchGlobalJLinkDevices: false,
     h750: {
       jlinkPath: 'C:/Program Files (x86)/SEGGER/JLink/JLink.exe',
       jlinkGdbServerPath: 'C:/Program Files (x86)/SEGGER/JLink/JLinkGDBServerCL.exe',
@@ -40,8 +44,8 @@ const DEFAULTS = {
       qspiSize: '0x00400000'
     },
     f429: {
-      jlinkPath: 'C:/Program Files (x86)/SEGGER/JLink_V502c/JLink.exe',
-      jlinkGdbServerPath: 'C:/Program Files (x86)/SEGGER/jLink_V502c/JLinkGDBServerCL.exe',
+      jlinkPath: 'C:/Program Files (x86)/SEGGER/JLink/JLink.exe',
+      jlinkGdbServerPath: 'C:/Program Files (x86)/SEGGER/JLink/JLinkGDBServerCL.exe',
       device: 'STM32F429BI',
       svdFile: 'D:/ruanjian/Keil/Packs/Keil/STM32F4xx_DFP/2.14.0/CMSIS/SVD/STM32F429x.svd',
       target: 'Flash'
@@ -52,6 +56,63 @@ const DEFAULTS = {
       enabled: false,
       minLines: 2
     }
+  },
+  lists: {
+    libraryDirNames: [
+      'Libraries',
+      'FreeRTOS',
+      'Modbus_zlg',
+      'FPU_DSP',
+      'RL-ARM',
+      'emWin',
+      'fatfs',
+      'USB'
+    ],
+    fffdSkipTop: [
+      'libraries',
+      'freertos',
+      'emwin',
+      'modbus_zlg',
+      'fpu_dsp',
+      'rl-arm',
+      'fpga_motion',
+      'project',
+      '.git',
+      'node_modules'
+    ],
+    fffdTextExtensions: [
+      '.c',
+      '.h',
+      '.cpp',
+      '.hpp',
+      '.cc',
+      '.hh',
+      '.cxx',
+      '.md',
+      '.json',
+      '.txt'
+    ],
+    scanTops: [
+      'core',
+      'application',
+      'driver',
+      'User',
+      'emWin'
+    ],
+    macroKeys: [
+      'MACHINE_VALUE',
+      'SCREEN_800_480',
+      'MALL_DOUBLE',
+      'MALL_MULTI',
+      'MALL_EXPAND_AXIS',
+      'MALL_EXPAND_IO',
+      'CUSTOMER_SET',
+      'GROUP_MACHINE',
+      'MLS_610',
+      'MLS_510',
+      'MALL_SCREEN',
+      'SCREEN_MODEL'
+    ]
   }
 };
 

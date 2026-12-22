@@ -71,7 +71,7 @@ function jlinkGdbServerPath(root, flavor) {
 function getJLinkFlashTool(root, flavor) {
   const kind = String(flavor || '').toLowerCase();
   const speedKHz = cfg.getNumber(root, 'speedKHz', 6000);
-  const patchGlobal = cfg.get(root, 'patchGlobalJLinkDevices', true) !== false;
+  const patchGlobal = cfg.get(root, 'patchGlobalJLinkDevices', false) === true;
   if (kind === 'h750') {
     const exe = jlinkExe(root, 'h750');
     const flm = firstExisting([cfg.get(root, 'h750.flmPath', '')]);
@@ -487,29 +487,7 @@ function flashFailed(code, text) {
   return /(Cannot connect|Failed to connect|Connecting to J-Link failed|Could not connect|ERROR:|Programming failed|Failed to open file|Unspecified error|No emulators|Cannot find flash|Failed to download)/i.test(text || '');
 }
 
-/** 烧录成功后再拉一次复位脚。速度与这次烧录相同。取消时抛出「已取消」，失败返回 true。扩展宿主线程调用。 */
-async function pinResetAfterFlash(workDir, device, log, exe, speedKHz, token) {
-  const exe698 = exe && existsFile(exe) ? path.resolve(exe) : '';
-  if (!exe698) {
-    if (log) log('Skip pin-reset: J-Link 6.98 JLink.exe not found');
-    return false;
-  }
-  const speed = String(speedKHz || 6000);
-  const scriptPath = path.join(workDir, 'pinreset.jlink');
-  fs.writeFileSync(scriptPath, [
-    'si 1', 'speed ' + speed, 'device ' + device, 'RSetType 2', 'rx 100', 'g', 'qc', ''
-  ].join('\r\n'), 'ascii');
-  if (log) log('');
-  if (log) log(' Pin reset (698): ' + exe698 + '  Speed: ' + speed + ' kHz');
-  const result = await runCaptured(exe698, [
-    '-NoGui', '1', '-ExitOnError', '1', '-AutoConnect', '1',
-    '-Device', device, '-If', 'SWD', '-Speed', speed,
-    '-CommanderScript', scriptPath
-  ], workDir, log, token);
-  return flashFailed(result.code, result.text);
-}
-
-/** 先检查 hex 和 H750 设备描述，通过后再断开 GDB Server 并烧录。扩展宿主线程调用。 */
+/** 先检查 hex 与设备描述，断开 GDB Server 后烧录并返回退出码和失败状态；扩展宿主线程调用。 */
 async function invokeJLinkHexFlash(opts) {
   const tool = opts.tool;
   const log = opts.log || (() => { });
@@ -532,8 +510,7 @@ async function invokeJLinkHexFlash(opts) {
   if (tool.noGui) lines.push('connect');
   lines.push('r', 'h', 'loadfile "' + hexFull + '"');
   if (tool.noGui) lines.push('RSetType 2', 'rx 100');
-  else lines.push('r');
-  lines.push('g', 'qc', '');
+  lines.push('r', 'exec SetSkipDebugDeInit = 1', 'g', 'sleep 200', 'qc', '');
   fs.writeFileSync(scriptPath, lines.join('\r\n'), 'ascii');
 
   const args = [];
@@ -557,14 +534,8 @@ async function invokeJLinkHexFlash(opts) {
   await stopJLinkGdbServer(log, tool.exe);
 
   const result = await runCaptured(tool.exe, args, cmdWork, log, opts.token, opts.progress);
-  let exitCode = result.code;
-  let failed = flashFailed(result.code, result.text);
-  if (!failed && tool.noGui) {
-    if (await pinResetAfterFlash(cmdWork, tool.device, log, tool.exe, tool.speedKHz, opts.token)) {
-      failed = true;
-      if (!exitCode) exitCode = 1;
-    }
-  }
+  const exitCode = result.code;
+  const failed = flashFailed(result.code, result.text);
   if (opts.logFile) {
     try { fs.writeFileSync(opts.logFile, result.text, 'utf8'); } catch (_) { /* ignore */ }
   }
