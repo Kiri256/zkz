@@ -3,7 +3,8 @@
 const fs = require('fs');
 const path = require('path');
 const loadShared = require('./load_shared');
-const { stateFile, loadRootMap, saveRootMap, writeJsonAtomic } = require('./agent_store');
+const { stateFile, loadRootMap, saveRootMap } = require('./agent_store');
+const mcpMetrics = loadShared('mcp_metrics');
 
 const CACHE_FILES = [
   { name: 'impact-cache.json', label: 'impact-cache', keep: 8 },
@@ -11,39 +12,12 @@ const CACHE_FILES = [
   { name: 'check-cpp-baseline.json', label: 'check-cpp-baseline', keep: 64 },
   { name: 'clangd-unit-cache.json', label: 'clangd-unit-cache', keep: 256 }
 ];
-const METRICS_FILE = 'mcp-metrics.json';
-
 /** 返回文件大小和修改时间，缺失时返回零值。扩展宿主和测试线程调用。 */
 function fileStat(file) {
   try {
     const st = fs.statSync(file);
     return { bytes: st.size, updatedAt: st.mtime.toISOString() };
   } catch (_) { return { bytes: 0, updatedAt: null }; }
-}
-
-/** 读取 MCP 调用指标，缺失或损坏时返回空对象。扩展宿主和测试线程调用。 */
-function readMetrics(root) {
-  try {
-    const value = JSON.parse(fs.readFileSync(stateFile(root, METRICS_FILE), 'utf8'));
-    return value && value.version === 1 && value.tools ? value : { version: 1, tools: {} };
-  } catch (_) { return { version: 1, tools: {} }; }
-}
-
-/** 记录一次 MCP 调用耗时、响应大小和缓存命中。扩展宿主和测试线程调用。 */
-function recordMetric(root, tool, info) {
-  if (!root || !tool) return;
-  const metrics = readMetrics(root);
-  const item = metrics.tools[tool] || { calls: 0, totalMs: 0, maxMs: 0, totalBytes: 0, cacheHits: 0 };
-  item.calls += 1;
-  item.totalMs += Number(info && info.ms) || 0;
-  item.maxMs = Math.max(item.maxMs, Number(info && info.ms) || 0);
-  item.totalBytes += Number(info && info.bytes) || 0;
-  if (info && info.cached) item.cacheHits += 1;
-  item.lastMs = Number(info && info.ms) || 0;
-  item.lastBytes = Number(info && info.bytes) || 0;
-  item.lastAt = new Date().toISOString();
-  metrics.tools[tool] = item;
-  try { writeJsonAtomic(stateFile(root, METRICS_FILE), metrics); } catch (_) { /* 指标写失败不影响工具 */ }
 }
 
 /** 返回各缓存、后台任务和 MCP 指标的状态。扩展宿主和测试线程调用。 */
@@ -78,21 +52,29 @@ function cacheStatus(root) {
     }
   } catch (_) { /* 没有完整结果目录 */ }
   totalBytes += jobBytes + jobResultBytes;
-  const metrics = readMetrics(root);
+  const metrics = mcpMetrics.read(root);
   const tools = {};
+  const extensions = {};
   for (const name of Object.keys(metrics.tools)) {
     const item = metrics.tools[name];
     tools[name] = Object.assign({}, item, {
       averageMs: item.calls ? Math.round(item.totalMs / item.calls) : 0,
       averageBytes: item.calls ? Math.round(item.totalBytes / item.calls) : 0,
-      hitRate: item.calls ? Number((item.cacheHits / item.calls).toFixed(3)) : 0
+      hitRate: item.calls ? Number((item.cacheHits / item.calls).toFixed(3)) : 0,
+      successRate: item.calls ? Number((item.ok / item.calls).toFixed(3)) : 0
     });
+    const extension = item.extension || 'unknown';
+    const group = extensions[extension] || { tools: 0, calls: 0, errors: 0 };
+    group.tools += 1;
+    group.calls += item.calls;
+    group.errors += item.errors;
+    extensions[extension] = group;
   }
   return {
     schema: 1, readOnly: true, root: path.resolve(root), totalBytes: totalBytes,
     caches: caches,
     jobs: { files: jobFiles, bytes: jobBytes, resultFiles: jobResultFiles, resultBytes: jobResultBytes },
-    metrics: { file: stateFile(root, METRICS_FILE), tools: tools }
+    metrics: { file: mcpMetrics.file(root), tools: tools, extensions: extensions }
   };
 }
 
@@ -119,4 +101,4 @@ function pruneCaches(root, args) {
   return result;
 }
 
-module.exports = { cacheStatus, pruneCaches, recordMetric, readMetrics };
+module.exports = { cacheStatus, pruneCaches };

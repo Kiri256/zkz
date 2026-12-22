@@ -3,7 +3,7 @@
 const fs = require('fs');
 const path = require('path');
 const { resolveTargetConfiguration } = require('./compile_commands');
-const { buildScenario, fileKey } = require('./branch_matrix');
+const { buildScenario, fileKey } = require('./scenario_context');
 const { analyzePreprocessor } = require('./preprocessor');
 const { collectProjectFiles } = require('./macro_condition_scan');
 const { bufferToText } = require('./encoding');

@@ -3520,63 +3520,6 @@ test('preflight combines git changes, native safety, code context and build need
   }
 });
 
-test('change planning classifies files and detects changed yt_version macros', () => {
-  const fs = require('fs');
-  const os = require('os');
-  const path = require('path');
-  const { spawnSync } = require('child_process');
-  const audit = require('../src/agent_audit');
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'zkz-change-plan-'));
-  const git = (args) => spawnSync('git', args, { cwd: root, windowsHide: true, encoding: 'utf8' });
-  try {
-    git(['init']);
-    git(['config', 'user.email', 'test@example.com']);
-    git(['config', 'user.name', 'Test']);
-    fs.mkdirSync(path.join(root, 'core', 'core_common'), { recursive: true });
-    const version = path.join(root, 'core', 'core_common', 'yt_version.h');
-    fs.writeFileSync(version, '#define FEATURE_A 0\n#define FEATURE_B 1\n', 'utf8');
-    git(['add', '.']);
-    git(['commit', '-m', 'base']);
-    fs.writeFileSync(version, '#define FEATURE_A 2\n#define FEATURE_B 1\n#define FEATURE_C 3\n', 'utf8');
-    const groups = audit.classifyChangedFiles([
-      { status: ' M', path: 'core/core_common/yt_version.h' },
-      { status: ' M', path: 'application/main.c' },
-      { status: ' M', path: 'core/core_common/yt_struct.h' },
-      { status: ' M', path: 'Project/MDK-ARM(uV4)/b_01.uvproj' }
-    ]);
-    assert.deepStrictEqual(groups.ytVersion.map((item) => item.path), ['core/core_common/yt_version.h']);
-    assert.deepStrictEqual(groups.sources.map((item) => item.path), ['application/main.c']);
-    assert.deepStrictEqual(groups.headers.map((item) => item.path), ['core/core_common/yt_struct.h']);
-    assert.deepStrictEqual(groups.other.map((item) => item.path), ['Project/MDK-ARM(uV4)/b_01.uvproj']);
-    assert.deepStrictEqual(audit.changedMacroDefines(root, 'core/core_common/yt_version.h'), [
-      { macro: 'FEATURE_A', oldValue: '0', newValue: '2' },
-      { macro: 'FEATURE_C', oldValue: null, newValue: '3' }
-    ]);
-  } finally {
-    fs.rmSync(root, { recursive: true, force: true });
-  }
-});
-
-test('diagnostic merge deduplicates sources and keeps highest severity', () => {
-  const audit = require('../src/agent_audit');
-  const root = 'C:/repo';
-  const merged = audit.mergeDiagnostics(root, [
-    { source: 'clangd', diagnostics: [
-      { file: 'C:/repo/app/main.c', line: 10, column: 2, severity: 'warning', code: 'W1', message: 'same\nnote' }
-    ] },
-    { source: 'keil-build', diagnostics: [
-      { file: 'app/main.c', line: 10, column: 0, severity: 'error', code: 'W1', message: 'same' },
-      { file: 'app/main.c', line: 20, column: 0, severity: 'warning', code: 'W2', message: 'other' }
-    ] }
-  ]);
-  assert.strictEqual(merged.diagnostics.length, 2);
-  assert.strictEqual(merged.duplicatesRemoved, 1);
-  const first = merged.diagnostics.find((item) => item.line === 10);
-  assert.strictEqual(first.severity, 'error');
-  assert.deepStrictEqual(first.sources, ['clangd', 'keil-build']);
-  assert.deepStrictEqual(merged.summary, { errors: 1, warnings: 1, information: 0, hints: 0, unknown: 0 });
-});
-
 test('local recovery restores snapshot files and leaves orphan copies visible', () => {
   const fs = require('fs');
   const os = require('os');

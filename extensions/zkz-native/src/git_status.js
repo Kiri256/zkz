@@ -50,16 +50,6 @@ function parsePorcelainZ(out) {
   return set;
 }
 
-function parseNameOnlyZ(out) {
-  const names = [];
-  const parts = String(out || '').split('\0');
-  for (let i = 0; i < parts.length; i++) {
-    const rel = slashRel(parts[i]);
-    if (rel) names.push(rel);
-  }
-  return names;
-}
-
 function unquoteGitPath(token) {
   if (!token || token.charAt(0) !== '"') return token;
   const bytes = [];
@@ -192,4 +182,4 @@ function encodingMismatchFrom(porcelain, unstagedNames, stagedNames, skip, repoR
   return out;
 }
 
-module.exports = { parseNameStatusZ, parsePorcelainZ, parseNameOnlyZ, parseDiffPaths, pathBatches, encodingMismatchFrom };
+module.exports = { parseNameStatusZ, parsePorcelainZ, parseDiffPaths, pathBatches, encodingMismatchFrom };

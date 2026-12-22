@@ -62,15 +62,8 @@ function matchesPrefix(rel, prefixes) {
   return false;
 }
 
-/** 把本地配置名单写回 settings.jsonc 的 native.paths。空名单写成内置默认。扩展宿主调用。 */
-function saveConfigPaths(repoRoot, obj) {
-  const paths = listsFromRaw(obj);
-  settings.set(repoRoot, 'native', 'paths', paths.length ? paths : DEFAULT_PATHS.paths.slice());
-}
-
 module.exports = {
   DEFAULT_PATHS,
   loadConfigPaths,
-  saveConfigPaths,
   matchesPrefix
 };

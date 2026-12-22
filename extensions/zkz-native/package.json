@@ -1,8 +1,8 @@
 {
   "name": "zkz-native",
   "displayName": "zkz Native",
-  "description": "Open the true-source tree as UTF-8 via git clean/smudge. Keeps repo blobs in original GBK/ASCII/UTF-8.",
-  "version": "0.2.5",
+  "description": "让真源工作区保持 UTF-8，仓库对象保留原编码，并管理本地配置与 Keil 编烧树。",
+  "version": "0.2.8",
   "publisher": "zkz",
   "engines": {
     "vscode": "^1.80.0"

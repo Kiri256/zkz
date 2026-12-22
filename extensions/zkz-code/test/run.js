@@ -1142,6 +1142,7 @@ test('cache administration reports metrics and prunes old entries', () => {
   const path = require('path');
   const { saveRootMap } = require('../src/agent_store');
   const admin = require('../src/cache_admin');
+  const mcpMetrics = require('../../shared/mcp_metrics');
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'zkz-cache-admin-'));
   try {
     const impact = new Map();
@@ -1149,13 +1150,17 @@ test('cache administration reports metrics and prunes old entries', () => {
     saveRootMap(root, 'impact-cache.json', impact);
     const units = new Map([['u1', {}], ['u2', {}], ['u3', {}]]);
     saveRootMap(root, 'clangd-unit-cache.json', units);
-    admin.recordMetric(root, 'zkz_check_impact', { ms: 1000, bytes: 4000, cached: true });
-    admin.recordMetric(root, 'zkz_check_impact', { ms: 500, bytes: 2000, cached: false });
+    mcpMetrics.record(root, { extension: 'zkz-code', tool: 'zkz_check_impact', ms: 1000, bytes: 4000, cached: true });
+    mcpMetrics.record(root, { extension: 'zkz-code', tool: 'zkz_check_impact', ms: 500, bytes: 2000, cached: false, ok: false, error: 'failed' });
     const status = admin.cacheStatus(root);
     const impactStatus = status.caches.find((item) => item.name === 'impact-cache');
     assert.strictEqual(impactStatus.entries, 10);
     assert.strictEqual(status.metrics.tools.zkz_check_impact.calls, 2);
     assert.strictEqual(status.metrics.tools.zkz_check_impact.hitRate, 0.5);
+    assert.strictEqual(status.metrics.tools.zkz_check_impact.errors, 1);
+    assert.strictEqual(status.metrics.tools.zkz_check_impact.successRate, 0.5);
+    assert.strictEqual(status.metrics.tools.zkz_check_impact.lastError, 'failed');
+    assert.strictEqual(status.metrics.extensions['zkz-code'].calls, 2);
     const pruned = admin.pruneCaches(root, { keep: 2, keepUnits: 2 });
     assert.strictEqual(pruned.caches.find((item) => item.name === 'impact-cache').removed, 8);
     assert.strictEqual(pruned.caches.find((item) => item.name === 'clangd-unit-cache').removed, 1);
@@ -1324,6 +1329,35 @@ test('clangd check accepts only diagnostics for the forced current version', asy
   assert.strictEqual(result.state, 'clean');
   assert.strictEqual(result.confirmed, true);
   assert.strictEqual(result.summary.errors, 0);
+});
+
+test('standalone clangd timeout returns a confirmed false timeout result', async () => {
+  const EventEmitter = require('events');
+  const { PassThrough } = require('stream');
+  const path = require('path');
+  const { runClangdCheck } = require('../src/clangd_check');
+  let killed = false;
+  const fakeSpawn = () => {
+    const child = new EventEmitter();
+    child.stdin = new PassThrough(); child.stdout = new PassThrough(); child.stderr = new PassThrough();
+    child.killed = false; child.kill = () => { child.killed = true; killed = true; };
+    child.stdin.on('data', (chunk) => {
+      const raw = Buffer.from(chunk).toString('utf8');
+      const message = JSON.parse(raw.slice(raw.indexOf('\r\n\r\n') + 4));
+      if (message.method !== 'initialize') return;
+      const body = Buffer.from(JSON.stringify({ jsonrpc: '2.0', id: message.id, result: {} }), 'utf8');
+      child.stdout.write(Buffer.concat([Buffer.from('Content-Length: ' + body.length + '\r\n\r\n'), body]));
+    });
+    return child;
+  };
+  const result = await runClangdCheck({
+    root: path.resolve('.'), file: path.resolve('timeout.c'), text: 'int value;\n',
+    command: 'fake-clangd', spawnImpl: fakeSpawn, timeoutMs: 1000
+  });
+  assert.strictEqual(result.state, 'timeout');
+  assert.strictEqual(result.confirmed, false);
+  assert.strictEqual(result.message, 'clangd 未在 1000ms 内返回当前版本诊断');
+  assert.strictEqual(killed, true);
 });
 
 test('reusable clangd session keeps one process across current-version checks', async () => {
@@ -1526,6 +1560,51 @@ test('branch matrix rewrites only the first yt_version definition', () => {
   assert.ok(result.text.endsWith('#define MODE 1\n#endif\n'));
 });
 
+test('unified code actions reject unknown values', async () => {
+  const { codeContextTool, checkImpactTool, configAnalysisTool } = require('../src/agent_tools');
+  assert.throws(() => codeContextTool({ action: 'unknown' }), /action 必须是/);
+  assert.throws(() => configAnalysisTool({ action: 'unknown' }), /action 必须是/);
+  await assert.rejects(() => checkImpactTool({ action: 'unknown' }), /action 必须是/);
+});
+
+test('macro impact rewrites repeated yt_version definitions before scanning', () => {
+  installVscodeStub();
+  const fs = require('fs');
+  const os = require('os');
+  const path = require('path');
+  const Module = require('module');
+  const vscode = Module._load.__zkzVscode;
+  const { macroImpactTool } = require('../src/agent_tools');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'zkz-macro-impact-'));
+  const oldFolders = vscode.workspace.workspaceFolders;
+  try {
+    fs.mkdirSync(path.join(dir, 'Project', 'MDK-ARM(uV4)'), { recursive: true });
+    fs.mkdirSync(path.join(dir, 'User', 'common'), { recursive: true });
+    fs.mkdirSync(path.join(dir, 'app'), { recursive: true });
+    fs.mkdirSync(path.join(dir, '.zkz'), { recursive: true });
+    fs.writeFileSync(path.join(dir, '.zkz', 'settings.jsonc'),
+      '{"flavor":"f429","lists":{"scanTops":["app"]}}\n', 'utf8');
+    fs.writeFileSync(path.join(dir, 'Project', 'MDK-ARM(uV4)', 'b_01.uvproj'),
+      '<Project><Targets><Target><TargetName>Flash</TargetName>' +
+      '<TargetOption><Cads><VariousControls><MiscControls></MiscControls>' +
+      '<Define></Define><Undefine></Undefine><IncludePath></IncludePath>' +
+      '</VariousControls></Cads></TargetOption><Groups><Group><Files><File>' +
+      '<FileName>main.c</FileName><FileType>1</FileType><FilePath>../../app/main.c</FilePath>' +
+      '</File></Files></Group></Groups></Target></Targets></Project>', 'utf8');
+    fs.writeFileSync(path.join(dir, 'User', 'common', 'yt_version.h'),
+      '#define MODE 0\n#if MODE\n#undef MODE\n#define MODE 1\n#endif\n', 'utf8');
+    fs.writeFileSync(path.join(dir, 'app', 'main.c'),
+      '#if MODE == 2\nint two;\n#elif MODE == 1\nint one;\n#endif\n', 'utf8');
+    vscode.workspace.workspaceFolders = [{ uri: { fsPath: dir } }];
+    const result = macroImpactTool({ macro: 'MODE', value: '2' });
+    assert.deepStrictEqual(result.changedFiles, ['app/main.c']);
+    assert.strictEqual(result.changedBranches.length > 0, true);
+  } finally {
+    vscode.workspace.workspaceFolders = oldFolders;
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test('ARMCC plan keeps version-header overrides in memory and maps target compiler controls', () => {
   const fs = require('fs');
   const os = require('os');
@@ -1603,7 +1682,12 @@ test('branch matrix compares changed lines across virtual scenarios and target m
   const fs = require('fs');
   const os = require('os');
   const path = require('path');
+  const Module = require('module');
+  installVscodeStub();
+  const vscode = Module._load.__zkzVscode;
+  const oldFolders = vscode.workspace.workspaceFolders;
   const { buildBranchMatrix } = require('../src/branch_matrix');
+  const { codeContextTool, configAnalysisTool } = require('../src/agent_tools');
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'zkz-branch-matrix-'));
   const xml = '<Project><Targets><Target><TargetName>Flash</TargetName>' +
     '<TargetOption><Cads><VariousControls><MiscControls></MiscControls>' +
@@ -1625,6 +1709,7 @@ test('branch matrix compares changed lines across virtual scenarios and target m
     const other = path.join(dir, 'app', 'other.c');
     fs.writeFileSync(main, '#if FEATURE\nint on;\n#else\nint off;\n#endif\n', 'utf8');
     fs.writeFileSync(other, '#if FEATURE\nint other_on;\n#else\nint other_off;\n#endif\n', 'utf8');
+    vscode.workspace.workspaceFolders = [{ uri: { fsPath: dir } }];
     const result = buildBranchMatrix(dir, [
       { file: main, lines: [2, 4] },
       { file: other, lines: [2] }
@@ -1654,7 +1739,18 @@ test('branch matrix compares changed lines across virtual scenarios and target m
     assert.strictEqual(otherView.summary.message, '文件未加入任何所选场景的 Target');
     assert.strictEqual(result.summary.partiallyActive, 2);
     assert.strictEqual(result.summary.notInAnyTarget, 1);
+    const configurations = codeContextTool({ action: 'configurations' });
+    assert.strictEqual(configurations.configurations[0].flavor, 'f429');
+    const unified = configAnalysisTool({
+      action: 'branch-matrix',
+      changes: [{ file: main, lines: [2, 4] }],
+      scenarios: [{ name: 'current' }, { name: 'mode-one', overrides: { MODE: '1' } }],
+      maxFiles: 10,
+      maxLines: 20
+    });
+    assert.strictEqual(unified.files[0].ranges[0].effectiveStates['mode-one'], 'active');
   } finally {
+    vscode.workspace.workspaceFolders = oldFolders;
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
@@ -1888,6 +1984,12 @@ test('result compactor stores oversized results and returns a compact envelope',
     assert.strictEqual(envelope.files[0].branches.length, 3);
     assert.strictEqual(envelope.filesOmitted, 12);
     assert.ok(envelope.report.sections.some((item) => item.name === 'files' && item.count === 20));
+    const unified = maybeCompressResult(root, 'zkz_config_analysis', value, {
+      action: 'feature-atlas', saveReport: true
+    });
+    const unifiedEnvelope = JSON.parse(unified.text);
+    assert.strictEqual(unifiedEnvelope.files.length, 8);
+    assert.strictEqual(unifiedEnvelope.report.tool, 'zkz_config_analysis');
     const page = reportStore.readReportSlice(root, {
       reportId: envelope.report.id, section: 'files', offset: 10, limit: 3
     });

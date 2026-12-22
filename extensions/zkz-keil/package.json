@@ -1,8 +1,8 @@
 {
   "name": "zkz-keil",
   "displayName": "zkz Keil",
-  "description": "Keil UV4 build, J-Link flash, Cortex-Debug prepare, control, and MCP inspection. True-source + zkz-native builds the keil-native tree.",
-  "version": "0.2.15",
+  "description": "执行 Keil 编译与烧录，准备 Cortex-Debug，并提供构建和调试 MCP 工具。",
+  "version": "0.2.19",
   "publisher": "zkz",
   "icon": "media/zkz-keil.png",
   "engines": {
@@ -52,36 +52,8 @@
         "command": "zkz-keil.switchFlavor",
         "title": "zkz: 切换机型",
         "enablement": "zkzKeil.paired"
-      },
-      {
-        "command": "zkz-keil.jlinkGdbServerPath",
-        "title": "zkz: J-Link GDB Server Path"
-      },
-      {
-        "command": "zkz-keil.debugSpeed",
-        "title": "zkz: Debug Speed"
-      },
-      {
-        "command": "zkz-keil.gdbPath",
-        "title": "zkz: GDB Path"
       }
     ],
-    "menus": {
-      "commandPalette": [
-        {
-          "command": "zkz-keil.jlinkGdbServerPath",
-          "when": "false"
-        },
-        {
-          "command": "zkz-keil.gdbPath",
-          "when": "false"
-        },
-        {
-          "command": "zkz-keil.debugSpeed",
-          "when": "false"
-        }
-      ]
-    },
     "problemMatchers": [
       {
         "name": "zkz-keil",

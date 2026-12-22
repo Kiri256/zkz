@@ -129,10 +129,10 @@ async function main() {
   results.push(await exercise('zkz-native', 'zkz_native_status', {},
     [{ name: 'zkz_native_status', description: 'native 状态', inputSchema: { type: 'object', properties: {} } }],
     async () => JSON.stringify(await native.nativeStatus(root))));
-  results.push(await exercise('zkz-code', 'zkz_macro_impact',
-    { macro: 'MALL_DOUBLE', value: '1', modules: ['core_motion'], maxBranches: 10 },
-    [{ name: 'zkz_macro_impact', description: '宏影响', inputSchema: { type: 'object' } }],
-    async (name, args) => JSON.stringify(codeTools.macroImpactTool(args || {}))));
+  results.push(await exercise('zkz-code', 'zkz_config_analysis',
+    { action: 'macro-impact', macro: 'MALL_DOUBLE', value: '1', modules: ['core_motion'], maxBranches: 10 },
+    [{ name: 'zkz_config_analysis', description: '配置分析', inputSchema: { type: 'object' } }],
+    async (name, args) => JSON.stringify(codeTools.configAnalysisTool(args || {}))));
   results.push(await exercise('zkz-code', 'zkz_symbol_context',
     { file: 'core/core_motion/yt_motioncommon.c', line: 513, column: 5, actions: ['definition', 'references'] },
     [{ name: 'zkz_symbol_context', description: '符号导航', inputSchema: { type: 'object' } }],

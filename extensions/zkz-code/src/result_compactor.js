@@ -5,6 +5,19 @@ const { saveReport, reportSections } = require('./report_store');
 const DEFAULT_THRESHOLD = 50000;
 const DEFAULT_MAX_ITEMS = 10;
 const SKIP_OR_RESPONSE_TOOLS = new Set(['zkz_report_get', 'zkz_context_brief', 'zkz_cache_status']);
+const CONFIG_ANALYSIS_KINDS = Object.freeze({
+  'macro-impact': 'zkz_macro_impact',
+  'branch-matrix': 'zkz_branch_matrix',
+  'feature-atlas': 'zkz_feature_atlas',
+  'sandbox': 'zkz_config_sandbox',
+  'rtos-state-map': 'zkz_rtos_state_map'
+});
+
+/** 把统一配置分析入口映射成对应的紧凑结果类型。 */
+function resultKind(tool, args) {
+  if (tool !== 'zkz_config_analysis') return tool;
+  return CONFIG_ANALYSIS_KINDS[String(args && args.action || '')] || tool;
+}
 
 /** 把数组限制到指定长度，返回原数组、空数组或提前截取的副本。 */
 function take(value, limit) {
@@ -156,12 +169,13 @@ function compactRtosStateMap(value, maxItems) {
 /** 按工具类型生成紧凑预览，未知工具使用通用截短规则。 */
 function compactResult(tool, value, options) {
   const maxItems = Math.max(1, Number(options && options.maxItems) || DEFAULT_MAX_ITEMS);
-  if (tool === 'zkz_branch_matrix' || tool === 'zkz_macro_impact') {
+  const kind = resultKind(tool, options && options.arguments);
+  if (kind === 'zkz_branch_matrix' || kind === 'zkz_macro_impact') {
     return compactGeneric(compactBranchMatrix(value, maxItems), maxItems);
   }
-  if (tool === 'zkz_feature_atlas') return compactFeatureAtlas(value, maxItems);
-  if (tool === 'zkz_config_sandbox') return compactConfigSandbox(value, maxItems);
-  if (tool === 'zkz_rtos_state_map') return compactRtosStateMap(value, maxItems);
+  if (kind === 'zkz_feature_atlas') return compactFeatureAtlas(value, maxItems);
+  if (kind === 'zkz_config_sandbox') return compactConfigSandbox(value, maxItems);
+  if (kind === 'zkz_rtos_state_map') return compactRtosStateMap(value, maxItems);
   return compactGeneric(value, maxItems);
 }
 
@@ -178,7 +192,7 @@ function maybeCompressResult(root, tool, value, args, options) {
     return { compressed: false, text: rawText, rawBytes: Buffer.byteLength(rawText || '', 'utf8') };
   }
   const meta = saveReport(root, tool, value, { keep: opts.keep || 20 });
-  const preview = compactResult(tool, value, opts);
+  const preview = compactResult(tool, value, Object.assign({}, opts, { arguments: args }));
   const envelope = Object.assign({
     schema: 1,
     compressed: true,

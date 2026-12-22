@@ -70,20 +70,15 @@ function activate(context) {
     tools: [
       {
         name: 'zkz_code_context',
-        description: '只读查询当前工程的分支、机型、Keil 目标和 compile_commands 状态。默认摘要自动包含 lists.macroKeys 常用宏；macroNames 可覆盖选择，detail=full 返回完整宏表。不改文件。',
+        description: '只读查询当前工程上下文或全部配置。action=context 返回分支、机型、Target、编译数据库和宏摘要；action=configurations 列出 F429、H750 的工程与 Target。默认摘要包含 lists.macroKeys 常用宏，detail=full 返回完整内容。不改文件。',
         inputSchema: {
           type: 'object',
           properties: {
+            action: { type: 'string', enum: ['context', 'configurations'], description: '默认 context；configurations 列出工程全部配置和 Target' },
             detail: { type: 'string', enum: ['summary', 'full'], description: '默认 summary；full 返回原有完整结果' },
             macroNames: { type: 'array', items: { type: 'string' }, description: '只返回这些宏的值和来源' }
           }
         },
-        annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true }
-      },
-      {
-        name: 'zkz_list_configurations',
-        description: '只读列出 F429、H750 的工程、全部 Keil Target、源文件数、原始宏和未转换的编译选项。不切换机型，不改文件。',
-        inputSchema: { type: 'object', properties: {} },
         annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true }
       },
       {
@@ -164,10 +159,11 @@ function activate(context) {
       },
       {
         name: 'zkz_check_impact',
-        description: '只读查找头文件可能影响的翻译单元并批量校验。默认返回摘要、诊断增量、受影响单元和精确后续调用参数；detail=full 返回完整诊断。checkDiagnostics=false 只发现不启动 clangd。可指定其他机型或 Target，不切配置、不写工作区。',
+        description: '只读检查代码影响。action=file 查找文件或头文件影响的翻译单元并批量校验；action=symbols 根据 Git 改动行定位函数并查询引用、调用者和受影响文件。默认 file，不切配置、不写工作区。',
         inputSchema: {
           type: 'object',
           properties: {
+            action: { type: 'string', enum: ['file', 'symbols'], description: '默认 file；symbols 分析 Git 改动函数的影响' },
             file: { type: 'string', description: '源文件或头文件' },
             flavor: { type: 'string', enum: ['F429', 'H750'] },
             target: { type: 'string' },
@@ -179,9 +175,11 @@ function activate(context) {
             includeWarnings: { type: 'boolean', description: '摘要默认只带错误单元；true 时也把警告单元和警告诊断放进摘要' },
             modules: { type: 'array', items: { type: 'string' }, description: '只分析和分层选择这些模块或目录，如 core_motion、core/core_process、driver' },
             background: { type: 'boolean', description: 'true 时立即返回 jobId，用 zkz_job action=status 查询进度和结果' },
+            maxFiles: { type: 'integer', minimum: 1, maximum: 20, description: 'action=symbols 时最多分析多少个改动文件' },
+            maxFunctions: { type: 'integer', minimum: 1, maximum: 32, description: 'action=symbols 时最多查询多少个函数' },
             saveReport: { type: 'boolean', description: 'true 时强制保存完整报告并返回压缩摘要；超过阈值时也会自动落盘' }
           },
-          required: ['file']
+          description: 'action=file 时 file 必填；action=symbols 时 file 不需要。'
         },
         annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true }
       },
@@ -253,41 +251,18 @@ function activate(context) {
         annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true }
       },
       {
-        name: 'zkz_symbol_impact',
-        description: '根据 Git 改动行定位当前函数，用 clangd 查询引用、调用者和受影响文件。只读。',
-        inputSchema: { type: 'object', properties: {
-          maxFiles: { type: 'integer', minimum: 1, maximum: 20 },
-          maxFunctions: { type: 'integer', minimum: 1, maximum: 32 },
-          flavor: { type: 'string', enum: ['F429', 'H750'] },
-          target: { type: 'string' },
-          timeoutMs: { type: 'integer', minimum: 1000, maximum: 60000 }
-        } },
-        annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true }
-      },
-      {
-        name: 'zkz_macro_impact',
-        description: '只读模拟修改一个 yt_version 宏，返回条件编译分支状态发生变化的文件、行和条件。可指定机型、Target 或模块。',
+        name: 'zkz_config_analysis',
+        description: '只读配置分析统一入口。action=macro-impact 模拟版本宏变化；action=branch-matrix 计算改动行覆盖；action=feature-atlas 生成功能地图；action=sandbox 比较两套配置；action=rtos-state-map 分析任务、中断和共享状态风险。',
         inputSchema: {
           type: 'object',
           properties: {
-            macro: { type: 'string' },
-            value: { type: 'string' },
+            action: { type: 'string', enum: ['macro-impact', 'branch-matrix', 'feature-atlas', 'sandbox', 'rtos-state-map'] },
+            macro: { type: 'string', description: 'macro-impact 必填' },
+            value: { type: 'string', description: 'macro-impact 必填的新宏值' },
             flavor: { type: 'string', enum: ['F429', 'H750'] },
             target: { type: 'string' },
             modules: { type: 'array', items: { type: 'string' } },
             maxBranches: { type: 'integer', minimum: 1, maximum: 1000 },
-            saveReport: { type: 'boolean', description: 'true 时强制保存完整报告并返回压缩摘要；超过阈值时也会自动落盘' }
-          },
-          required: ['macro', 'value']
-        },
-        annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true }
-      },
-      {
-        name: 'zkz_branch_matrix',
-        description: '只读计算改动行在一组虚拟机型或 Target 配置下的条件编译覆盖矩阵。默认按相同状态合并连续行并给出文件级结论；场景可用显式参数或 .zkz/settings.jsonc 的 code.branchMatrix.scenarios，覆盖只作用于 yt_version.h 的首个定义。',
-        inputSchema: {
-          type: 'object',
-          properties: {
             scenarios: {
               type: 'array',
               maxItems: 12,
@@ -305,19 +280,13 @@ function activate(context) {
                   }
                 }
               },
-              description: '省略时读取 code.branchMatrix.scenarios 预设；没有预设时分析当前配置'
+              description: 'branch-matrix、feature-atlas 可选；省略时读取 code.branchMatrix.scenarios 预设'
             },
-            includeCurrent: {
-              type: 'boolean',
-              description: 'true 时在所选场景前补入当前配置场景'
-            },
-            files: {
-              type: 'array', items: { type: 'string' },
-              description: '只保留这些相对或绝对路径中的 Git 改动文件；仍有改动行时以 Git diff 为准'
-            },
+            includeCurrent: { type: 'boolean', description: '在场景前补入当前配置' },
+            files: { type: 'array', items: { type: 'string' }, description: 'branch-matrix 只保留这些改动文件' },
             changes: {
               type: 'array',
-              description: '显式指定文件和行范围；省略时读取 Git 改动行',
+              description: 'branch-matrix 显式指定文件和行范围；省略时读取 Git 改动行',
               items: {
                 type: 'object',
                 required: ['file'],
@@ -338,72 +307,10 @@ function activate(context) {
                 }
               }
             },
-            maxFiles: { type: 'integer', minimum: 1, maximum: 100 },
-            maxLines: { type: 'integer', minimum: 1, maximum: 2000 },
-            detail: { type: 'string', enum: ['summary', 'full'] },
-            saveReport: { type: 'boolean', description: 'true 时强制保存完整报告并返回压缩摘要；超过阈值时也会自动落盘' }
-          }
-        },
-        annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true }
-      },
-      {
-        name: 'zkz_rtos_state_map',
-        description: '只读扫描 FreeRTOS 任务、中断入口、共享状态访问和保护区间。区分外设 ISR 与系统异常，支持 code.rtosStateMap.callbackOwners 回调归属和 ignoreStates 忽略规则，并将中断累计、任务清零的计时器模式降为低等级提示。',
-        inputSchema: {
-          type: 'object',
-          properties: {
-            modules: { type: 'array', items: { type: 'string' } },
-            query: { type: 'string', description: '按变量名、函数名或文件路径过滤状态' },
-            detail: { type: 'string', enum: ['summary', 'full'] },
-            maxStates: { type: 'integer', minimum: 1, maximum: 200 },
-            maxAccesses: { type: 'integer', minimum: 1, maximum: 200 },
-            saveReport: { type: 'boolean', description: 'true 时强制保存完整报告并返回压缩摘要；超过阈值时也会自动落盘' }
-          }
-        },
-        annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true }
-      },
-      {
-        name: 'zkz_feature_atlas',
-        description: '只读扫描整个工程生成配置功能地图：每个文件进入哪些配置的 Target、条件分支在哪些配置生效、只在单一配置存在的独占功能，以及各配置实际创建的任务。场景来源与 zkz_branch_matrix 相同。',
-        inputSchema: {
-          type: 'object',
-          properties: {
-            scenarios: {
-              type: 'array',
-              maxItems: 12,
-              items: {
-                type: 'object',
-                properties: {
-                  name: { type: 'string' },
-                  flavor: { type: 'string', enum: ['F429', 'H750'] },
-                  target: { type: 'string' },
-                  overrides: {
-                    type: 'object',
-                    additionalProperties: {
-                      oneOf: [{ type: 'string' }, { type: 'number' }, { type: 'boolean' }]
-                    }
-                  }
-                }
-              },
-              description: '省略时读取 code.branchMatrix.scenarios 预设；没有预设时只分析当前配置'
-            },
-            includeCurrent: { type: 'boolean', description: 'true 时补入当前配置场景' },
-            modules: { type: 'array', items: { type: 'string' } },
-            query: { type: 'string', description: '按文件、条件表达式、任务名或场景名过滤' },
-            detail: { type: 'string', enum: ['summary', 'full'], description: 'summary 只返回有差异的分支；full 返回全部条件分支' },
             maxFiles: { type: 'integer', minimum: 1, maximum: 500 },
+            maxLines: { type: 'integer', minimum: 1, maximum: 2000 },
             maxBranchesPerFile: { type: 'integer', minimum: 1, maximum: 200 },
-            saveReport: { type: 'boolean', description: 'true 时强制保存完整报告并返回压缩摘要；超过阈值时也会自动落盘' }
-          }
-        },
-        annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true }
-      },
-      {
-        name: 'zkz_config_sandbox',
-        description: '只读比较两个虚拟配置，不修改 yt_version.h 或设置。返回宏变化、任务增减、Target 翻译单元差异、条件分支激活/停用、按模块统计和并发风险候选差异；基线默认当前配置，候选可指定宏覆盖或预设名。',
-        inputSchema: {
-          type: 'object',
-          properties: {
+            query: { type: 'string', description: 'feature-atlas 或 rtos-state-map 的过滤文字' },
             baseline: {
               oneOf: [
                 { type: 'string' },
@@ -422,7 +329,7 @@ function activate(context) {
                   }
                 }
               ],
-              description: '基线场景对象或 code.branchMatrix.scenarios 中的预设名；省略时为当前配置'
+              description: 'sandbox 基线场景对象或预设名；省略时为当前配置'
             },
             candidate: {
               oneOf: [
@@ -442,15 +349,17 @@ function activate(context) {
                   }
                 }
               ],
-              description: '候选场景对象或预设名'
+              description: 'sandbox 必填的候选场景对象或预设名'
             },
-            modules: { type: 'array', items: { type: 'string' }, description: '限制并发风险扫描的模块' },
-            includeRisks: { type: 'boolean', description: '默认 true；false 时只分析配置、任务和分支差异' },
-            maxChanges: { type: 'integer', minimum: 1, maximum: 500, description: '每类变化最多返回多少项；detail=full 最多 2000 项' },
+            includeRisks: { type: 'boolean', description: 'sandbox 默认 true；false 时只比较配置、任务和分支' },
+            maxChanges: { type: 'integer', minimum: 1, maximum: 500 },
             detail: { type: 'string', enum: ['summary', 'full'] },
+            maxStates: { type: 'integer', minimum: 1, maximum: 200 },
+            maxAccesses: { type: 'integer', minimum: 1, maximum: 200 },
             saveReport: { type: 'boolean', description: 'true 时强制保存完整报告并返回压缩摘要；超过阈值时也会自动落盘' }
           },
-          required: ['candidate']
+          required: ['action'],
+          description: 'macro-impact 需要 macro/value；sandbox 需要 candidate。'
         },
         annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true }
       }
@@ -463,48 +372,31 @@ function activate(context) {
 /** 执行 MCP 工具并把结构化结果序列化为紧凑 JSON。 */
 async function invokeAgentTool(name, args) {
   const tools = require('./agent_tools');
-  const started = Date.now();
   let value;
-  if (name === 'zkz_code_context') value = tools.getCodeContextTool(args);
-  else if (name === 'zkz_list_configurations') value = tools.listConfigurationsTool(args);
+  if (name === 'zkz_code_context') value = tools.codeContextTool(args);
   else if (name === 'zkz_file_context') value = tools.fileContextTool(args);
   else if (name === 'zkz_explain_preprocessor') value = tools.explainPreprocessorTool(args);
   else if (name === 'zkz_refresh_compile_commands') value = await tools.refreshCompileCommandsTool(args);
   else if (name === 'zkz_code_switch_flavor') value = await tools.switchFlavorTool(args);
   else if (name === 'zkz_check_cpp') value = await tools.verifyCppTool(args);
-  else if (name === 'zkz_check_impact') value = args && args.background ? tools.startImpactJob(args) : await tools.checkImpactTool(args);
+  else if (name === 'zkz_check_impact') value = args && args.background && (!args.action || args.action === 'file')
+    ? tools.startImpactJob(args) : await tools.checkImpactTool(args);
   else if (name === 'zkz_job') value = tools.jobActionTool(args);
   else if (name === 'zkz_cache_status') value = cacheAdmin.cacheStatus(resolvePair().root);
   else if (name === 'zkz_report_get') value = tools.reportGetTool(args);
   else if (name === 'zkz_context_brief') value = tools.contextBriefTool(args);
   else if (name === 'zkz_symbol_context') value = await tools.symbolContextTool(args);
-  else if (name === 'zkz_symbol_impact') value = await tools.symbolImpactTool(args);
-  else if (name === 'zkz_macro_impact') value = tools.macroImpactTool(args);
-  else if (name === 'zkz_branch_matrix') value = tools.branchMatrixTool(args);
-  else if (name === 'zkz_feature_atlas') value = tools.featureAtlasTool(args);
-  else if (name === 'zkz_config_sandbox') value = tools.configSandboxTool(args);
-  else if (name === 'zkz_rtos_state_map') value = tools.rtosStateMapTool(args);
+  else if (name === 'zkz_config_analysis') value = tools.configAnalysisTool(args);
   else throw new Error('未知工具 ' + name);
   const rawText = JSON.stringify(value);
   let text = rawText;
-  let compressed = null;
   try {
     const compacted = resultCompactor.maybeCompressResult(resolvePair().root, name, value, args);
-    if (compacted.compressed) {
-      text = compacted.text;
-      compressed = compacted;
-    }
+    if (compacted.compressed) text = compacted.text;
   } catch (_) { /* 落盘失败时保留原结果，避免丢失工具输出 */ }
-  if (name !== 'zkz_cache_status') {
-    try {
-      const cached = !!(value && (value.cached === true || value.baselineSource === 'saved'
-        || value.coverage && value.coverage.unitCache && value.coverage.unitCache.hits > 0));
-      const metric = { ms: Date.now() - started, bytes: text.length, cached: cached };
-      if (compressed) metric.rawBytes = compressed.rawBytes;
-      cacheAdmin.recordMetric(resolvePair().root, name, metric);
-    } catch (_) { /* 指标失败不影响工具 */ }
-  }
-  return text;
+  const cached = !!(value && (value.cached === true || value.baselineSource === 'saved'
+    || value.coverage && value.coverage.unitCache && value.coverage.unitCache.hits > 0));
+  return { zkzMcpResult: true, text: text, cached: cached };
 }
 
 function deactivate() {

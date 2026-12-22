@@ -106,11 +106,6 @@ function gitText(repoRoot, args, opts) {
   return String(r.stdout || '').replace(/\r\n/g, '\n');
 }
 
-function gitOk(repoRoot, args) {
-  const r = git(repoRoot, args, { allowFail: true });
-  return r.status === 0;
-}
-
 function gitConfigGet(repoRoot, key) {
   const r = git(repoRoot, ['config', '--local', '--get', key], { allowFail: true });
   if (r.status !== 0) return '';
@@ -622,7 +617,6 @@ module.exports = {
   gitArgs,
   gitOutAsync,
   gitText,
-  gitOk,
   gitConfigGet,
   gitConfigSet,
   gitConfigUnset,

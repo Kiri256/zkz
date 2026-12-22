@@ -5,7 +5,7 @@ const fs = require('fs');
 const path = require('path');
 const { resolveTargetConfiguration } = require('./compile_commands');
 const { buildVariantContext, compileInitialMacros } = require('./variant_context');
-const { normalizeOverrides, rewriteFirstDefinitions } = require('./branch_matrix');
+const { normalizeOverrides, rewriteFirstDefinitions } = require('./scenario_context');
 const { bufferToText } = require('./encoding');
 const { explainPreprocessor } = require('./preprocessor');
 

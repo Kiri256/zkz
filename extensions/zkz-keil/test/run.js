@@ -1200,6 +1200,62 @@ test('agent mcp lists only the tools passed in', () => {
   });
 });
 
+test('agent mcp accepts cached result metadata from tool handlers', async () => {
+  const { handleMcp } = require('../../shared/agent_mcp');
+  const tools = [{ name: 'zkz_code_context', description: '上下文', inputSchema: { type: 'object', properties: {} } }];
+  let observed = null;
+  const response = await handleMcp({
+    jsonrpc: '2.0', id: 8, method: 'tools/call',
+    params: { name: 'zkz_code_context', arguments: { detail: 'summary' } }
+  }, tools, async () => ({ zkzMcpResult: true, text: 'ok', cached: true }), 'zkz-code', (event) => { observed = event; });
+  assert.strictEqual(response.body.result.isError, false);
+  assert.strictEqual(response.body.result.content[0].text, 'ok');
+  assert.strictEqual(observed.cached, true);
+  assert.strictEqual(observed.bytes, 2);
+  assert.strictEqual(observed.detail, 'summary');
+});
+
+test('shared mcp metrics migrates records and aggregates tools across extensions', () => {
+  const fs = require('fs');
+  const os = require('os');
+  const path = require('path');
+  const metrics = require('../../shared/mcp_metrics');
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'zkz-mcp-metrics-'));
+  try {
+    const file = metrics.file(root);
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, JSON.stringify({
+      version: 1,
+      tools: {
+        zkz_check_impact: {
+          calls: 2, totalMs: 20, maxMs: 10, totalBytes: 200, cacheHits: 1,
+          lastMs: 5, lastBytes: 50, lastAt: '2026-01-01T00:00:00.000Z'
+        }
+      }
+    }), 'utf8');
+    assert.strictEqual(metrics.record(root, {
+      extension: 'zkz-code', tool: 'zkz_check_impact', ms: 5, bytes: 50, ok: true, cached: true, detail: 'summary'
+    }), true);
+    assert.strictEqual(metrics.record(root, {
+      extension: 'zkz-keil', tool: 'zkz_build', ms: 20, bytes: 100, ok: false,
+      error: 'uv4 failed', action: 'build', background: true
+    }), true);
+    const saved = JSON.parse(fs.readFileSync(file, 'utf8'));
+    assert.strictEqual(saved.version, 2);
+    assert.strictEqual(saved.tools.zkz_check_impact.extension, 'zkz-code');
+    assert.strictEqual(saved.tools.zkz_check_impact.calls, 3);
+    assert.strictEqual(saved.tools.zkz_check_impact.ok, 3);
+    assert.strictEqual(saved.tools.zkz_check_impact.totalMs, 25);
+    assert.strictEqual(saved.tools.zkz_check_impact.cacheHits, 2);
+    assert.strictEqual(saved.tools.zkz_check_impact.variants['detail=summary'], 1);
+    assert.strictEqual(saved.tools.zkz_build.errors, 1);
+    assert.strictEqual(saved.tools.zkz_build.lastError, 'uv4 failed');
+    assert.strictEqual(saved.tools.zkz_build.variants['action=build;background=true'], 1);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test('keil sees the native sync command only when that extension registered it', () => {
   const { nativeSyncCommandReady } = require('../src/keil');
   return nativeSyncCommandReady().then((ready) => {
@@ -1243,8 +1299,14 @@ test('each extension registers its own mcp name', () => {
   assert.ok(code.indexOf("name: 'zkz_job_status'") < 0);
   assert.ok(code.indexOf("name: 'zkz_job_cancel'") < 0);
   assert.ok(code.indexOf("name: 'zkz_job_list'") < 0);
-  assert.ok(code.indexOf("name: 'zkz_feature_atlas'") >= 0);
-  assert.ok(code.indexOf("name: 'zkz_config_sandbox'") >= 0);
+  assert.ok(code.indexOf("name: 'zkz_config_analysis'") >= 0);
+  assert.ok(code.indexOf("name: 'zkz_list_configurations'") < 0);
+  assert.ok(code.indexOf("name: 'zkz_symbol_impact'") < 0);
+  assert.ok(code.indexOf("name: 'zkz_macro_impact'") < 0);
+  assert.ok(code.indexOf("name: 'zkz_branch_matrix'") < 0);
+  assert.ok(code.indexOf("name: 'zkz_feature_atlas'") < 0);
+  assert.ok(code.indexOf("name: 'zkz_config_sandbox'") < 0);
+  assert.ok(code.indexOf("name: 'zkz_rtos_state_map'") < 0);
   assert.ok(code.indexOf("name: 'zkz_report_get'") >= 0);
   assert.ok(code.indexOf("name: 'zkz_context_brief'") >= 0);
   assert.ok(code.indexOf("name: 'zkz_cache_prune'") < 0);
@@ -1321,6 +1383,48 @@ test('vscode mcp is written into the workspace mcp.json', () => {
     assert.deepStrictEqual(left.inputs, []);
     fs.rmSync(dir, { recursive: true, force: true });
   });
+});
+
+test('agent bridge records tool calls in shared mcp metrics', async () => {
+  const fs = require('fs');
+  const http = require('http');
+  const os = require('os');
+  const path = require('path');
+  const { startAgentBridge } = require('../../shared/agent_mcp');
+  const subscriptions = [];
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'zkz-mcp-metrics-bridge-'));
+  fs.mkdirSync(path.join(dir, 'Project', 'MDK-ARM(uV4)'), { recursive: true });
+  fs.writeFileSync(path.join(dir, 'Project', 'MDK-ARM(uV4)', 'b_01.uvproj'), '');
+  const vscode = { workspace: { workspaceFolders: [{ uri: { fsPath: dir } }] } };
+  try {
+    await startAgentBridge(vscode, { subscriptions: subscriptions }, {
+      name: 'zkz-keil',
+      tools: [{ name: 'zkz_build', description: '编译', inputSchema: { type: 'object', properties: {} } }],
+      invoke: async () => 'ok'
+    });
+    const mcp = JSON.parse(fs.readFileSync(path.join(dir, '.vscode', 'mcp.json'), 'utf8'));
+    const body = JSON.stringify({
+      jsonrpc: '2.0', id: 9, method: 'tools/call', params: { name: 'zkz_build', arguments: { action: 'build' } }
+    });
+    const response = await new Promise((resolve, reject) => {
+      const req = http.request(mcp.servers['zkz-keil'].url, {
+        method: 'POST', headers: { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(body) }
+      }, (res) => {
+        res.resume();
+        res.on('end', () => resolve(res.statusCode));
+      });
+      req.on('error', reject);
+      req.end(body);
+    });
+    assert.strictEqual(response, 200);
+    const saved = JSON.parse(fs.readFileSync(path.join(dir, '.zkz', 'run', 'mcp-metrics.json'), 'utf8'));
+    assert.strictEqual(saved.tools.zkz_build.extension, 'zkz-keil');
+    assert.strictEqual(saved.tools.zkz_build.calls, 1);
+    assert.strictEqual(saved.tools.zkz_build.variants['action=build'], 1);
+  } finally {
+    for (const item of subscriptions) item.dispose();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 test('vscode mcp accepts JSONC trailing commas and preserves developer fields', () => {

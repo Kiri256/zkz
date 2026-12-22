@@ -515,17 +515,17 @@ async function runBuild(pair, mode, token, emit, cancel, options) {
   mark = startTimer();
   const currentArtifacts = buildState.artifactSnapshot(pair.root, initialLayout);
   timings.artifactCheckMs = elapsedMs(mark);
-  const artifactCompare = previous && previous.artifacts
-    ? buildState.compareArtifacts(previous.artifacts, currentArtifacts)
-    : { same: false, reasons: ['no-previous-input'] };
-  const canReuse = mode === 'build' && !(options && options.force)
-    && previous && previous.status === 'success' && previous.result && previous.result.verified
-    && preBuild.same && artifactCompare.same && currentArtifacts.hex.exists;
-  if (canReuse) {
+  const artifactChanged = !previous || !previous.artifacts
+    || !buildState.compareArtifacts(previous.artifacts, currentArtifacts).same;
+  const reuseReason = buildState.buildReuseReason({
+    action: mode, force: !!(options && options.force), busy: false, state: previous,
+    inputChanged: !preBuild.same, artifactsChanged: artifactChanged, currentArtifacts: currentArtifacts
+  });
+  if (reuseReason) {
     const totalMs = elapsedMs(buildStarted);
     emit('无需编译：输入和产物均未变化');
     recordPerf(pair.root, 'zkz-keil.buildReuse', {
-      ms: totalMs, action: mode, reason: 'up-to-date', flavor: initialLayout.flavor,
+      ms: totalMs, action: mode, reason: reuseReason, flavor: initialLayout.flavor,
       target: initialLayout.defaultTarget, timings: Object.assign({}, timings)
     });
     return 0;

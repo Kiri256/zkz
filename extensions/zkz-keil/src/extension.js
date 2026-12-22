@@ -514,25 +514,6 @@ function startBuildJob(action, args) {
   }, { root: root, extension: 'zkz-keil' });
 }
 
-/** 查询 Keil 后台构建任务状态。扩展宿主调用。 */
-function jobStatusTool(args) {
-  const id = args && args.jobId != null ? String(args.jobId) : '';
-  if (!id) throw new Error('缺少 jobId');
-  return jobs.jobStatus(resolvePair().root, id) || { schema: 1, jobId: id, status: 'missing' };
-}
-
-/** 请求取消 Keil 后台任务。扩展宿主调用。 */
-function jobCancelTool(args) {
-  const id = args && args.jobId != null ? String(args.jobId) : '';
-  if (!id) throw new Error('缺少 jobId');
-  return jobs.cancelJob(resolvePair().root, id) || { schema: 1, jobId: id, status: 'missing' };
-}
-
-/** 列出当前工程后台任务，包括 code 和 Keil 任务。扩展宿主调用。 */
-function jobListTool(args) {
-  return { schema: 1, jobs: jobs.listJobs(resolvePair().root, args && args.limit) };
-}
-
 /** 返回上次 Keil 构建保存的诊断，不触发构建。扩展宿主和测试线程调用。 */
 function agentBuildDiagnostics() {
   const root = resolvePair().root;
@@ -596,6 +577,6 @@ function deactivate() {
 
 module.exports = {
   activate, deactivate, runAgentBuildResult, keilStatusText,
-  buildPlanTool, startBuildJob, jobStatusTool, jobCancelTool, jobListTool, agentBuildDiagnostics,
+  buildPlanTool, startBuildJob, agentBuildDiagnostics,
   KEIL_TOOLS, invokeAgentTool
 };

@@ -225,11 +225,6 @@ function findComponent(loaded, name) {
   return component;
 }
 
-/** 判断名称是否以配置前缀开头；状态和操作校验调用。 */
-function matchesPrefix(name, prefix) {
-  return !!name && String(name).startsWith(prefix);
-}
-
 /** 按前缀或可选正则判断名称，优先使用完整 pattern；状态和动作校验调用。 */
 function matchesRule(name, prefix, pattern) {
   if (!name) return false;
@@ -258,5 +253,5 @@ module.exports = {
   CONFIG_FILE, GITMODULES_FILE,
   parseGitmodules, componentsFromGitmodules, validateComponents,
   loadComponents, resolveComponents, configReport, findComponent,
-  matchesPrefix, matchesBranch, matchesTag, looksLikeToolboxRoot
+  matchesBranch, matchesTag, looksLikeToolboxRoot
 };

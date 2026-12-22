@@ -28,10 +28,6 @@ function rootScore(dir) {
   return hasKeilProject(dir) ? 2 : 0;
 }
 
-function isProjectRoot(dir) {
-  return rootScore(dir) > 0;
-}
-
 function containsPath(root, file) {
   if (!root || !file) return false;
   const base = path.resolve(root);
@@ -102,4 +98,4 @@ function folderForRoot(folders, root) {
   return inside || contains || paths[0];
 }
 
-module.exports = { isProjectRoot, hasKeilProject, findProjectRoot, rootScore, folderForRoot };
+module.exports = { hasKeilProject, findProjectRoot, rootScore, folderForRoot };

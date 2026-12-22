@@ -409,10 +409,6 @@ function invalidateMacroTable() {
   gClangdCache = { key: '', macros: {} };
 }
 
-function getMacroTable() {
-  return gTableCache;
-}
-
 /**
  * 唯一宏表：.clangd -D + yt_version.h 全量。徽章与折叠共用。
  * @param {{ workspaceRoot?: string, text?: string, filePath?: string }} [opts]
@@ -626,7 +622,6 @@ module.exports = {
   loadMacroTable,
   loadVariantMacroTable,
   invalidateMacroTable,
-  getMacroTable,
   isMacroEnvReady,
   evalPpExpr,
   getYtVersionText,

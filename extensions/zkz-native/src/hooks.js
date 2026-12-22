@@ -69,12 +69,6 @@ function uninstallHooks(repoRoot) {
   for (const name of LEGACY_REFRESH_HOOKS) uninstallOne(repoRoot, name);
 }
 
-function hooksPresent(repoRoot) {
-  const file = hookFile(repoRoot, 'pre-commit');
-  if (!fs.existsSync(file)) return false;
-  return fs.readFileSync(file, 'utf8').indexOf(BEGIN) >= 0;
-}
-
 function hooksMatch(repoRoot, extensionRoot) {
   for (const name of HOOKS) {
     const file = hookFile(repoRoot, name);
@@ -159,7 +153,6 @@ module.exports = {
   LEGACY_REFRESH_HOOKS,
   installHooks,
   uninstallHooks,
-  hooksPresent,
   verifyHooks,
   hooksMatch,
   hookFile

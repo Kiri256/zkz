@@ -52,30 +52,6 @@ function scanIncludeDirectives(text) {
   return out;
 }
 
-/**
- * 返回源码中可能生效的 include；提供宏表时去掉确定未激活条件里的项。
- * 扩展宿主和测试线程调用。
- */
-function scanIncludes(text, macros) {
-  const includes = scanIncludeDirectives(text);
-  if (macros == null || !includes.length) return includes;
-  const states = preprocessorLineStates(text, macros || {}, includes.map((item) => item.line));
-  return includes.filter((item, index) => states[index] !== 'inactive');
-}
-
-/** 按文件所在目录和编译 include 目录解析一个 include，找不到返回空串。扩展宿主和测试线程调用。 */
-function resolveInclude(fromFile, include, dirs) {
-  if (!include || include.macro) return '';
-  const candidates = [];
-  if (include.quoted) candidates.push(path.dirname(fromFile));
-  for (let i = 0; i < dirs.length; i++) candidates.push(dirs[i]);
-  for (let i = 0; i < candidates.length; i++) {
-    const abs = path.resolve(candidates[i], include.name);
-    try { if (fs.statSync(abs).isFile()) return abs; } catch (_) { /* 下一个目录 */ }
-  }
-  return '';
-}
-
 const fileCache = new Map();
 
 /** 按文件时间和大小缓存文本与原始 include，返回缓存项或 null。扩展宿主和测试线程调用。 */
@@ -309,10 +285,8 @@ function affectedTranslationUnits(entries, targetFile, opts) {
 }
 
 module.exports = {
-  scanIncludes,
   scanIncludeDirectives,
   includeDirs,
-  resolveInclude,
   affectedTranslationUnits,
   normFile
 };

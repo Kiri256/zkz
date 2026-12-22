@@ -1,8 +1,8 @@
 {
   "name": "zkz-code",
   "displayName": "zkz Code",
-  "description": "Multi-configuration code context, branch coverage matrix, configuration feature atlas, what-if config sandbox, compressed report storage and context handoff, FreeRTOS shared-state map, virtual and impact clangd checks, preprocessor explanation, inactive #if folding, and compile_commands.",
-  "version": "0.2.7",
+  "description": "提供宏表、条件编译折叠、编译数据库、C/C++ 校验和工程配置分析。",
+  "version": "0.2.12",
   "publisher": "zkz",
   "icon": "media/zkz-code.png",
   "engines": {

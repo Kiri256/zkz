@@ -343,12 +343,7 @@ function listJobs(root, limit) {
   return out.slice(0, max);
 }
 
-/** 返回当前进程内的任务数量，供测试确认内存管理逻辑。扩展宿主和测试线程调用。 */
-function jobCount() {
-  return memoryJobs.size;
-}
-
 module.exports = {
-  startJob, jobStatus, cancelJob, listJobs, jobCount, pruneJobFiles,
+  startJob, jobStatus, cancelJob, listJobs, pruneJobFiles,
   jobDir, jobFile, jobResultDir, jobResultFile, compactJobResult
 };

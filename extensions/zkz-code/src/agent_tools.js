@@ -34,7 +34,8 @@ const { selectImpactUnits } = require('./impact_plan');
 const jobs = require('./agent_jobs');
 const { bufferToText } = require('./encoding');
 const { scanMacroImpact } = require('./macro_condition_scan');
-const { buildBranchMatrix, resolveBranchScenarios } = require('./branch_matrix');
+const { buildBranchMatrix } = require('./branch_matrix');
+const { resolveBranchScenarios, resolveScenarioTarget, rewriteAllDefinitions } = require('./scenario_context');
 const { buildRtosStateMap } = require('./rtos_state_map');
 const { buildFeatureAtlas } = require('./feature_atlas');
 const { buildConfigSandbox } = require('./config_sandbox');
@@ -143,6 +144,14 @@ function getCodeContextTool(args) {
   return codeContextView(buildCodeContext(activeRoot()), args, {
     defaultMacroNames: require('./lists').loadWorkspaceLists().macroKeys
   });
+}
+
+/** 按 action 返回工程上下文或全部配置，保持入口参数校验。扩展宿主调用。 */
+function codeContextTool(args) {
+  const action = String(args && args.action || 'context').trim();
+  if (action === 'context') return getCodeContextTool(args);
+  if (action === 'configurations') return listConfigurationsTool(args);
+  throw new Error('action 必须是 context 或 configurations');
 }
 
 /** 返回指定机型和 Target 的直接源文件、源码目录和头文件搜索目录，供其他扩展判断删除路径是否相关。 */
@@ -928,6 +937,9 @@ function finishCppResult(result, args, root, file, settings, options) {
 
 /** 发现头文件可能影响的翻译单元，并用同一个 clangd 进程全部校验。只读工作区。 */
 async function checkImpactTool(args, onProgress) {
+  const action = String(args && args.action || 'file').trim();
+  if (action === 'symbols') return symbolImpactTool(args);
+  if (action !== 'file') throw new Error('action 必须是 file 或 symbols');
   const file = resolveFileArg(args, '');
   if (!C_LIKE_RE.test(file)) throw new Error('只能分析 C/C++ 源文件或头文件');
   const root = rootForFile(file);
@@ -1279,25 +1291,6 @@ function startImpactJob(args) {
   }, { root: root, extension: 'zkz-code' });
 }
 
-/** 查询后台任务状态，完成时返回完整结果。扩展宿主调用。 */
-function jobStatusTool(args) {
-  const id = args && args.jobId != null ? String(args.jobId) : '';
-  if (!id) throw new Error('缺少 jobId');
-  return jobs.jobStatus(activeRoot(), id) || { schema: 1, jobId: id, status: 'missing' };
-}
-
-/** 请求取消后台任务，返回最新状态。扩展宿主调用。 */
-function jobCancelTool(args) {
-  const id = args && args.jobId != null ? String(args.jobId) : '';
-  if (!id) throw new Error('缺少 jobId');
-  return jobs.cancelJob(activeRoot(), id) || { schema: 1, jobId: id, status: 'missing' };
-}
-
-/** 列出当前工程后台任务。扩展宿主调用。 */
-function jobListTool(args) {
-  return { schema: 1, jobs: jobs.listJobs(activeRoot(), args && args.limit) };
-}
-
 /** 压缩后台任务结果，只保留类型、大小、顶层字段和少量摘要，完整结果需显式请求。 */
 function compactJobResult(value) {
   return jobs.compactJobResult(value);
@@ -1595,10 +1588,9 @@ function macroImpactTool(args) {
   const value = String(args.value == null ? '' : args.value).trim();
   const root = activeRoot();
   const opts = { flavor: args.flavor, target: args.target };
-  const config = resolveTargetConfiguration(root, opts);
-  const entries = config.built && Array.isArray(config.built.entries) ? config.built.entries : [];
-  if (!entries.length) throw new Error('当前 Target 没有源文件');
-  const variant = buildVariantContext(root, entries[0].file, opts);
+  const resolved = resolveScenarioTarget(root, opts);
+  const config = resolved.config;
+  const variant = resolved.variant;
   const initial = compileInitialMacros(config, variant.detail);
   const ytFile = variant.table.filePath || '';
   let oldMacros = Object.assign({}, variant.table.macros || {});
@@ -1608,12 +1600,9 @@ function macroImpactTool(args) {
     try {
       const text = getYtVersionText(ytFile);
       oldMacros = parseFullMacroTable(text, initial.macros || {}).macros || oldMacros;
-      const re = new RegExp('^(\\s*#\\s*define\\s+' + macro + ')(?:\\s+.*)?$', 'gm');
-      const nextText = text.replace(re, (line) => {
-        replaced = true;
-        return line.replace(/^(\s*#\s*define\s+[A-Za-z_]\w*)(?:\s+.*)?$/, '$1 ' + value);
-      });
-      if (replaced) newMacros = parseFullMacroTable(nextText, initial.macros || {}).macros || newMacros;
+      const rewrite = rewriteAllDefinitions(text, { [macro]: value });
+      replaced = Object.prototype.hasOwnProperty.call(rewrite.applied, macro);
+      if (replaced) newMacros = parseFullMacroTable(rewrite.text, initial.macros || {}).macros || newMacros;
     } catch (_) { /* 读不到 yt_version 时直接在当前宏表上模拟 */ }
   }
   if (!replaced) newMacros[macro] = value;
@@ -1844,6 +1833,17 @@ function rtosStateMapTool(args) {
   }, result);
 }
 
+/** 按 action 分派配置分析工具，返回对应只读分析结果。扩展宿主调用。 */
+function configAnalysisTool(args) {
+  const action = String(args && args.action || '').trim();
+  if (action === 'macro-impact') return macroImpactTool(args);
+  if (action === 'branch-matrix') return branchMatrixTool(args);
+  if (action === 'feature-atlas') return featureAtlasTool(args);
+  if (action === 'sandbox') return configSandboxTool(args);
+  if (action === 'rtos-state-map') return rtosStateMapTool(args);
+  throw new Error('action 必须是 macro-impact、branch-matrix、feature-atlas、sandbox 或 rtos-state-map');
+}
+
 /** 经共享队列刷新编译数据库并返回实际落盘配置。 */
 async function refreshCompileCommandsTool() {
   const root = activeRoot();
@@ -1872,6 +1872,7 @@ async function switchFlavorTool(args) {
 
 module.exports = {
   getCodeContextTool,
+  codeContextTool,
   targetInputsTool,
   listConfigurationsTool,
   fileContextTool,
@@ -1879,9 +1880,6 @@ module.exports = {
   verifyCppTool,
   checkImpactTool,
   startImpactJob,
-  jobStatusTool,
-  jobCancelTool,
-  jobListTool,
   jobActionTool,
   symbolContextTool,
   symbolImpactTool,
@@ -1892,6 +1890,7 @@ module.exports = {
   reportGetTool,
   contextBriefTool,
   rtosStateMapTool,
+  configAnalysisTool,
   refreshCompileCommandsTool,
   switchFlavorTool,
   clangdSettings,

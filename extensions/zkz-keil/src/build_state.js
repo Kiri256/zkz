@@ -424,16 +424,28 @@ function recordBuildHistory(root, state, limit) {
   return record;
 }
 
-/**
- * 判断增量构建能否直接复用上次成功结果；返回空串或 up-to-date。
- * 扩展宿主和测试线程调用。
- */
-function reuseBuildReason(action, args, pre, busy, removalScope) {
-  if (action !== 'build' || (args && args.force) || busy) return '';
-  if (!pre || !pre.state || pre.state.status !== 'success') return '';
-  if (classifyBuildChanges(pre, removalScope).required) return '';
-  if (!pre.state.result || !pre.state.result.verified || !pre.artifacts || !pre.artifacts.hex || !pre.artifacts.hex.exists) return '';
+/** 根据上次状态、当前输入和当前产物判断能否复用成功构建；扩展宿主调用。 */
+function buildReuseReason(options) {
+  const opts = options || {};
+  const state = opts.state;
+  if (opts.action !== 'build' || opts.force || opts.busy) return '';
+  if (!state || state.status !== 'success' || !state.result || !state.result.verified) return '';
+  if (opts.inputChanged || opts.artifactsChanged) return '';
+  if (!opts.currentArtifacts) return '';
+  if (!opts.currentArtifacts.hex || !opts.currentArtifacts.hex.exists) return '';
   return 'up-to-date';
+}
+
+/** 判断增量构建能否直接复用上次成功结果；返回空串或 up-to-date。扩展宿主和测试线程调用。 */
+function reuseBuildReason(action, args, pre, busy, removalScope) {
+  if (!pre || action !== 'build' || (args && args.force) || busy) return '';
+  if (!pre.state || pre.state.status !== 'success') return '';
+  const classified = classifyBuildChanges(pre, removalScope);
+  return buildReuseReason({
+    action: action, force: !!(args && args.force), busy: !!busy, state: pre.state,
+    inputChanged: classified.required, artifactsChanged: false,
+    currentArtifacts: pre.artifacts
+  });
 }
 
 module.exports = {
@@ -452,6 +464,7 @@ module.exports = {
   compareDiagnostics,
   buildPreflight,
   reuseBuildReason,
+  buildReuseReason,
   historyPath,
   readBuildHistory,
   recordBuildHistory,

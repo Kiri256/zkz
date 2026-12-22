@@ -84,16 +84,6 @@ function saveLibWarnings(repoRoot, items) {
   return list;
 }
 
-function markLibWarningsNotified(repoRoot) {
-  const raw = readLibWarningFile(repoRoot);
-  if (!raw) return;
-  raw.notified = true;
-  try {
-    ensureZkz(repoRoot);
-    atomicWriteJson(libEncodingWarnPath(repoRoot), raw);
-  } catch (_) { /* ignore */ }
-}
-
 function libSourceRels(repoRoot, rels) {
   const out = [];
   const seen = new Set();
@@ -166,7 +156,6 @@ module.exports = {
   loadLibWarnings,
   saveLibWarnings,
   libWarningsNotified,
-  markLibWarningsNotified,
   libSourceRels,
   inspectLibEncoding,
   formatLibWarning

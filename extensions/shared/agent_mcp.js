@@ -7,6 +7,7 @@ const crypto = require('crypto');
 const { findProjectRoot } = require('./project_root');
 const jsonc = require('./jsonc');
 const { record: recordPerf, startTimer, elapsedMs } = require('./perf');
+const mcpMetrics = require('./mcp_metrics');
 
 function rpcResult(id, result) {
   return { jsonrpc: '2.0', id: id, result: result };
@@ -69,12 +70,15 @@ async function handleMcp(msg, tools, invoke, serverName, observe) {
     }
     const started = startTimer();
     try {
-      const text = await invoke(name, (msg.params && msg.params.arguments) || {});
+      const returned = await invoke(name, (msg.params && msg.params.arguments) || {});
+      const wrapped = !!(returned && returned.zkzMcpResult === true);
+      const text = wrapped ? returned.text : returned;
       if (typeof observe === 'function') {
         try {
           observe(Object.assign({
             extension: String(serverName || ''), tool: String(name || ''),
-            ms: elapsedMs(started), bytes: Buffer.byteLength(String(text == null ? '' : text), 'utf8'), ok: true
+            ms: elapsedMs(started), bytes: Buffer.byteLength(String(text == null ? '' : text), 'utf8'), ok: true,
+            cached: !!(wrapped && returned.cached)
           }, timingArgs(msg.params && msg.params.arguments)));
         } catch (_) { /* 计时失败不影响 MCP 返回 */ }
       }
@@ -463,9 +467,12 @@ function startAgentBridge(vscode, context, spec) {
   const ports = portCandidates(name, workspaceSeed(vscode));
   if (!name || typeof invoke !== 'function' || !ports.length) return Promise.resolve();
   if (!roots.length) return Promise.resolve();
-  const observe = typeof spec.observe === 'function'
-    ? spec.observe
-    : (event) => recordPerf(roots[0], 'mcp.call', event);
+  const extraObserve = typeof spec.observe === 'function' ? spec.observe : null;
+  const observe = (event) => {
+    recordPerf(roots[0], 'mcp.call', event);
+    mcpMetrics.record(roots[0], event);
+    if (extraObserve) extraObserve(event);
+  };
   const pending = startAgentMcp(tools, invoke, ports, name, observe).then(async (session) => {
     const disposers = [];
     const written = [];

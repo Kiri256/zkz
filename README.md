@@ -23,8 +23,8 @@ python .\extensions\package_process_assistant.py
 | PowerShell/Python 工具的用途和参数 | [`docs/cli.md`](docs/cli.md) |
 | F429 Boot、J-Link 和恢复顺序 | [`docs/f429-boot-jlink.md`](docs/f429-boot-jlink.md) |
 | RTOS Views 0.0.18 的本地补丁 | [`docs/rtos-views-patch.md`](docs/rtos-views-patch.md) |
-| 整个项目性能优化计划 | [`docs/performance-optimization-plan.md`](docs/performance-optimization-plan.md) |
 | 扩展打包和扩展间调用 | [`extensions/README.md`](extensions/README.md) |
+| 扩展简化计划 | [`docs/extension-simplification.md`](docs/extension-simplification.md) |
 | 真源 UTF-8 过滤器、编烧树 | [`extensions/zkz-native/README.md`](extensions/zkz-native/README.md) |
 | 宏表、`#if` 折叠、clangd | [`extensions/zkz-code/README.md`](extensions/zkz-code/README.md) |
 | Keil 编译、烧录、调试准备与控制 | [`extensions/zkz-keil/README.md`](extensions/zkz-keil/README.md) |
