@@ -53,7 +53,7 @@ class PackageVersionTests(unittest.TestCase):
         root = Path(__file__).resolve().parent
         texts = [
             (root / name / "src" / "load_shared.js").read_bytes().replace(b"\r\n", b"\n")
-            for name in ("zkz-native", "zkz-code", "zkz-keil", "process-assistant")
+            for name in ("zkz-native", "zkz-code", "zkz-keil", "gitmodules-assistant")
         ]
         for text in texts[1:]:
             self.assertEqual(texts[0], text)

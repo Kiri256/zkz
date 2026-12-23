@@ -7,32 +7,32 @@ const { configReport } = require('./config');
 
 const MCP_TOOLS = Object.freeze([
   Object.freeze({
-    name: 'process_submodule_status',
-    description: '只读返回产品仓工艺子模块状态，区分产品仓已提交 gitlink、已暂存 gitlink、子模块实际提交、分支标签和工作区改动。只读取本地 Git 信息，不获取远程。',
+    name: 'gitmodules_status',
+    description: '只读返回产品仓全部子模块状态，区分产品仓已提交 gitlink、已暂存 gitlink、子模块实际提交、分支标签和工作区改动。只读取本地 Git 信息，不获取远程。',
     inputSchema: { type: 'object', properties: {}, additionalProperties: false },
     annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true }
   }),
   Object.freeze({
-    name: 'process_submodule_check',
-    description: '只读检查工艺子模块环境，报告缺少 gitlink 或子模块、固定值不一致、待提交 gitlink、脏工作区、未推送提交、错误工艺分支和错误前缀标签。不获取远程。',
+    name: 'gitmodules_check',
+    description: '只读检查子模块环境，报告缺少 gitlink 或子模块、固定值不一致、待提交 gitlink、脏工作区、未推送提交以及不符合组件规则的本地分支和标签。不获取远程。',
     inputSchema: { type: 'object', properties: {}, additionalProperties: false },
     annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true }
   }),
   Object.freeze({
-    name: 'process_submodule_config',
-    description: '只读返回组件映射来源、.gitmodules 约定发现数量、产品清单覆盖项、追加项和最终组件列表。',
+    name: 'gitmodules_config',
+    description: '只读返回组件映射来源、.gitmodules 自动发现数量、产品清单覆盖项、追加项和最终组件列表。',
     inputSchema: { type: 'object', properties: {}, additionalProperties: false },
     annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true }
   }),
   Object.freeze({
-    name: 'process_submodule_start_development',
-    description: '为指定工艺获取 origin 并建立新的本地开发分支。必须明确给出符合工艺前缀的新分支名和远端分支或标签基础版本；不设置工艺上游，不提交，不推送。工作区不干净时直接拒绝。',
+    name: 'gitmodules_start_development',
+    description: '为指定子模块获取 origin 并建立新的本地开发分支。必须明确给出符合组件规则的新分支名和远端分支或标签基础版本；不设置上游，不提交，不推送。工作区不干净时直接拒绝。',
     inputSchema: {
       type: 'object',
       properties: {
-        component: { type: 'string', description: '工艺名称，例如 screw、dispense 或 weld' },
-        base: { type: 'string', description: '已存在于 origin 的工艺分支名、origin/<分支> 或工艺标签名' },
-        branch: { type: 'string', description: '新的本地开发分支名，必须以对应工艺分支前缀开头' }
+        component: { type: 'string', description: '.gitmodules 子模块名；process_<name> 使用 <name>' },
+        base: { type: 'string', description: '已存在于 origin 且符合组件规则的分支名、origin/<分支> 或标签名' },
+        branch: { type: 'string', description: '新的本地开发分支名；配置了规则时必须符合组件规则' }
       },
       required: ['component', 'base', 'branch'],
       additionalProperties: false
@@ -40,13 +40,13 @@ const MCP_TOOLS = Object.freeze([
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false }
   }),
   Object.freeze({
-    name: 'process_submodule_pin_version',
-    description: '获取并核对 origin 后，把指定工艺子模块切换到明确选择的远端标签或提交，并只暂存产品仓对应 gitlink。工作区不干净时直接拒绝；不自动选最新、不提交、不推送、不移动标签。',
+    name: 'gitmodules_pin_version',
+    description: '获取并核对 origin 后，把指定子模块切换到明确选择的远端标签或提交，并只暂存产品仓对应 gitlink。工作区不干净时直接拒绝；不自动选最新、不提交、不推送、不移动标签。',
     inputSchema: {
       type: 'object',
       properties: {
-        component: { type: 'string', description: '工艺名称，例如 screw、dispense 或 weld' },
-        targetType: { type: 'string', enum: ['tag', 'commit'], description: 'tag 使用工艺标签前缀；commit 必须是 origin 分支或已核对标签可到达的提交' },
+        component: { type: 'string', description: '.gitmodules 子模块名；process_<name> 使用 <name>' },
+        targetType: { type: 'string', enum: ['tag', 'commit'], description: 'tag 必须符合组件标签规则；commit 必须是 origin 分支或已核对标签可到达的提交' },
         target: { type: 'string', description: '远端标签名或完整、唯一的提交号' }
       },
       required: ['component', 'targetType', 'target'],
@@ -61,20 +61,20 @@ function textResult(value) {
   return JSON.stringify(value);
 }
 
-/** 执行一个工艺子模块 MCP 工具，返回紧凑 JSON 文本；扩展宿主线程异步调用。 */
+/** 执行一个子模块 MCP 工具，返回紧凑 JSON 文本；扩展宿主线程异步调用。 */
 async function invokeMcpTool(name, args, repoRoot) {
   const input = args && typeof args === 'object' ? args : {};
   if (!repoRoot) throw new Error('未找到产品仓');
-  if (name === 'process_submodule_status') {
+  if (name === 'gitmodules_status') {
     const status = await buildStatus(repoRoot);
     return textResult({ schema: 1, readOnly: true, ...status });
   }
-  if (name === 'process_submodule_check') {
+  if (name === 'gitmodules_check') {
     const report = await checkEnvironment(repoRoot);
     return textResult({ schema: 1, readOnly: true, ...report });
   }
-  if (name === 'process_submodule_config') return textResult(configReport(repoRoot));
-  if (name === 'process_submodule_start_development') {
+  if (name === 'gitmodules_config') return textResult(configReport(repoRoot));
+  if (name === 'gitmodules_start_development') {
     const component = String(input.component || '').trim();
     const base = String(input.base || '').trim();
     const branch = String(input.branch || '').trim();
@@ -85,7 +85,7 @@ async function invokeMcpTool(name, args, repoRoot) {
     });
     return textResult({ schema: 1, ...result });
   }
-  if (name === 'process_submodule_pin_version') {
+  if (name === 'gitmodules_pin_version') {
     const component = String(input.component || '').trim();
     const type = String(input.targetType || '').trim();
     const target = String(input.target || '').trim();

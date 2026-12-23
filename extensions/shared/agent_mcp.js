@@ -147,7 +147,7 @@ const MCP_PORT = {
   'zkz-native': 47100,
   'zkz-keil': 47642,
   'zkz-code': 48100,
-  'process-assistant': 48600
+  'gitmodules-assistant': 49100
 };
 const MCP_SPAN = 32;
 

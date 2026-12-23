@@ -42,11 +42,11 @@ function emit(value, asJson, textFormatter) {
 function usage() {
   return [
     '用法:',
-    '  process-assistant status --repo <产品仓> [--json]',
-    '  process-assistant check --repo <产品仓> [--json]',
-    '  process-assistant config --repo <产品仓> [--json]',
-    '  process-assistant start --repo <产品仓> --component <工艺> --base <分支或标签> --branch <新分支> [--json]',
-    '  process-assistant pin --repo <产品仓> --component <工艺> (--tag <标签> | --commit <提交号>) [--json]',
+    '  gitmodules-assistant status --repo <产品仓> [--json]',
+    '  gitmodules-assistant check --repo <产品仓> [--json]',
+    '  gitmodules-assistant config --repo <产品仓> [--json]',
+    '  gitmodules-assistant start --repo <产品仓> --component <子模块> --base <分支或标签> --branch <新分支> [--json]',
+    '  gitmodules-assistant pin --repo <产品仓> --component <子模块> (--tag <标签> | --commit <提交号>) [--json]',
     '',
     'start 会先获取 origin，再建立本地分支，不推送。',
     'pin 会更新子模块并只暂存产品仓 gitlink，不提交、不推送、不移动标签。'

@@ -52,7 +52,7 @@
 
 补充操作采集：`b_01_3` 的强制构建、重建和 H750 烧录成功；调试会话完成了启动、断点、线程/栈/寄存器/变量/内存读取、恢复、暂停、单步和停止。`zkz_debug_write` 按默认配置被安全拒绝；两个测试工程都没有工艺子模块，工艺开发分支和固定版本写操作没有真实对象，继续由临时仓库自动测试覆盖。
 
-工艺写采集说明：`b_01_3` 没有 `.gitmodules`，`b_01_4` 中的 `process_screw`、`process_dispense`、`process_weld` 等目录是产品仓普通目录，不是 Git 子模块；Process Assistant 对两处都返回空组件列表。写操作要求组件在产品仓 HEAD 或索引中具有 gitlink，并能检出为独立 Git 仓库。`.gitmodules` 和 `.process-submodules.json` 只负责发现或映射组件，不能把普通目录变成子模块。只读状态、检查和配置不受影响，写工具没有目标是工程结构限制，不是权限问题。
+工艺写采集说明：`b_01_3` 没有 `.gitmodules`，`b_01_4` 中的 `process_screw`、`process_dispense`、`process_weld` 等目录是产品仓普通目录，不是 Git 子模块；Gitmodules Assistant 对两处都返回空组件列表。写操作要求组件在产品仓 HEAD 或索引中具有 gitlink，并能检出为独立 Git 仓库。`.gitmodules` 和 `.gitmodules-assistant.json` 只负责发现或映射组件，不能把普通目录变成子模块。只读状态、检查和配置不受影响，写工具没有目标是工程结构限制，不是权限问题。
 
 ## 已完成的代码清理
 
@@ -65,7 +65,7 @@
 
 - 构建、烧录、调试写和工艺写入口保持独立。
 - 不简化 `zkz-native` 的编码转换、Git 替身和本地配置保护逻辑。
-- 不继续拆分 `Process Assistant`。
+- 不继续拆分 `Gitmodules Assistant`。
 
 后续是否继续合并其余只读工具，依据累计调用数据再决定。
 

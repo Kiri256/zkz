@@ -29,7 +29,7 @@ function formatComponent(component) {
   return lines;
 }
 
-/** 生成完整状态命令文本，返回产品仓和全部工艺组件摘要。 */
+/** 生成完整状态命令文本，返回产品仓和全部子模块摘要。 */
 function formatStatus(status) {
   const lines = ['产品仓: ' + status.productRoot, '组件映射: ' + status.mappingSource];
   for (const component of status.components) lines.push('', ...formatComponent(component));

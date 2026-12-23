@@ -4,7 +4,7 @@
 
 | 扩展 | 命令前缀 | 职责 |
 | --- | --- | --- |
-| `process-assistant` | `processSubmodule.*` | 工艺子模块状态、开发分支、固定版本和环境检查 |
+| `gitmodules-assistant` | `gitmodules.*` | `.gitmodules` 中全部子模块的状态、开发分支、固定版本和环境检查 |
 | `zkz-native` | `zkz-native.*` | UTF-8 真源、编码表、本地配置保护、Keil 编烧树 |
 | `zkz-code` | `zkz-code.*` | 宏表、条件编译折叠、编译数据库、代码校验和配置分析 |
 | `zkz-keil` | `zkz-keil.*` | Keil 编译、J-Link 烧录、Cortex-Debug 和调试 MCP |
@@ -30,7 +30,7 @@
 - `zkz-native`
 - `zkz-code`
 - `zkz-keil`
-- `process-assistant`
+- `gitmodules-assistant`
 
 服务地址会写入当前编辑器的 `.cursor/mcp.json` 或 `.vscode/mcp.json`，并同步到 `.codex/config.toml` 的托管块。
 
@@ -39,7 +39,7 @@
 在仓库根目录执行：
 
 ```powershell
-python .\extensions\package_process_assistant.py
+python .\extensions\package_gitmodules_assistant.py
 python .\extensions\package_zkz_native.py
 python .\extensions\package_zkz_code.py
 python .\extensions\package_zkz_keil.py

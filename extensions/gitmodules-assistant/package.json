@@ -1,0 +1,120 @@
+{
+  "name": "gitmodules-assistant",
+  "displayName": "Gitmodules Assistant",
+  "description": "检查并协助维护产品仓中的全部子模块，版本始终以产品仓 gitlink 为准。",
+  "version": "0.1.18",
+  "publisher": "local",
+  "engines": {
+    "vscode": "^1.80.0"
+  },
+  "categories": [
+    "SCM Providers",
+    "Other"
+  ],
+  "activationEvents": [
+    "onStartupFinished"
+  ],
+  "main": "./src/extension.js",
+  "contributes": {
+    "commands": [
+      {
+        "command": "gitmodules.refresh",
+        "title": "子模块：刷新状态",
+        "icon": "$(refresh)"
+      },
+      {
+        "command": "gitmodules.startDevelopment",
+        "title": "子模块：开始开发",
+        "icon": "$(git-branch)"
+      },
+      {
+        "command": "gitmodules.pinVersion",
+        "title": "子模块：固定版本",
+        "icon": "$(pin)"
+      },
+      {
+        "command": "gitmodules.checkEnvironment",
+        "title": "子模块：检查环境",
+        "icon": "$(checklist)"
+      },
+      {
+        "command": "gitmodules.openDirectory",
+        "title": "子模块：打开目录",
+        "icon": "$(folder-opened)"
+      },
+      {
+        "command": "gitmodules.openChanges",
+        "title": "子模块：打开差异",
+        "icon": "$(diff)"
+      },
+      {
+        "command": "gitmodules.openTerminal",
+        "title": "子模块：打开终端",
+        "icon": "$(terminal)"
+      }
+    ],
+    "configuration": {
+      "title": "子模块流程助手",
+      "properties": {
+        "gitmodules.productRepository": {
+          "type": "string",
+          "default": "",
+          "scope": "window",
+          "description": "产品仓根目录。留空时从当前工作区识别。"
+        }
+      }
+    },
+    "views": {
+      "scm": [
+        {
+          "id": "gitmodules.status",
+          "name": "子模块"
+        }
+      ]
+    },
+    "menus": {
+      "view/title": [
+        {
+          "command": "gitmodules.startDevelopment",
+          "when": "view == gitmodules.status",
+          "group": "navigation@1"
+        },
+        {
+          "command": "gitmodules.pinVersion",
+          "when": "view == gitmodules.status",
+          "group": "navigation@2"
+        },
+        {
+          "command": "gitmodules.checkEnvironment",
+          "when": "view == gitmodules.status",
+          "group": "navigation@3"
+        },
+        {
+          "command": "gitmodules.refresh",
+          "when": "view == gitmodules.status",
+          "group": "navigation@4"
+        }
+      ],
+      "view/item/context": [
+        {
+          "command": "gitmodules.openDirectory",
+          "when": "view == gitmodules.status && viewItem == gitmodules.component",
+          "group": "inline"
+        },
+        {
+          "command": "gitmodules.openChanges",
+          "when": "view == gitmodules.status && viewItem == gitmodules.component",
+          "group": "inline@2"
+        },
+        {
+          "command": "gitmodules.openTerminal",
+          "when": "view == gitmodules.status && viewItem == gitmodules.component",
+          "group": "inline@3"
+        }
+      ]
+    }
+  },
+  "scripts": {
+    "test": "node test/run.js"
+  }
+}

@@ -60,7 +60,7 @@ async function fetchOrigin(submoduleRoot) {
   if (!result.ok) throw new Error('获取 origin 失败: ' + result.stderr.trim());
 }
 
-/** 列出已获取的工艺远程分支和标签，返回用户可明确选择的基础版本。 */
+/** 列出已获取且符合组件规则的远程分支和标签，返回用户可明确选择的基础版本。 */
 async function listRemoteBases(submoduleRoot, component, knownRemoteRefs) {
   const remoteRefs = knownRemoteRefs || await readRemoteRefs(submoduleRoot);
   const [branchResult, tagResult] = await Promise.all([
@@ -73,14 +73,14 @@ async function listRemoteBases(submoduleRoot, component, knownRemoteRefs) {
     if (!ref || ref.endsWith('/HEAD')) continue;
     const name = ref.replace(/^refs\/remotes\/origin\//, '');
     if (!matchesBranch(name, component) || !remoteRefs.has('refs/heads/' + name)) continue;
-    bases.push({ type: 'branch', name, ref, label: name, description: '远程工艺分支 ' + ref });
+    bases.push({ type: 'branch', name, ref, label: name, description: '远程分支 ' + ref });
   }
   for (const line of tagResult.stdout.split(/\r?\n/).filter(Boolean)) {
     const [ref] = line.split('\0');
     if (!ref) continue;
     const name = ref.replace(/^refs\/tags\//, '');
     if (!matchesTag(name, component) || !remoteRefs.has('refs/tags/' + name)) continue;
-    bases.push({ type: 'tag', name, ref, label: name, description: '工艺标签 ' + ref });
+    bases.push({ type: 'tag', name, ref, label: name, description: '远端标签 ' + ref });
   }
   return bases.sort((left, right) => left.type.localeCompare(right.type) || left.label.localeCompare(right.label));
 }
@@ -103,18 +103,18 @@ async function prepareDevelopment(repoRoot, componentName) {
 /** 在已获取的远程基础版本上建立新的本地开发分支，不设置共享上游也不推送。 */
 async function startDevelopment(options) {
   const opts = options || {};
-  if (!opts.repoRoot || !opts.componentName) throw new Error('开始开发需要产品仓和工艺组件');
+  if (!opts.repoRoot || !opts.componentName) throw new Error('开始开发需要产品仓和组件');
   const prepared = opts.prepared || await prepareDevelopment(opts.repoRoot, opts.componentName);
   const component = prepared.component;
   await assertClean(prepared.submoduleRoot);
   const branchName = String(opts.branchName || '').trim();
   if (!branchName) throw new Error('缺少新功能分支名');
   if (!matchesBranch(branchName, component)) {
-    throw new Error('新分支 ' + branchName + ' 不符合工艺分支规则 ' + (component.branchPattern || component.branchPrefix));
+    throw new Error('新分支 ' + branchName + ' 不符合组件分支规则 ' + (component.branchPattern || component.branchPrefix));
   }
   const base = prepared.bases.find((item) => item.ref === opts.baseRef || item.name === opts.baseRef ||
     (item.type === 'branch' && ('origin/' + item.name) === opts.baseRef));
-  if (!base) throw new Error('基础版本不在已获取的工艺分支或标签中: ' + opts.baseRef);
+  if (!base) throw new Error('基础版本不在已获取且符合规则的分支或标签中: ' + opts.baseRef);
   const localExists = await tryGit(prepared.submoduleRoot, ['show-ref', '--verify', '--quiet', 'refs/heads/' + branchName]);
   if (localExists.ok) throw new Error('本地分支已经存在: ' + branchName);
   const remoteExists = await tryGit(prepared.submoduleRoot, ['show-ref', '--verify', '--quiet', 'refs/remotes/origin/' + branchName]);
@@ -152,7 +152,7 @@ async function readRemoteRefs(submoduleRoot) {
   return parseLsRemote(result.stdout);
 }
 
-/** 列出 origin 上符合当前工艺标签前缀的标签，不按版本或时间自动挑选。 */
+/** 列出 origin 上符合当前组件标签规则的标签，不按版本或时间自动挑选。 */
 async function listRemoteTags(submoduleRoot, component, knownRefs) {
   const refs = knownRefs || await readRemoteRefs(submoduleRoot);
   const names = [];
@@ -184,7 +184,7 @@ async function preparePin(repoRoot, componentName) {
 
 /** 验证目标标签确实存在于 origin，且本地标签对象与远端一致，返回其提交号。 */
 async function resolveRemoteTag(submoduleRoot, component, name, remoteRefs) {
-  if (!matchesTag(name, component)) throw new Error('标签 ' + name + ' 不符合工艺标签规则 ' + (component.tagPattern || component.tagPrefix));
+  if (!matchesTag(name, component)) throw new Error('标签 ' + name + ' 不符合组件标签规则 ' + (component.tagPattern || component.tagPrefix));
   const remoteKey = 'refs/tags/' + name;
   const remoteObject = remoteRefs.get(remoteKey);
   if (!remoteObject) throw new Error('标签不在 origin 上: ' + name);
@@ -222,7 +222,7 @@ async function resolveRemoteCommit(submoduleRoot, remoteRefs, input) {
   throw new Error('提交不在已获取的 origin 分支或已核对标签中: ' + value);
 }
 
-/** 解析固定版本目标，区分工艺标签和提交，并完成远端存在性验证。 */
+/** 解析固定版本目标，区分标签和提交，并完成远端存在性验证。 */
 async function resolvePinTarget(submoduleRoot, component, target, remoteRefs) {
   const value = typeof target === 'string' ? target : String(target && target.value || '').trim();
   const type = typeof target === 'object' && target ? target.type : '';
@@ -237,7 +237,7 @@ async function resolvePinTarget(submoduleRoot, component, target, remoteRefs) {
 /** 把子模块切换到指定提交并只暂存产品仓对应 gitlink，不提交或推送。 */
 async function pinVersion(options) {
   const opts = options || {};
-  if (!opts.repoRoot || !opts.componentName) throw new Error('固定版本需要产品仓和工艺组件');
+  if (!opts.repoRoot || !opts.componentName) throw new Error('固定版本需要产品仓和组件');
   const prepared = opts.prepared || await preparePin(opts.repoRoot, opts.componentName);
   await assertClean(prepared.submoduleRoot);
   await fetchOrigin(prepared.submoduleRoot);

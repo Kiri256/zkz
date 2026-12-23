@@ -3,10 +3,11 @@
 const fs = require('fs');
 const path = require('path');
 
-const CONFIG_FILE = '.process-submodules.json';
+const CONFIG_FILE = '.gitmodules-assistant.json';
+const LEGACY_CONFIG_FILE = '.process-submodules.json';
 const GITMODULES_FILE = '.gitmodules';
 const ALLOWED_KEYS = new Set(['name', 'path', 'branchPrefix', 'tagPrefix', 'branchPattern', 'tagPattern']);
-const TOOLBOX_EXTENSIONS = ['zkz-native', 'zkz-code', 'zkz-keil', 'process-assistant'];
+const TOOLBOX_EXTENSIONS = ['zkz-native', 'zkz-code', 'zkz-keil', 'gitmodules-assistant'];
 const COMPONENT_CACHE_LIMIT = 16;
 const componentCache = new Map();
 
@@ -57,7 +58,39 @@ function parseGitmodules(text) {
   return entries.filter((item) => item.path);
 }
 
-/** 按 process_<name> 约定从 .gitmodules 发现组件，返回组件、文件和是否存在。配置层调用。 */
+/** 清理子模块名称中的控制字符，无法得到名称时返回空字符串；配置层调用。 */
+function cleanComponentName(value) {
+  return String(value || '').replace(/[\x00-\x1f\x7f]+/g, ' ').trim();
+}
+
+/** 规范化 .gitmodules 中的子模块路径，非法路径报错；配置层调用。 */
+function normalizeSubmodulePath(value) {
+  const rel = String(value || '').trim().replace(/\\/g, '/').replace(/^\.\//, '').replace(/\/+$/, '');
+  if (!rel || rel.startsWith('/') || /^[A-Za-z]:/.test(rel) || rel.split('/').some((part) => !part || part === '.' || part === '..')) {
+    throw new Error(GITMODULES_FILE + ' 包含无效子模块路径: ' + String(value || ''));
+  }
+  return rel;
+}
+
+/** 为一组 .gitmodules 条目分配唯一组件名，重名时改用完整路径；配置层调用。 */
+function assignComponentNames(entries) {
+  const counts = new Map();
+  for (const entry of entries) counts.set(entry.name, (counts.get(entry.name) || 0) + 1);
+  const used = new Set();
+  for (const entry of entries) {
+    let name = counts.get(entry.name) > 1 ? entry.path : entry.name;
+    if (used.has(name)) {
+      const base = name;
+      let suffix = 2;
+      do { name = base + ' (' + suffix++ + ')'; } while (used.has(name));
+    }
+    entry.name = name;
+    used.add(name);
+  }
+  return entries;
+}
+
+/** 从 .gitmodules 发现全部子模块，返回组件、文件和是否存在；配置层调用。 */
 function componentsFromGitmodules(repoRoot) {
   const file = path.join(path.resolve(repoRoot), GITMODULES_FILE);
   if (!fs.existsSync(file)) return { exists: false, file: '', components: [] };
@@ -66,15 +99,21 @@ function componentsFromGitmodules(repoRoot) {
   catch (error) { throw new Error('无法读取 ' + GITMODULES_FILE + ': ' + error.message); }
   const byPath = new Map();
   for (const entry of parseGitmodules(text)) {
-    const rel = entry.path.replace(/\\/g, '/').replace(/^\.\//, '').replace(/\/+$/, '');
+    const rel = normalizeSubmodulePath(entry.path);
     const parts = rel.split('/');
-    if (parts.length !== 1) continue;
-    const match = /^process_([A-Za-z0-9_-]+)$/.exec(parts[0]);
-    if (!match) continue;
-    const name = match[1];
-    byPath.set(parts[0], { name, path: parts[0], branchPrefix: name, tagPrefix: name + '-v' });
+    const base = parts[parts.length - 1];
+    const match = /^process_([A-Za-z0-9_-]+)$/.exec(base);
+    const name = match ? match[1] : cleanComponentName(entry.section) || cleanComponentName(base);
+    if (!name) throw new Error(GITMODULES_FILE + ' 中的子模块缺少名称: ' + rel);
+    byPath.set(rel, {
+      name,
+      path: rel,
+      branchPrefix: match ? name : '',
+      tagPrefix: match ? name + '-v' : ''
+    });
   }
-  return { exists: true, file, components: Array.from(byPath.values()).sort((a, b) => a.path.localeCompare(b.path)) };
+  const components = Array.from(byPath.values()).sort((a, b) => a.path.localeCompare(b.path));
+  return { exists: true, file, components: assignComponentNames(components) };
 }
 
 /** 校验一个组件映射只包含目录与分支、标签前缀；配置层调用。 */
@@ -89,10 +128,8 @@ function validateComponent(value, index) {
   const tagPrefix = String(value.tagPrefix || '').trim();
   const branchPattern = String(value.branchPattern || '').trim();
   const tagPattern = String(value.tagPattern || '').trim();
-  if (!/^[A-Za-z0-9_-]+$/.test(name)) throw new Error('组件名称无效: ' + name);
+  if (!name || /[\x00-\x1f\x7f]/.test(name)) throw new Error('组件名称无效: ' + name);
   if (!rel || rel.startsWith('/') || /^[A-Za-z]:/.test(rel) || rel.split('/').some((part) => !part || part === '.' || part === '..')) throw new Error('组件目录必须是产品仓内的相对路径: ' + rel);
-  if (!branchPrefix && !branchPattern) throw new Error('组件 ' + name + ' 缺少分支前缀或 branchPattern');
-  if (!tagPrefix && !tagPattern) throw new Error('组件 ' + name + ' 缺少标签前缀或 tagPattern');
   for (const [label, pattern] of [['branchPattern', branchPattern], ['tagPattern', tagPattern]]) {
     if (!pattern) continue;
     try { new RegExp(pattern); }
@@ -131,7 +168,8 @@ function fileSignature(file) {
 /** 返回组件配置缓存键，文件内容状态变化时自然失效。配置缓存调用。 */
 function componentCacheKey(repoRoot) {
   const root = path.resolve(repoRoot);
-  return root + '\0' + fileSignature(path.join(root, GITMODULES_FILE)) + '\0' + fileSignature(path.join(root, CONFIG_FILE));
+  return root + '\0' + fileSignature(path.join(root, GITMODULES_FILE)) + '\0' +
+    fileSignature(path.join(root, CONFIG_FILE)) + '\0' + fileSignature(path.join(root, LEGACY_CONFIG_FILE));
 }
 
 /** 复制组件缓存结果，避免调用方修改污染内存缓存。配置层调用。 */
@@ -154,8 +192,11 @@ function resolveComponents(repoRoot) {
     componentCache.set(key, hit);
     return cloneComponentResult(hit);
   }
-  const file = path.join(root, CONFIG_FILE);
-  const manifestExists = fs.existsSync(file);
+  const primaryFile = path.join(root, CONFIG_FILE);
+  const legacyFile = path.join(root, LEGACY_CONFIG_FILE);
+  const file = fs.existsSync(primaryFile) ? primaryFile : (fs.existsSync(legacyFile) ? legacyFile : '');
+  const manifestExists = !!file;
+  const manifestName = file ? path.basename(file) : CONFIG_FILE;
   const discovered = componentsFromGitmodules(root);
   const merged = discovered.components.slice();
   const overrides = [];
@@ -163,9 +204,9 @@ function resolveComponents(repoRoot) {
   if (manifestExists) {
     let parsed;
     try { parsed = JSON.parse(fs.readFileSync(file, 'utf8')); }
-    catch (error) { throw new Error('无法解析 ' + CONFIG_FILE + ': ' + error.message); }
+    catch (error) { throw new Error('无法解析 ' + manifestName + ': ' + error.message); }
     if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed) || Object.keys(parsed).some((item) => item !== 'components')) {
-      throw new Error(CONFIG_FILE + ' 只能包含 components 字段');
+      throw new Error(manifestName + ' 只能包含 components 字段');
     }
     for (const component of validateComponents(parsed.components)) {
       const byPath = merged.findIndex((item) => item.path.toLowerCase() === component.path.toLowerCase());
@@ -221,7 +262,7 @@ function configReport(repoRoot) {
 /** 按名称查找组件，不存在时给出明确错误；命令层和扩展宿主调用。 */
 function findComponent(loaded, name) {
   const component = loaded.components.find((item) => item.name === name);
-  if (!component) throw new Error('未知工艺组件: ' + name);
+  if (!component) throw new Error('未知子模块: ' + name);
   return component;
 }
 
@@ -229,7 +270,17 @@ function findComponent(loaded, name) {
 function matchesRule(name, prefix, pattern) {
   if (!name) return false;
   if (pattern) return new RegExp(pattern).test(String(name));
-  return prefix ? String(name).startsWith(prefix) : false;
+  return prefix ? String(name).startsWith(prefix) : true;
+}
+
+/** 判断组件是否声明分支规则，只有声明者参与跨组件前缀归属判断；检查层调用。 */
+function hasBranchRule(component) {
+  return !!(component && (component.branchPrefix || component.branchPattern));
+}
+
+/** 判断组件是否声明标签规则，只有声明者参与跨组件前缀归属判断；检查层调用。 */
+function hasTagRule(component) {
+  return !!(component && (component.tagPrefix || component.tagPattern));
 }
 
 /** 判断分支名是否符合组件配置规则。状态与动作层调用。 */
@@ -250,8 +301,8 @@ function looksLikeToolboxRoot(root) {
 }
 
 module.exports = {
-  CONFIG_FILE, GITMODULES_FILE,
+  CONFIG_FILE, LEGACY_CONFIG_FILE, GITMODULES_FILE,
   parseGitmodules, componentsFromGitmodules, validateComponents,
   loadComponents, resolveComponents, configReport, findComponent,
-  matchesBranch, matchesTag, looksLikeToolboxRoot
+  matchesBranch, matchesTag, hasBranchRule, hasTagRule, looksLikeToolboxRoot
 };

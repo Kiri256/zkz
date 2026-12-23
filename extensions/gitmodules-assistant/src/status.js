@@ -78,7 +78,7 @@ async function mapLimited(items, limit, worker) {
   return out;
 }
 
-/** 读取单个工艺组件的 gitlink、子模块和工作区状态，失败时保留可诊断信息。 */
+/** 读取单个子模块组件的 gitlink、子模块和工作区状态，失败时保留可诊断信息。 */
 async function readComponentStatus(productRoot, component, loadedGitlink) {
   const absolutePath = inside(productRoot, component.path);
   const gitlink = loadedGitlink || await readGitlinks(productRoot, component.path);
@@ -114,7 +114,7 @@ async function readComponentStatus(productRoot, component, loadedGitlink) {
   };
 }
 
-/** 读取产品仓及全部工艺组件状态，只访问本地 Git 引用且不获取远程。 */
+/** 读取产品仓及全部子模块状态，只访问本地 Git 引用且不获取远程。 */
 async function buildStatus(repoRoot) {
   const started = startTimer();
   const productRoot = await findGitRoot(repoRoot);

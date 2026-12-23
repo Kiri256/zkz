@@ -14,7 +14,7 @@ git diff --check
 
 `test_all.js` 会依次运行四个扩展的测试：
 
-- `process-assistant`
+- `gitmodules-assistant`
 - `zkz-native`
 - `zkz-code`
 - `zkz-keil`
@@ -26,10 +26,10 @@ git diff --check
 3. 确认四个扩展出现在扩展列表，命令和 MCP 服务名正确。
 4. 打开产品仓，确认 `.vscode/mcp.json` 或 `.cursor/mcp.json` 以及 `.codex/config.toml` 已生成四个服务。
 
-## Process Assistant
+## Gitmodules Assistant
 
 - 在根目录 `.gitmodules` 添加 `process_<name>` 后，能自动识别工艺、路径、分支前缀和标签前缀。
-- `.process-submodules.json` 可覆盖默认前缀或加入非约定路径。
+- `.gitmodules-assistant.json` 可覆盖默认前缀或加入非约定路径；没有新文件时读取旧文件 `.process-submodules.json`。
 - 状态视图显示 gitlink、实际提交、分支、标签、上游和未提交修改。
 - 环境检查识别缺失 gitlink、未初始化子模块、脏工作区、错误前缀和未推送提交。
 - 开始开发基于指定远端分支或标签创建本地分支，不推送。

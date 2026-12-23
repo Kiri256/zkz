@@ -4,7 +4,7 @@ const fs = require('fs');
 const path = require('path');
 const vscode = require('vscode');
 const { findGitRoot } = require('./git');
-const { CONFIG_FILE, GITMODULES_FILE, looksLikeToolboxRoot } = require('./config');
+const { CONFIG_FILE, GITMODULES_FILE, matchesBranch, looksLikeToolboxRoot } = require('./config');
 const { buildStatus } = require('./status');
 const { prepareDevelopment, startDevelopment, preparePin, pinVersion } = require('./actions');
 const { checkEnvironment } = require('./environment');
@@ -13,9 +13,9 @@ const { StatusTreeProvider } = require('./view');
 const loadShared = require('./load_shared');
 const { MCP_TOOLS, invokeMcpTool } = require('./mcp');
 
-const MCP_NAME = 'process-assistant';
+const MCP_NAME = 'gitmodules-assistant';
 
-/** 把用户选择、树节点或组件名统一成工艺组件名称；扩展宿主线程调用。 */
+/** 把用户选择、树节点或组件名统一成组件名称；扩展宿主线程调用。 */
 function componentNameFrom(arg) {
   if (typeof arg === 'string') return arg;
   if (arg && typeof arg.componentName === 'string') return arg.componentName;
@@ -30,14 +30,17 @@ function looksLikeProduct(root) {
 
 /** 从配置或工作区中确定唯一产品仓，多候选时允许用户明确选择；扩展宿主线程调用。 */
 async function resolveProductRoot(interactive) {
-  const configured = String(vscode.workspace.getConfiguration('processSubmodule').get('productRepository') || '').trim();
+  const configured = String(
+    vscode.workspace.getConfiguration('gitmodules').get('productRepository') ||
+    vscode.workspace.getConfiguration('processSubmodule').get('productRepository') || ''
+  ).trim();
   if (configured) {
     const folders = vscode.workspace.workspaceFolders || [];
     const candidate = path.isAbsolute(configured)
       ? configured
       : (folders.length ? path.resolve(folders[0].uri.fsPath, configured) : path.resolve(configured));
     const root = await findGitRoot(candidate);
-    if (!root) throw new Error('processSubmodule.productRepository 不是 Git 产品仓: ' + candidate);
+    if (!root) throw new Error('gitmodules.productRepository 不是 Git 产品仓: ' + candidate);
     return root;
   }
   const folders = vscode.workspace.workspaceFolders || [];
@@ -50,7 +53,7 @@ async function resolveProductRoot(interactive) {
   const preferred = productRoots.filter(looksLikeProduct);
   if (preferred.length === 1) return preferred[0];
   if (productRoots.length === 1) return productRoots[0];
-  if (!interactive) throw new Error('无法唯一识别产品仓，请打开产品仓或设置 processSubmodule.productRepository');
+  if (!interactive) throw new Error('无法唯一识别产品仓，请打开产品仓或设置 gitmodules.productRepository');
   if (productRoots.length) {
     const picked = await vscode.window.showQuickPick(productRoots.map((root) => ({ label: path.basename(root), description: root, root })), {
       placeHolder: '选择产品仓（gitlink 所在仓库）'
@@ -65,7 +68,7 @@ async function resolveProductRoot(interactive) {
   return root;
 }
 
-/** 弹出工艺组件选择器，返回用户确认的组件名称；扩展宿主线程调用。 */
+/** 弹出组件选择器，返回用户确认的组件名称；扩展宿主线程调用。 */
 async function pickComponent(repoRoot, placeHolder) {
   const status = await buildStatus(repoRoot);
   const picked = await vscode.window.showQuickPick(status.components.map((item) => ({
@@ -73,7 +76,7 @@ async function pickComponent(repoRoot, placeHolder) {
     description: item.path,
     detail: item.initialized ? '已初始化' : '缺少或尚未初始化',
     componentName: item.name
-  })), { placeHolder: placeHolder || '选择工艺组件' });
+  })), { placeHolder: placeHolder || '选择子模块' });
   return picked ? picked.componentName : '';
 }
 
@@ -103,18 +106,18 @@ async function componentContext(repoRoot, componentName, provider) {
   const status = provider.status && provider.status.productRoot.toLowerCase() === repoRoot.toLowerCase()
     ? provider.status : await buildStatus(repoRoot);
   const component = status.components.find((item) => item.name === componentName);
-  if (!component) throw new Error('未知工艺组件: ' + componentName);
+  if (!component) throw new Error('未知子模块: ' + componentName);
   return { status, component };
 }
 
-/** 开始开发交互流程：选择工艺、获取远程、选择基础和输入新分支；扩展宿主线程调用。 */
+/** 开始开发交互流程：选择子模块、获取远程、选择基础和输入新分支；扩展宿主线程调用。 */
 async function startDevelopmentFlow(provider) {
   const repoRoot = await resolveProductRoot(true);
   if (!repoRoot) return null;
-  const componentName = await pickComponent(repoRoot, '选择要开始开发的工艺');
+  const componentName = await pickComponent(repoRoot, '选择要开始开发的子模块');
   if (!componentName) return null;
-  const prepared = await withProgress('获取 ' + componentName + ' 的远程工艺分支和标签', () => prepareDevelopment(repoRoot, componentName));
-  if (!prepared.bases.length) throw new Error('没有找到符合工艺前缀的远程分支或标签');
+  const prepared = await withProgress('获取 ' + componentName + ' 的远程分支和标签', () => prepareDevelopment(repoRoot, componentName));
+  if (!prepared.bases.length) throw new Error('没有找到符合组件规则的远程分支或标签');
   const base = await vscode.window.showQuickPick(prepared.bases.map((item) => ({
     label: item.label,
     description: item.type === 'branch' ? '分支' : '标签',
@@ -122,20 +125,23 @@ async function startDevelopmentFlow(provider) {
     base: item
   })), { placeHolder: '选择开发基础分支或标签；插件不会自动跟随它' });
   if (!base) return null;
+  const branchRule = prepared.component.branchPattern
+    ? '并符合模式 ' + prepared.component.branchPattern
+    : prepared.component.branchPrefix ? '并以 ' + prepared.component.branchPrefix + ' 开头' : '';
   const branchName = await vscode.window.showInputBox({
     title: '新功能分支',
-    prompt: '输入新的本地开发分支名，必须以 ' + prepared.component.branchPrefix + ' 开头',
-    placeHolder: prepared.component.branchPrefix + '-feature',
+    prompt: '输入新的本地开发分支名' + branchRule,
+    placeHolder: (prepared.component.branchPrefix || prepared.component.name) + '-feature',
     ignoreFocusOut: true,
     validateInput: (value) => {
       const text = String(value || '').trim();
       if (!text) return '请输入分支名';
-      if (!text.startsWith(prepared.component.branchPrefix)) return '分支必须以 ' + prepared.component.branchPrefix + ' 开头';
+      if (!matchesBranch(text, prepared.component)) return '分支不符合组件规则' + (branchRule ? '：' + branchRule : '');
       return '';
     }
   });
   if (!branchName) return null;
-  const result = await withProgress('建立工艺开发分支', () => startDevelopment({
+  const result = await withProgress('建立开发分支', () => startDevelopment({
     repoRoot, componentName, prepared, baseRef: base.base.ref, branchName: branchName.trim()
   }));
   await refreshStatus(provider, false);
@@ -147,7 +153,7 @@ async function startDevelopmentFlow(provider) {
 async function pinVersionFlow(provider) {
   const repoRoot = await resolveProductRoot(true);
   if (!repoRoot) return null;
-  const componentName = await pickComponent(repoRoot, '选择要固定版本的工艺');
+  const componentName = await pickComponent(repoRoot, '选择要固定版本的子模块');
   if (!componentName) return null;
   const prepared = await withProgress('获取 ' + componentName + ' 的远程标签和提交引用', () => preparePin(repoRoot, componentName));
   const items = [
@@ -196,7 +202,7 @@ async function checkEnvironmentFlow(provider, output) {
 async function openDirectory(arg, provider) {
   const repoRoot = await resolveProductRoot(true);
   if (!repoRoot) return;
-  const name = componentNameFrom(arg) || await pickComponent(repoRoot, '选择要打开的工艺目录');
+  const name = componentNameFrom(arg) || await pickComponent(repoRoot, '选择要打开的子模块目录');
   if (!name) return;
   const { component } = await componentContext(repoRoot, name, provider);
   if (!component.directoryExists) throw new Error('子模块目录不存在: ' + component.path);
@@ -207,11 +213,11 @@ async function openDirectory(arg, provider) {
 async function openTerminal(arg, provider) {
   const repoRoot = await resolveProductRoot(true);
   if (!repoRoot) return;
-  const name = componentNameFrom(arg) || await pickComponent(repoRoot, '选择要打开终端的工艺');
+  const name = componentNameFrom(arg) || await pickComponent(repoRoot, '选择要打开终端的子模块');
   if (!name) return;
   const { component } = await componentContext(repoRoot, name, provider);
   if (!component.initialized) throw new Error('子模块缺少或尚未初始化: ' + component.path);
-  const terminal = vscode.window.createTerminal({ name: '工艺 ' + component.name, cwd: component.absolutePath });
+  const terminal = vscode.window.createTerminal({ name: '子模块 ' + component.name, cwd: component.absolutePath });
   terminal.show();
 }
 
@@ -219,11 +225,11 @@ async function openTerminal(arg, provider) {
 async function openChanges(arg, provider) {
   const repoRoot = await resolveProductRoot(true);
   if (!repoRoot) return;
-  const name = componentNameFrom(arg) || await pickComponent(repoRoot, '选择要查看差异的工艺');
+  const name = componentNameFrom(arg) || await pickComponent(repoRoot, '选择要查看差异的子模块');
   if (!name) return;
   const freshStatus = await buildStatus(repoRoot);
   const component = freshStatus.components.find((item) => item.name === name);
-  if (!component) throw new Error('未知工艺组件: ' + name);
+  if (!component) throw new Error('未知子模块: ' + name);
   if (!component.initialized) throw new Error('子模块缺少或尚未初始化: ' + component.path);
   const files = component.repository.changes.files;
   if (!files.length) {
@@ -262,7 +268,7 @@ function guarded(handler) {
     try { return await handler(...args); }
     catch (error) {
       const message = error && error.message ? error.message : String(error);
-      vscode.window.showErrorMessage('工艺子模块：' + message);
+      vscode.window.showErrorMessage('子模块：' + message);
       return null;
     }
   };
@@ -276,40 +282,42 @@ async function startProcessMcp(context, provider) {
     const currentRoot = await resolveProductRoot(false);
     if (!currentRoot) throw new Error('无法唯一识别产品仓');
     const result = await invokeMcpTool(name, args, currentRoot);
-    if (name === 'process_submodule_start_development' || name === 'process_submodule_pin_version') {
+    if (name === 'gitmodules_start_development' || name === 'gitmodules_pin_version') {
       await refreshStatus(provider, false);
     }
     return result;
   };
   return loadShared('agent_mcp').startAgentBridge(vscode, context, {
     name: MCP_NAME,
-    legacyNames: ['process-submodule-assistant'],
+    legacyNames: ['process-assistant', 'process-submodule-assistant'],
     roots: [repoRoot],
     tools: MCP_TOOLS,
     invoke
   });
 }
 
-/** 激活工艺子模块扩展，注册状态视图、流程命令和刷新事件；扩展宿主线程调用。 */
+/** 激活子模块扩展，注册状态视图、流程命令和刷新事件；扩展宿主线程调用。 */
 function activate(context) {
   const provider = new StatusTreeProvider();
-  const output = vscode.window.createOutputChannel('工艺子模块流程助手');
-  const tree = vscode.window.createTreeView('processSubmodule.status', { treeDataProvider: provider, showCollapseAll: true });
+  const output = vscode.window.createOutputChannel('子模块流程助手');
+  const tree = vscode.window.createTreeView('gitmodules.status', { treeDataProvider: provider, showCollapseAll: true });
   context.subscriptions.push(provider, output, tree);
-  context.subscriptions.push(vscode.commands.registerCommand('processSubmodule.refresh', guarded(async () => {
+  context.subscriptions.push(vscode.commands.registerCommand('gitmodules.refresh', guarded(async () => {
     const result = await refreshStatus(provider, true);
-    if (result) vscode.window.showInformationMessage('工艺子模块状态已刷新。');
+    if (result) vscode.window.showInformationMessage('子模块状态已刷新。');
     return result;
   })));
-  context.subscriptions.push(vscode.commands.registerCommand('processSubmodule.startDevelopment', guarded(() => startDevelopmentFlow(provider))));
-  context.subscriptions.push(vscode.commands.registerCommand('processSubmodule.pinVersion', guarded(() => pinVersionFlow(provider))));
-  context.subscriptions.push(vscode.commands.registerCommand('processSubmodule.checkEnvironment', guarded(() => checkEnvironmentFlow(provider, output))));
-  context.subscriptions.push(vscode.commands.registerCommand('processSubmodule.openDirectory', guarded((arg) => openDirectory(arg, provider))));
-  context.subscriptions.push(vscode.commands.registerCommand('processSubmodule.openChanges', guarded((arg) => openChanges(arg, provider))));
-  context.subscriptions.push(vscode.commands.registerCommand('processSubmodule.openTerminal', guarded((arg) => openTerminal(arg, provider))));
+  context.subscriptions.push(vscode.commands.registerCommand('gitmodules.startDevelopment', guarded(() => startDevelopmentFlow(provider))));
+  context.subscriptions.push(vscode.commands.registerCommand('gitmodules.pinVersion', guarded(() => pinVersionFlow(provider))));
+  context.subscriptions.push(vscode.commands.registerCommand('gitmodules.checkEnvironment', guarded(() => checkEnvironmentFlow(provider, output))));
+  context.subscriptions.push(vscode.commands.registerCommand('gitmodules.openDirectory', guarded((arg) => openDirectory(arg, provider))));
+  context.subscriptions.push(vscode.commands.registerCommand('gitmodules.openChanges', guarded((arg) => openChanges(arg, provider))));
+  context.subscriptions.push(vscode.commands.registerCommand('gitmodules.openTerminal', guarded((arg) => openTerminal(arg, provider))));
   context.subscriptions.push(vscode.workspace.onDidChangeWorkspaceFolders(() => { void refreshStatus(provider, false); }));
   context.subscriptions.push(vscode.workspace.onDidChangeConfiguration((event) => {
-    if (event.affectsConfiguration('processSubmodule.productRepository')) void refreshStatus(provider, false);
+    if (event.affectsConfiguration('gitmodules.productRepository') || event.affectsConfiguration('processSubmodule.productRepository')) {
+      void refreshStatus(provider, false);
+    }
   }));
   void refreshStatus(provider, false);
   void startProcessMcp(context, provider).catch(() => { /* MCP 不可用时仍保留命令、状态视图和独立 CLI */ });

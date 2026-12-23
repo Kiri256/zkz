@@ -8,7 +8,7 @@ function detailItem(label, description, icon) {
   const item = new vscode.TreeItem(label, vscode.TreeItemCollapsibleState.None);
   item.description = description || '';
   item.iconPath = new vscode.ThemeIcon(icon || 'circle-small');
-  item.contextValue = 'processSubmodule.detail';
+  item.contextValue = 'gitmodules.detail';
   return item;
 }
 
@@ -29,13 +29,13 @@ function componentIcon(component, issues) {
   return 'repo';
 }
 
-/** 构造一个工艺组件的根节点，包含状态摘要和菜单上下文。 */
+/** 构造一个子模块组件的根节点，包含状态摘要和菜单上下文。 */
 function componentItem(component, issues) {
   const item = new vscode.TreeItem(component.name, vscode.TreeItemCollapsibleState.Collapsed);
-  item.id = 'processSubmodule:' + component.name;
+  item.id = 'gitmodules:' + component.name;
   item.description = componentDescription(component);
   item.iconPath = new vscode.ThemeIcon(componentIcon(component, issues));
-  item.contextValue = 'processSubmodule.component';
+  item.contextValue = 'gitmodules.component';
   item.componentName = component.name;
   const problemLines = issues.filter((entry) => entry.component === component.name).map((entry) => '- ' + entry.message);
   item.tooltip = new vscode.MarkdownString('**' + component.name + '**\n\n路径：`' + component.path + '`' + (problemLines.length ? '\n\n' + problemLines.join('\n') : ''));
@@ -95,7 +95,7 @@ class StatusTreeProvider {
       if (this.error) {
         const item = new vscode.TreeItem('无法读取产品仓', vscode.TreeItemCollapsibleState.None);
         item.description = this.error;
-        item.contextValue = 'processSubmodule.message';
+        item.contextValue = 'gitmodules.message';
         return [item];
       }
       if (!this.status) return [];
