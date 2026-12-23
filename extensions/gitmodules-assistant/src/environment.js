@@ -8,11 +8,12 @@ function addIssue(issues, component, severity, code, message) {
   issues.push({ component: component.name, path: component.path, severity, code, message });
 }
 
-/** 检查单个组件并生成错误、警告和提示，只根据本地信息判断。 */
-function checkComponent(status, allComponents, issues) {
+/** 检查单个组件并生成错误、警告和提示，只根据指定模式和本地信息判断。 */
+function checkComponent(status, allComponents, issues, mode) {
   const component = status;
   const repo = status.repository;
   if (!status.gitlink.committed && !status.gitlink.staged) {
+    if (!status.required) return;
     addIssue(issues, component, 'error', 'missing-gitlink', '产品仓缺少 ' + status.path + ' 的 gitlink');
   }
   if (!status.directoryExists || !status.initialized) {
@@ -23,8 +24,10 @@ function checkComponent(status, allComponents, issues) {
     addIssue(issues, component, 'warning', 'pending-pin', '产品仓已暂存新的 gitlink，尚未提交');
   }
   if (status.expectedPin && status.relation.actual && !status.relation.expectedMatches) {
-    addIssue(issues, component, 'error', 'pin-mismatch',
-      '子模块实际提交 ' + status.relation.actual.slice(0, 8) + ' 与产品仓固定提交 ' + status.expectedPin.slice(0, 8) + ' 不一致');
+    addIssue(issues, component, mode === 'development' ? 'info' : 'error', 'pin-mismatch',
+      (mode === 'development' ? '开发中子模块实际提交 ' : '子模块实际提交 ') + status.relation.actual.slice(0, 8) +
+      (mode === 'development' ? ' 暂时不同于产品仓固定提交 ' : ' 与产品仓固定提交 ') + status.expectedPin.slice(0, 8) +
+      (mode === 'development' ? '，交付前需要固定' : ' 不一致'));
   }
   if (repo.changes.tracked) {
     addIssue(issues, component, 'warning', 'dirty', '子模块有 ' + repo.changes.tracked + ' 项未提交修改');
@@ -62,16 +65,27 @@ function checkComponent(status, allComponents, issues) {
   }
 }
 
+/** 规范检查模式，缺省按严格交付模式检查；检查层调用。 */
+function checkMode(options) {
+  const mode = options && typeof options === 'object' ? String(options.mode || '') : '';
+  if (!mode) return 'delivery';
+  if (mode !== 'development' && mode !== 'delivery') throw new Error('检查模式必须是 development 或 delivery');
+  return mode;
+}
+
 /** 汇总一个状态快照中的全部环境问题，返回无序但按组件组织的报告。 */
-function inspectStatus(status) {
+function inspectStatus(status, options) {
+  const mode = checkMode(options);
   const issues = [];
-  for (const component of status.components) checkComponent(component, status.components, issues);
+  for (const component of status.components) checkComponent(component, status.components, issues, mode);
   const counts = { error: 0, warning: 0, info: 0 };
   for (const issue of issues) counts[issue.severity] += 1;
   return {
     generatedAt: status.generatedAt,
     productRoot: status.productRoot,
     mappingSource: status.mappingSource,
+    mode,
+    remoteChecked: false,
     counts,
     ok: counts.error === 0 && counts.warning === 0,
     issues
@@ -79,9 +93,9 @@ function inspectStatus(status) {
 }
 
 /** 读取当前仓库状态并生成环境检查报告，不获取远程也不修改仓库。 */
-async function checkEnvironment(repoRoot, existingStatus) {
+async function checkEnvironment(repoRoot, existingStatus, options) {
   const status = existingStatus || await buildStatus(repoRoot);
-  return inspectStatus(status);
+  return inspectStatus(status, options);
 }
 
 module.exports = { checkEnvironment, inspectStatus };

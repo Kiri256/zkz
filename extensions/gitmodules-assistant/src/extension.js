@@ -6,7 +6,7 @@ const vscode = require('vscode');
 const { findGitRoot } = require('./git');
 const { CONFIG_FILE, GITMODULES_FILE, matchesBranch, looksLikeToolboxRoot } = require('./config');
 const { buildStatus } = require('./status');
-const { prepareDevelopment, startDevelopment, preparePin, pinVersion } = require('./actions');
+const { prepareDevelopment, startDevelopment, resumeDevelopment, preparePin, pinVersion } = require('./actions');
 const { checkEnvironment } = require('./environment');
 const { formatEnvironment } = require('./format');
 const { StatusTreeProvider } = require('./view');
@@ -86,12 +86,12 @@ function withProgress(title, task) {
 }
 
 /** 运行状态刷新，只读读取本地 Git 信息并更新原生 TreeView；扩展宿主线程调用。 */
-async function refreshStatus(provider, interactive) {
+async function refreshStatus(provider, interactive, checkModeName) {
   try {
     const repoRoot = await resolveProductRoot(!!interactive);
     if (!repoRoot) return null;
     const status = await buildStatus(repoRoot);
-    const report = await checkEnvironment(repoRoot, status);
+    const report = await checkEnvironment(repoRoot, status, { mode: checkModeName || 'delivery' });
     provider.setSnapshot(status, report, '');
     return { status, report };
   } catch (error) {
@@ -149,6 +149,28 @@ async function startDevelopmentFlow(provider) {
   return result;
 }
 
+/** 选择已有本地分支并从固定提交恢复开发，不获取或修改上游；扩展宿主线程调用。 */
+async function resumeBranchFlow(provider, arg) {
+  const repoRoot = await resolveProductRoot(true);
+  if (!repoRoot) return null;
+  const componentName = componentNameFrom(arg) || await pickComponent(repoRoot, '选择要恢复开发分支的子模块');
+  if (!componentName) return null;
+  const { component } = await componentContext(repoRoot, componentName, provider);
+  if (!component.initialized) throw new Error('子模块缺少或尚未初始化: ' + component.path);
+  const branches = component.repository.allBranches.filter((name) => matchesBranch(name, component));
+  if (!branches.length) throw new Error('没有找到符合组件规则的本地开发分支');
+  const picked = await vscode.window.showQuickPick(branches.map((name) => ({
+    label: name,
+    description: component.repository.branch && component.repository.branch.name === name ? '当前分支' : '本地分支',
+    branch: name
+  })), { placeHolder: '选择要恢复的本地开发分支' });
+  if (!picked) return null;
+  const result = await resumeDevelopment({ repoRoot, componentName, branchName: picked.branch });
+  await refreshStatus(provider, false);
+  vscode.window.showInformationMessage(result.changed ? '已恢复到分支 ' + result.branch + '。' : '当前已经位于分支 ' + result.branch + '。');
+  return result;
+}
+
 /** 固定版本交互流程：获取远程、选择远端标签或输入提交并暂存 gitlink；扩展宿主线程调用。 */
 async function pinVersionFlow(provider) {
   const repoRoot = await resolveProductRoot(true);
@@ -185,7 +207,12 @@ async function pinVersionFlow(provider) {
 async function checkEnvironmentFlow(provider, output) {
   const repoRoot = await resolveProductRoot(true);
   if (!repoRoot) return null;
-  const result = await refreshStatus(provider, true);
+  const picked = await vscode.window.showQuickPick([
+    { label: '交付检查', description: '固定值不一致按错误处理', mode: 'delivery' },
+    { label: '开发检查', description: '开发提交尚未固定时只作提示', mode: 'development' }
+  ], { placeHolder: '选择检查模式' });
+  if (!picked) return null;
+  const result = await refreshStatus(provider, true, picked.mode);
   if (!result) return null;
   const report = result.report;
   output.clear();
@@ -308,6 +335,7 @@ function activate(context) {
     return result;
   })));
   context.subscriptions.push(vscode.commands.registerCommand('gitmodules.startDevelopment', guarded(() => startDevelopmentFlow(provider))));
+  context.subscriptions.push(vscode.commands.registerCommand('gitmodules.resumeBranch', guarded((arg) => resumeBranchFlow(provider, arg))));
   context.subscriptions.push(vscode.commands.registerCommand('gitmodules.pinVersion', guarded(() => pinVersionFlow(provider))));
   context.subscriptions.push(vscode.commands.registerCommand('gitmodules.checkEnvironment', guarded(() => checkEnvironmentFlow(provider, output))));
   context.subscriptions.push(vscode.commands.registerCommand('gitmodules.openDirectory', guarded((arg) => openDirectory(arg, provider))));

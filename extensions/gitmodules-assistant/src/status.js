@@ -93,6 +93,7 @@ async function readComponentStatus(productRoot, component, loadedGitlink) {
   return {
     name: component.name,
     path: component.path,
+    required: component.required !== false,
     absolutePath,
     branchPrefix: component.branchPrefix,
     tagPrefix: component.tagPrefix,
@@ -133,6 +134,7 @@ async function buildStatus(repoRoot) {
   const result = {
     generatedAt: new Date().toISOString(),
     productRoot,
+    remoteChecked: false,
     mappingSource: loaded.source,
     mappingFile: loaded.file,
     components

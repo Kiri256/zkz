@@ -9,7 +9,7 @@ function shortCommit(value) {
 function formatComponent(component) {
   const lines = [];
   const repo = component.repository;
-  lines.push('[' + component.name + '] ' + component.path);
+  lines.push('[' + component.name + ']');
   if (!component.directoryExists || !component.initialized) {
     lines.push('  子模块: 缺少或尚未初始化');
     lines.push('  产品仓已提交: ' + shortCommit(component.gitlink.committed));
@@ -31,7 +31,7 @@ function formatComponent(component) {
 
 /** 生成完整状态命令文本，返回产品仓和全部子模块摘要。 */
 function formatStatus(status) {
-  const lines = ['产品仓: ' + status.productRoot, '组件映射: ' + status.mappingSource];
+  const lines = ['产品仓: ' + status.productRoot, '组件映射: ' + status.mappingSource, '远端核验: 未执行（仅本地）'];
   for (const component of status.components) lines.push('', ...formatComponent(component));
   return lines.join('\n');
 }
@@ -40,6 +40,8 @@ function formatStatus(status) {
 function formatEnvironment(report) {
   const lines = [
     '产品仓: ' + report.productRoot,
+    '检查模式: ' + report.mode,
+    '远端核验: 未执行（仅本地）',
     '检查结果: ' + report.counts.error + ' 错误，' + report.counts.warning + ' 警告，' + report.counts.info + ' 提示'
   ];
   if (!report.issues.length) lines.push('', '未发现问题。');

@@ -2,7 +2,7 @@
 
 const { buildStatus } = require('./status');
 const { checkEnvironment } = require('./environment');
-const { prepareDevelopment, startDevelopment, pinVersion } = require('./actions');
+const { prepareDevelopment, startDevelopment, resumeDevelopment, pinVersion } = require('./actions');
 const { configReport } = require('./config');
 
 const MCP_TOOLS = Object.freeze([
@@ -14,8 +14,14 @@ const MCP_TOOLS = Object.freeze([
   }),
   Object.freeze({
     name: 'gitmodules_check',
-    description: '只读检查子模块环境，报告缺少 gitlink 或子模块、固定值不一致、待提交 gitlink、脏工作区、未推送提交以及不符合组件规则的本地分支和标签。不获取远程。',
-    inputSchema: { type: 'object', properties: {}, additionalProperties: false },
+    description: '只读检查子模块环境。delivery 模式严格检查固定值，development 模式把开发提交与产品仓固定值的差异降为提示。只检查本地 Git，不获取远程。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        mode: { type: 'string', enum: ['development', 'delivery'], description: '检查模式，默认 delivery' }
+      },
+      additionalProperties: false
+    },
     annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true }
   }),
   Object.freeze({
@@ -30,7 +36,7 @@ const MCP_TOOLS = Object.freeze([
     inputSchema: {
       type: 'object',
       properties: {
-        component: { type: 'string', description: '.gitmodules 子模块名；process_<name> 使用 <name>' },
+        component: { type: 'string', description: '子模块在 .gitmodules 中的完整相对路径，例如 process_screw' },
         base: { type: 'string', description: '已存在于 origin 且符合组件规则的分支名、origin/<分支> 或标签名' },
         branch: { type: 'string', description: '新的本地开发分支名；配置了规则时必须符合组件规则' }
       },
@@ -45,7 +51,7 @@ const MCP_TOOLS = Object.freeze([
     inputSchema: {
       type: 'object',
       properties: {
-        component: { type: 'string', description: '.gitmodules 子模块名；process_<name> 使用 <name>' },
+        component: { type: 'string', description: '子模块在 .gitmodules 中的完整相对路径，例如 process_screw' },
         targetType: { type: 'string', enum: ['tag', 'commit'], description: 'tag 必须符合组件标签规则；commit 必须是 origin 分支或已核对标签可到达的提交' },
         target: { type: 'string', description: '远端标签名或完整、唯一的提交号' }
       },
@@ -53,6 +59,20 @@ const MCP_TOOLS = Object.freeze([
       additionalProperties: false
     },
     annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false }
+  }),
+  Object.freeze({
+    name: 'gitmodules_resume_branch',
+    description: '在子模块工作区干净时切回已有本地开发分支，用于从固定版本的 detached HEAD 恢复开发。不获取、不推送、不修改上游。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        component: { type: 'string', description: '子模块在 .gitmodules 中的完整相对路径' },
+        branch: { type: 'string', description: '已存在且符合组件分支规则的本地分支名' }
+      },
+      required: ['component', 'branch'],
+      additionalProperties: false
+    },
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true }
   })
 ]);
 
@@ -70,7 +90,7 @@ async function invokeMcpTool(name, args, repoRoot) {
     return textResult({ schema: 1, readOnly: true, ...status });
   }
   if (name === 'gitmodules_check') {
-    const report = await checkEnvironment(repoRoot);
+    const report = await checkEnvironment(repoRoot, null, { mode: String(input.mode || 'delivery') });
     return textResult({ schema: 1, readOnly: true, ...report });
   }
   if (name === 'gitmodules_config') return textResult(configReport(repoRoot));
@@ -95,6 +115,13 @@ async function invokeMcpTool(name, args, repoRoot) {
     const result = await pinVersion({
       repoRoot, componentName: component, target: { type, value: target }
     });
+    return textResult({ schema: 1, ...result });
+  }
+  if (name === 'gitmodules_resume_branch') {
+    const component = String(input.component || '').trim();
+    const branch = String(input.branch || '').trim();
+    if (!component || !branch) throw new Error('恢复开发分支需要 component 和 branch');
+    const result = await resumeDevelopment({ repoRoot, componentName: component, branchName: branch });
     return textResult({ schema: 1, ...result });
   }
   throw new Error('未知工具 ' + name);

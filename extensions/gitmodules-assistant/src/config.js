@@ -6,7 +6,7 @@ const path = require('path');
 const CONFIG_FILE = '.gitmodules-assistant.json';
 const LEGACY_CONFIG_FILE = '.process-submodules.json';
 const GITMODULES_FILE = '.gitmodules';
-const ALLOWED_KEYS = new Set(['name', 'path', 'branchPrefix', 'tagPrefix', 'branchPattern', 'tagPattern']);
+const ALLOWED_KEYS = new Set(['name', 'path', 'branchPrefix', 'tagPrefix', 'branchPattern', 'tagPattern', 'required']);
 const TOOLBOX_EXTENSIONS = ['zkz-native', 'zkz-code', 'zkz-keil', 'gitmodules-assistant'];
 const COMPONENT_CACHE_LIMIT = 16;
 const componentCache = new Map();
@@ -58,11 +58,6 @@ function parseGitmodules(text) {
   return entries.filter((item) => item.path);
 }
 
-/** 清理子模块名称中的控制字符，无法得到名称时返回空字符串；配置层调用。 */
-function cleanComponentName(value) {
-  return String(value || '').replace(/[\x00-\x1f\x7f]+/g, ' ').trim();
-}
-
 /** 规范化 .gitmodules 中的子模块路径，非法路径报错；配置层调用。 */
 function normalizeSubmodulePath(value) {
   const rel = String(value || '').trim().replace(/\\/g, '/').replace(/^\.\//, '').replace(/\/+$/, '');
@@ -70,24 +65,6 @@ function normalizeSubmodulePath(value) {
     throw new Error(GITMODULES_FILE + ' 包含无效子模块路径: ' + String(value || ''));
   }
   return rel;
-}
-
-/** 为一组 .gitmodules 条目分配唯一组件名，重名时改用完整路径；配置层调用。 */
-function assignComponentNames(entries) {
-  const counts = new Map();
-  for (const entry of entries) counts.set(entry.name, (counts.get(entry.name) || 0) + 1);
-  const used = new Set();
-  for (const entry of entries) {
-    let name = counts.get(entry.name) > 1 ? entry.path : entry.name;
-    if (used.has(name)) {
-      const base = name;
-      let suffix = 2;
-      do { name = base + ' (' + suffix++ + ')'; } while (used.has(name));
-    }
-    entry.name = name;
-    used.add(name);
-  }
-  return entries;
 }
 
 /** 从 .gitmodules 发现全部子模块，返回组件、文件和是否存在；配置层调用。 */
@@ -103,39 +80,37 @@ function componentsFromGitmodules(repoRoot) {
     const parts = rel.split('/');
     const base = parts[parts.length - 1];
     const match = /^process_([A-Za-z0-9_-]+)$/.exec(base);
-    const name = match ? match[1] : cleanComponentName(entry.section) || cleanComponentName(base);
-    if (!name) throw new Error(GITMODULES_FILE + ' 中的子模块缺少名称: ' + rel);
     byPath.set(rel, {
-      name,
+      name: rel,
       path: rel,
-      branchPrefix: match ? name : '',
-      tagPrefix: match ? name + '-v' : ''
+      branchPrefix: match ? rel : '',
+      tagPrefix: match ? rel + '-v' : '',
+      required: false
     });
   }
   const components = Array.from(byPath.values()).sort((a, b) => a.path.localeCompare(b.path));
-  return { exists: true, file, components: assignComponentNames(components) };
+  return { exists: true, file, components };
 }
 
-/** 校验一个组件映射只包含目录与分支、标签前缀；配置层调用。 */
+/** 校验一个组件映射的完整路径、分支标签规则和必选标记；配置层调用。 */
 function validateComponent(value, index) {
   if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('组件映射第 ' + (index + 1) + ' 项必须是对象');
   for (const key of Object.keys(value)) {
-    if (!ALLOWED_KEYS.has(key)) throw new Error('组件映射不允许记录 ' + key + '，只能记录 name、path、branchPrefix、tagPrefix、branchPattern、tagPattern');
+    if (!ALLOWED_KEYS.has(key)) throw new Error('组件映射不允许记录 ' + key + '，只能记录 name、path、branchPrefix、tagPrefix、branchPattern、tagPattern、required');
   }
-  const name = String(value.name || '').trim();
-  const rel = String(value.path || '').trim().replace(/\\/g, '/');
+  const rel = normalizeSubmodulePath(value.path);
+  const name = rel;
   const branchPrefix = String(value.branchPrefix || '').trim();
   const tagPrefix = String(value.tagPrefix || '').trim();
   const branchPattern = String(value.branchPattern || '').trim();
   const tagPattern = String(value.tagPattern || '').trim();
-  if (!name || /[\x00-\x1f\x7f]/.test(name)) throw new Error('组件名称无效: ' + name);
-  if (!rel || rel.startsWith('/') || /^[A-Za-z]:/.test(rel) || rel.split('/').some((part) => !part || part === '.' || part === '..')) throw new Error('组件目录必须是产品仓内的相对路径: ' + rel);
+  if (value.required !== undefined && typeof value.required !== 'boolean') throw new Error('组件 ' + name + ' 的 required 必须是布尔值');
   for (const [label, pattern] of [['branchPattern', branchPattern], ['tagPattern', tagPattern]]) {
     if (!pattern) continue;
     try { new RegExp(pattern); }
     catch (error) { throw new Error('组件 ' + name + ' 的 ' + label + ' 无效: ' + error.message); }
   }
-  const item = { name, path: rel, branchPrefix, tagPrefix };
+  const item = { name, path: rel, branchPrefix, tagPrefix, required: value.required !== false };
   if (branchPattern) item.branchPattern = branchPattern;
   if (tagPattern) item.tagPattern = tagPattern;
   return item;
@@ -209,12 +184,7 @@ function resolveComponents(repoRoot) {
       throw new Error(manifestName + ' 只能包含 components 字段');
     }
     for (const component of validateComponents(parsed.components)) {
-      const byPath = merged.findIndex((item) => item.path.toLowerCase() === component.path.toLowerCase());
-      const byName = merged.findIndex((item) => item.name === component.name);
-      if (byPath >= 0 && byName >= 0 && byPath !== byName) {
-        throw new Error('产品配置与 .gitmodules 组件冲突: ' + component.name + ' / ' + component.path);
-      }
-      const index = byPath >= 0 ? byPath : byName;
+      const index = merged.findIndex((item) => item.path.toLowerCase() === component.path.toLowerCase());
       if (index >= 0) {
         merged[index] = component;
         overrides.push(component.name);
@@ -285,7 +255,14 @@ function hasTagRule(component) {
 
 /** 判断分支名是否符合组件配置规则。状态与动作层调用。 */
 function matchesBranch(name, component) {
-  return matchesRule(name, component.branchPrefix, component.branchPattern);
+  if (!name) return false;
+  if (component.branchPattern) return matchesRule(name, '', component.branchPattern);
+  const prefix = component.branchPrefix;
+  if (!prefix) return true;
+  const value = String(name);
+  if (!value.startsWith(prefix)) return false;
+  if (value === prefix || /[-_/]$/.test(prefix)) return true;
+  return /[-_/]/.test(value[prefix.length] || '');
 }
 
 /** 判断标签名是否符合组件配置规则。状态与动作层调用。 */

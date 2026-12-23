@@ -28,12 +28,15 @@ git diff --check
 
 ## Gitmodules Assistant
 
-- 在根目录 `.gitmodules` 添加 `process_<name>` 后，能自动识别工艺、路径、分支前缀和标签前缀。
+- 在根目录 `.gitmodules` 添加 `process_<name>` 后，组件名、分支前缀和标签前缀都使用完整路径约定。
+- 组件在视图、命令行、MCP 和配置结果中始终使用完整相对路径，例如 `process_screw`。
 - `.gitmodules-assistant.json` 可覆盖默认前缀或加入非约定路径；没有新文件时读取旧文件 `.process-submodules.json`。
+- 自动发现但当前产品版本未使用的子模块不报缺失 gitlink；产品清单中的必选组件仍严格检查。
 - 状态视图显示 gitlink、实际提交、分支、标签、上游和未提交修改。
-- 环境检查识别缺失 gitlink、未初始化子模块、脏工作区、错误前缀和未推送提交。
+- 环境检查区分开发与交付模式，识别未初始化子模块、脏工作区、错误前缀和未推送提交；不访问远端。
 - 开始开发基于指定远端分支或标签创建本地分支，不推送。
 - 固定版本核对 `origin`，切换子模块并只暂存产品仓 gitlink。
+- 固定版本进入 detached HEAD 后，可以切回已有本地开发分支。
 - 子模块不干净时写操作直接停止。
 
 ## zkz Native

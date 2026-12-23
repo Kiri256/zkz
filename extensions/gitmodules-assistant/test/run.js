@@ -6,7 +6,7 @@ const os = require('os');
 const path = require('path');
 const { spawnSync } = require('child_process');
 const { buildStatus } = require('../src/status');
-const { prepareDevelopment, startDevelopment, preparePin, pinVersion } = require('../src/actions');
+const { prepareDevelopment, startDevelopment, resumeDevelopment, preparePin, pinVersion } = require('../src/actions');
 const { checkEnvironment } = require('../src/environment');
 const {
   GITMODULES_FILE, parseGitmodules, componentsFromGitmodules,
@@ -36,19 +36,19 @@ function createFixture(root) {
   const dev = path.join(root, 'screw-dev');
   const product = path.join(root, 'product');
   git(root, ['init', '--bare', origin]);
-  git(root, ['init', '-b', 'screw', dev]);
+  git(root, ['init', '-b', 'process_screw', dev]);
   git(dev, ['config', 'user.name', 'Test User']);
   git(dev, ['config', 'user.email', 'test@example.com']);
   git(dev, ['config', 'core.autocrlf', 'false']);
   const first = commitFile(dev, 'screw.c', 'v1\n', 'initial screw');
   git(dev, ['remote', 'add', 'origin', origin]);
-  git(dev, ['push', '-u', 'origin', 'screw']);
-  git(dev, ['tag', 'screw-v1.0.0', first]);
-  git(dev, ['push', 'origin', 'screw-v1.0.0']);
+  git(dev, ['push', '-u', 'origin', 'process_screw']);
+  git(dev, ['tag', 'process_screw-v1.0.0', first]);
+  git(dev, ['push', 'origin', 'process_screw-v1.0.0']);
 
   const submodule = path.join(product, 'process_screw');
   fs.mkdirSync(product, { recursive: true });
-  git(root, ['clone', '--branch', 'screw', origin, submodule]);
+  git(root, ['clone', '--branch', 'process_screw', origin, submodule]);
   git(submodule, ['config', 'user.name', 'Test User']);
   git(submodule, ['config', 'user.email', 'test@example.com']);
   git(submodule, ['config', 'core.autocrlf', 'false']);
@@ -56,7 +56,7 @@ function createFixture(root) {
   git(product, ['config', 'user.name', 'Product User']);
   git(product, ['config', 'user.email', 'product@example.com']);
   fs.writeFileSync(path.join(product, '.gitmodules-assistant.json'), JSON.stringify({
-    components: [{ name: 'screw', path: 'process_screw', branchPrefix: 'screw', tagPrefix: 'screw-v' }]
+    components: [{ name: 'process_screw', path: 'process_screw', branchPrefix: 'process_screw', tagPrefix: 'process_screw-v' }]
   }, null, 2) + '\n', 'utf8');
   git(product, ['add', '.gitmodules-assistant.json']);
   git(product, ['add', 'process_screw']);
@@ -67,14 +67,14 @@ function createFixture(root) {
 /** 在独立开发克隆上提交并推送新版本，返回新提交号而不改动已检出的子模块。 */
 function publishSecondVersion(fixture, root) {
   const work = path.join(root, 'publisher');
-  git(root, ['clone', '--branch', 'screw', fixture.origin, work]);
+  git(root, ['clone', '--branch', 'process_screw', fixture.origin, work]);
   git(work, ['config', 'user.name', 'Release User']);
   git(work, ['config', 'user.email', 'release@example.com']);
   git(work, ['config', 'core.autocrlf', 'false']);
   const second = commitFile(work, 'screw.c', 'v2\n', 'second screw');
-  git(work, ['tag', '-a', 'screw-v2.0.0', '-m', 'screw v2']);
-  git(work, ['push', 'origin', 'screw']);
-  git(work, ['push', 'origin', 'screw-v2.0.0']);
+  git(work, ['tag', '-a', 'process_screw-v2.0.0', '-m', 'process_screw v2']);
+  git(work, ['push', 'origin', 'process_screw']);
+  git(work, ['push', 'origin', 'process_screw-v2.0.0']);
   return second;
 }
 
@@ -115,22 +115,22 @@ async function run() {
 
     const fixture = createFixture(root);
     let status = await buildStatus(fixture.product);
-    const screw = status.components.find((item) => item.name === 'screw');
+    const screw = status.components.find((item) => item.name === 'process_screw');
     assert.strictEqual(status.components.length, 1);
     assert.strictEqual(status.mappingSource, 'product');
     assert.strictEqual(screw.initialized, true);
     assert.strictEqual(screw.gitlink.committed, fixture.first);
     assert.strictEqual(screw.relation.expectedMatches, true);
-    assert.strictEqual(screw.repository.branch.name, 'screw');
+    assert.strictEqual(screw.repository.branch.name, 'process_screw');
     assert.strictEqual(screw.repository.branch.matchesPrefix, true);
-    assert.deepStrictEqual(screw.repository.tags.matchingAtHead, ['screw-v1.0.0']);
+    assert.deepStrictEqual(screw.repository.tags.matchingAtHead, ['process_screw-v1.0.0']);
 
     const generalProduct = path.join(root, 'general-product');
     fs.mkdirSync(generalProduct, { recursive: true });
     git(generalProduct, ['init', '-b', 'main']);
     git(generalProduct, ['config', 'user.name', 'Product User']);
     git(generalProduct, ['config', 'user.email', 'product@example.com']);
-    git(generalProduct, ['-c', 'protocol.file.allow=always', 'submodule', 'add', '-b', 'screw', fixture.origin, 'vendor/screw']);
+    git(generalProduct, ['-c', 'protocol.file.allow=always', 'submodule', 'add', '-b', 'process_screw', fixture.origin, 'vendor/screw']);
     git(generalProduct, ['commit', '-m', 'add general submodule']);
     const generalStatus = await buildStatus(generalProduct);
     const general = generalStatus.components.find((item) => item.name === 'vendor/screw');
@@ -139,21 +139,21 @@ async function run() {
     assert.strictEqual(general.branchPrefix, '');
     assert.strictEqual(general.tagPrefix, '');
     assert.strictEqual(general.repository.branch.matchesPrefix, true);
-    assert.deepStrictEqual(general.repository.tags.matchingAtHead, ['screw-v1.0.0']);
+    assert.deepStrictEqual(general.repository.tags.matchingAtHead, ['process_screw-v1.0.0']);
     assert.deepStrictEqual((await checkEnvironment(generalProduct, generalStatus)).counts, { error: 0, warning: 0, info: 0 });
     const generalStarted = await startDevelopment({
       repoRoot: generalProduct,
       componentName: 'vendor/screw',
-      baseRef: 'origin/screw',
+      baseRef: 'origin/process_screw',
       branchName: 'feature/general'
     });
     assert.strictEqual(generalStarted.branch, 'feature/general');
     const generalPinned = await pinVersion({
       repoRoot: generalProduct,
       componentName: 'vendor/screw',
-      target: { type: 'tag', value: 'screw-v1.0.0' }
+      target: { type: 'tag', value: 'process_screw-v1.0.0' }
     });
-    assert.strictEqual(generalPinned.tag, 'screw-v1.0.0');
+    assert.strictEqual(generalPinned.tag, 'process_screw-v1.0.0');
 
     let report = await checkEnvironment(fixture.product, status);
     assert.deepStrictEqual(report.counts, { error: 0, warning: 0, info: 0 });
@@ -164,7 +164,7 @@ async function run() {
     const listed = await handleMcp({ jsonrpc: '2.0', id: 2, method: 'tools/list', params: {} }, MCP_TOOLS, () => '');
     assert.deepStrictEqual(listed.body.result.tools.map((tool) => tool.name), [
       'gitmodules_status', 'gitmodules_check', 'gitmodules_config',
-      'gitmodules_start_development', 'gitmodules_pin_version'
+      'gitmodules_start_development', 'gitmodules_pin_version', 'gitmodules_resume_branch'
     ]);
     const mcpStatus = await callMcpTool('gitmodules_status', {}, fixture.product);
     assert.strictEqual(mcpStatus.components[0].gitlink.committed, fixture.first);
@@ -172,7 +172,7 @@ async function run() {
     assert.strictEqual(mcpCheck.ok, true);
     const mcpConfig = await callMcpTool('gitmodules_config', {}, fixture.product);
     assert.strictEqual(mcpConfig.mappingSource, 'product');
-    assert.deepStrictEqual(mcpConfig.added, ['screw']);
+    assert.deepStrictEqual(mcpConfig.added, ['process_screw']);
     const bridgeContext = {
       workspaceState: { get: () => undefined, update: async () => undefined },
       subscriptions: []
@@ -225,33 +225,33 @@ async function run() {
     status = await buildStatus(fixture.product);
     report = await checkEnvironment(fixture.product, status);
     assert.strictEqual(status.components[0].repository.changes.tracked, 1);
-    assert(report.issues.some((item) => item.component === 'screw' && item.code === 'dirty'));
+    assert(report.issues.some((item) => item.component === 'process_screw' && item.code === 'dirty'));
     fs.writeFileSync(path.join(fixture.submodule, 'screw.c'), 'v1\n', 'utf8');
 
-    const prepared = await prepareDevelopment(fixture.product, 'screw');
-    assert(prepared.bases.some((item) => item.type === 'branch' && item.name === 'screw'));
-    assert(prepared.bases.some((item) => item.type === 'tag' && item.name === 'screw-v1.0.0'));
+    const prepared = await prepareDevelopment(fixture.product, 'process_screw');
+    assert(prepared.bases.some((item) => item.type === 'branch' && item.name === 'process_screw'));
+    assert(prepared.bases.some((item) => item.type === 'tag' && item.name === 'process_screw-v1.0.0'));
     fs.appendFileSync(path.join(fixture.submodule, 'screw.c'), 'changed after prepare\n');
     await assert.rejects(() => startDevelopment({
       repoRoot: fixture.product,
-      componentName: 'screw',
+      componentName: 'process_screw',
       prepared,
-      baseRef: 'refs/remotes/origin/screw',
-      branchName: 'screw-feature-a'
+      baseRef: 'refs/remotes/origin/process_screw',
+      branchName: 'process_screw-feature-a'
     }), /工作区不干净/);
-    assert.strictEqual(spawnSync('git', ['-C', fixture.submodule, 'show-ref', '--verify', '--quiet', 'refs/heads/screw-feature-a']).status, 1);
+    assert.strictEqual(spawnSync('git', ['-C', fixture.submodule, 'show-ref', '--verify', '--quiet', 'refs/heads/process_screw-feature-a']).status, 1);
     fs.writeFileSync(path.join(fixture.submodule, 'screw.c'), 'v1\n', 'utf8');
     const started = await startDevelopment({
       repoRoot: fixture.product,
-      componentName: 'screw',
+      componentName: 'process_screw',
       prepared,
-      baseRef: 'refs/remotes/origin/screw',
-      branchName: 'screw-feature-a'
+      baseRef: 'refs/remotes/origin/process_screw',
+      branchName: 'process_screw-feature-a'
     });
-    assert.strictEqual(started.branch, 'screw-feature-a');
+    assert.strictEqual(started.branch, 'process_screw-feature-a');
     assert.strictEqual(started.pushed, false);
-    assert.strictEqual(git(fixture.submodule, ['symbolic-ref', '--short', 'HEAD']), 'screw-feature-a');
-    assert.strictEqual(spawnSync('git', ['-C', fixture.origin, 'show-ref', '--verify', '--quiet', 'refs/heads/screw-feature-a']).status, 1);
+    assert.strictEqual(git(fixture.submodule, ['symbolic-ref', '--short', 'HEAD']), 'process_screw-feature-a');
+    assert.strictEqual(spawnSync('git', ['-C', fixture.origin, 'show-ref', '--verify', '--quiet', 'refs/heads/process_screw-feature-a']).status, 1);
     let featureStatus = await buildStatus(fixture.product);
     assert.strictEqual(featureStatus.components[0].repository.upstream, null);
     assert.strictEqual(featureStatus.components[0].repository.unpushed, 0);
@@ -259,33 +259,40 @@ async function run() {
     featureStatus = await buildStatus(fixture.product);
     assert.strictEqual(featureStatus.components[0].repository.unpushed, 1);
     report = await checkEnvironment(fixture.product, featureStatus);
-    assert(report.issues.some((item) => item.component === 'screw' && item.code === 'unpushed'));
+    assert(report.issues.some((item) => item.component === 'process_screw' && item.code === 'unpushed'));
+    assert(report.issues.some((item) => item.component === 'process_screw' && item.code === 'pin-mismatch' && item.severity === 'error'));
+    const developmentReport = await checkEnvironment(fixture.product, featureStatus, { mode: 'development' });
+    assert.strictEqual(developmentReport.mode, 'development');
+    assert.strictEqual(developmentReport.remoteChecked, false);
+    assert(developmentReport.issues.some((item) => item.component === 'process_screw' &&
+      item.code === 'pin-mismatch' && item.severity === 'info'));
+    assert.strictEqual(developmentReport.counts.error, 0);
 
     const second = publishSecondVersion(fixture, root);
-    const preparedPin = await preparePin(fixture.product, 'screw');
+    const preparedPin = await preparePin(fixture.product, 'process_screw');
     fs.appendFileSync(path.join(fixture.submodule, 'screw.c'), 'changed after pin prepare\n');
     await assert.rejects(() => pinVersion({
       repoRoot: fixture.product,
-      componentName: 'screw',
+      componentName: 'process_screw',
       prepared: preparedPin,
-      target: { type: 'tag', value: 'screw-v2.0.0' }
+      target: { type: 'tag', value: 'process_screw-v2.0.0' }
     }), /工作区不干净/);
     fs.writeFileSync(path.join(fixture.submodule, 'screw.c'), 'v1\n', 'utf8');
-    git(fixture.origin, ['tag', '-d', 'screw-v2.0.0']);
+    git(fixture.origin, ['tag', '-d', 'process_screw-v2.0.0']);
     await assert.rejects(() => pinVersion({
       repoRoot: fixture.product,
-      componentName: 'screw',
+      componentName: 'process_screw',
       prepared: preparedPin,
-      target: { type: 'tag', value: 'screw-v2.0.0' }
+      target: { type: 'tag', value: 'process_screw-v2.0.0' }
     }), /不在 origin/);
-    git(path.join(root, 'publisher'), ['push', 'origin', 'screw-v2.0.0']);
+    git(path.join(root, 'publisher'), ['push', 'origin', 'process_screw-v2.0.0']);
     const pinned = await pinVersion({
       repoRoot: fixture.product,
-      componentName: 'screw',
-      target: { type: 'tag', value: 'screw-v2.0.0' }
+      componentName: 'process_screw',
+      target: { type: 'tag', value: 'process_screw-v2.0.0' }
     });
     assert.strictEqual(pinned.commit, second);
-    assert.strictEqual(pinned.tag, 'screw-v2.0.0');
+    assert.strictEqual(pinned.tag, 'process_screw-v2.0.0');
     assert.strictEqual(pinned.stagedGitlink, second);
     assert.strictEqual(pinned.committed, false);
     assert.strictEqual(git(fixture.submodule, ['rev-parse', 'HEAD']), second);
@@ -294,18 +301,27 @@ async function run() {
     assert.strictEqual(git(fixture.product, ['ls-files', '--stage', '--', 'process_screw']).split(/\s+/)[1], second);
 
     status = await buildStatus(fixture.product);
-    const pinnedStatus = status.components.find((item) => item.name === 'screw');
+    const pinnedStatus = status.components.find((item) => item.name === 'process_screw');
     assert.strictEqual(pinnedStatus.relation.pendingPin, true);
     assert.strictEqual(pinnedStatus.relation.stagedMatches, true);
     assert.strictEqual(pinnedStatus.relation.expectedMatches, true);
-    assert.deepStrictEqual(pinnedStatus.repository.tags.matchingAtHead, ['screw-v2.0.0']);
+    assert.deepStrictEqual(pinnedStatus.repository.tags.matchingAtHead, ['process_screw-v2.0.0']);
     report = await checkEnvironment(fixture.product, status);
-    assert(report.issues.some((item) => item.component === 'screw' && item.code === 'pending-pin'));
+    assert(report.issues.some((item) => item.component === 'process_screw' && item.code === 'pending-pin'));
     assert.strictEqual(report.counts.error, 0);
+    const resumed = await resumeDevelopment({
+      repoRoot: fixture.product,
+      componentName: 'process_screw',
+      branchName: 'process_screw-feature-a'
+    });
+    assert.strictEqual(resumed.branch, 'process_screw-feature-a');
+    assert.strictEqual(resumed.previousBranch, null);
+    assert.strictEqual(resumed.changed, true);
+    assert.strictEqual(git(fixture.submodule, ['symbolic-ref', '--short', 'HEAD']), 'process_screw-feature-a');
 
     const pinnedByCommit = await pinVersion({
       repoRoot: fixture.product,
-      componentName: 'screw',
+      componentName: 'process_screw',
       target: { type: 'commit', value: second }
     });
     assert.strictEqual(pinnedByCommit.commit, second);
@@ -314,7 +330,7 @@ async function run() {
     const localOnly = git(fixture.submodule, ['rev-parse', 'HEAD']);
     await assert.rejects(() => pinVersion({
       repoRoot: fixture.product,
-      componentName: 'screw',
+      componentName: 'process_screw',
       target: { type: 'commit', value: localOnly }
     }), /不在已获取的 origin/);
 
@@ -336,22 +352,27 @@ async function run() {
     assert.strictEqual(uninitializedStatus.components[0].initialized, false);
     assert.strictEqual(uninitializedStatus.components[0].repository, null);
     const uninitializedReport = await checkEnvironment(uninitialized, uninitializedStatus);
-    assert(uninitializedReport.issues.some((item) => item.component === 'weld' && item.code === 'missing-submodule'));
+    assert(uninitializedReport.issues.some((item) => item.component === 'process_weld' && item.code === 'missing-submodule'));
 
     const mcpRoot = path.join(root, 'mcp-case');
     fs.mkdirSync(mcpRoot);
     const mcpFixture = createFixture(mcpRoot);
     const mcpStart = await callMcpTool('gitmodules_start_development', {
-      component: 'screw', base: 'origin/screw', branch: 'screw-mcp-branch'
+      component: 'process_screw', base: 'origin/process_screw', branch: 'process_screw-mcp-branch'
     }, mcpFixture.product);
-    assert.strictEqual(mcpStart.branch, 'screw-mcp-branch');
+    assert.strictEqual(mcpStart.branch, 'process_screw-mcp-branch');
     assert.strictEqual(mcpStart.pushed, false);
     const mcpSecond = publishSecondVersion(mcpFixture, mcpRoot);
     const mcpPin = await callMcpTool('gitmodules_pin_version', {
-      component: 'screw', targetType: 'tag', target: 'screw-v2.0.0'
+      component: 'process_screw', targetType: 'tag', target: 'process_screw-v2.0.0'
     }, mcpFixture.product);
     assert.strictEqual(mcpPin.commit, mcpSecond);
     assert.strictEqual(mcpPin.stagedGitlink, mcpSecond);
+    const mcpResume = await callMcpTool('gitmodules_resume_branch', {
+      component: 'process_screw', branch: 'process_screw-mcp-branch'
+    }, mcpFixture.product);
+    assert.strictEqual(mcpResume.branch, 'process_screw-mcp-branch');
+    assert.strictEqual(mcpResume.changed, true);
 
     const gitmodulesText = [
       '[submodule "process_screw"]', '  path = process_screw', '  url = ../screw.git', '',
@@ -375,34 +396,43 @@ async function run() {
     git(conventionProduct, ['commit', '-m', 'add process gitlinks']);
     const discovered = componentsFromGitmodules(conventionProduct).components;
     assert.deepStrictEqual(discovered.map((item) => [item.name, item.path, item.branchPrefix, item.tagPrefix]), [
-      ['library', 'Libraries', '', ''],
-      ['nested', 'modules/process_nested', 'nested', 'nested-v'],
-      ['coat', 'process_coat', 'coat', 'coat-v'],
-      ['screw', 'process_screw', 'screw', 'screw-v']
+      ['Libraries', 'Libraries', '', ''],
+      ['modules/process_nested', 'modules/process_nested', 'modules/process_nested', 'modules/process_nested-v'],
+      ['process_coat', 'process_coat', 'process_coat', 'process_coat-v'],
+      ['process_screw', 'process_screw', 'process_screw', 'process_screw-v']
     ]);
+    const screwRule = discovered.find((item) => item.name === 'process_screw');
+    assert.strictEqual(matchesBranch('process_screw-feature', screwRule), true);
+    assert.strictEqual(matchesBranch('process_screw2-feature', screwRule), false);
     const conventionStatus = await buildStatus(conventionProduct);
     assert.strictEqual(conventionStatus.mappingSource, 'gitmodules');
-    assert.deepStrictEqual(conventionStatus.components.map((item) => item.name), ['library', 'nested', 'coat', 'screw']);
+    assert.deepStrictEqual(conventionStatus.components.map((item) => item.name), [
+      'Libraries', 'modules/process_nested', 'process_coat', 'process_screw'
+    ]);
+    const optionalReport = await checkEnvironment(conventionProduct, conventionStatus);
+    assert.strictEqual(optionalReport.issues.some((item) => item.component === 'Libraries' && item.code === 'missing-gitlink'), false);
+    assert.strictEqual(optionalReport.issues.some((item) => item.component === 'modules/process_nested' && item.code === 'missing-gitlink'), false);
     fs.writeFileSync(path.join(conventionProduct, '.gitmodules-assistant.json'), JSON.stringify({ components: [
-      { name: 'coat', path: 'process_coat', branchPrefix: 'coat', tagPrefix: 'coat-release' },
-      { name: 'weld', path: 'process_weld', branchPrefix: 'weld', tagPrefix: 'weld-v' }
+      { name: 'process_coat', path: 'process_coat', branchPrefix: 'coat', tagPrefix: 'coat-release' },
+      { name: 'process_weld', path: 'process_weld', branchPrefix: 'weld', tagPrefix: 'weld-v' }
     ] }), 'utf8');
     const merged = loadComponents(conventionProduct);
     assert.strictEqual(merged.source, 'product+gitmodules');
     assert.deepStrictEqual(merged.components.map((item) => [item.name, item.tagPrefix]), [
-      ['library', ''], ['nested', 'nested-v'], ['coat', 'coat-release'], ['screw', 'screw-v'], ['weld', 'weld-v']
+      ['Libraries', ''], ['modules/process_nested', 'modules/process_nested-v'], ['process_coat', 'coat-release'],
+      ['process_screw', 'process_screw-v'], ['process_weld', 'weld-v']
     ]);
     const reportConfig = configReport(conventionProduct);
     assert.strictEqual(reportConfig.discoveredCount, 4);
-    assert.deepStrictEqual(reportConfig.overrides, ['coat']);
-    assert.deepStrictEqual(reportConfig.added, ['weld']);
+    assert.deepStrictEqual(reportConfig.overrides, ['process_coat']);
+    assert.deepStrictEqual(reportConfig.added, ['process_weld']);
     fs.writeFileSync(path.join(conventionProduct, '.process-submodules.json'), JSON.stringify({ components: [
-      { name: 'coat', path: 'process_coat', branchPrefix: 'coat', tagPrefix: 'legacy-v' }
+      { name: 'process_coat', path: 'process_coat', branchPrefix: 'coat', tagPrefix: 'legacy-v' }
     ] }), 'utf8');
-    assert.strictEqual(loadComponents(conventionProduct).components.find((item) => item.name === 'coat').tagPrefix, 'coat-release');
+    assert.strictEqual(loadComponents(conventionProduct).components.find((item) => item.name === 'process_coat').tagPrefix, 'coat-release');
 
     const patterned = validateComponents([{
-      name: 'coat', path: 'process_coat', branchPrefix: '', tagPrefix: '',
+      name: 'process_coat', path: 'process_coat', branchPrefix: '', tagPrefix: '',
       branchPattern: '^coat(?:/|$)', tagPattern: '^coat-v\\d+\\.'
     }])[0];
     assert.strictEqual(matchesBranch('coat/fix', patterned), true);
@@ -418,7 +448,7 @@ async function run() {
     fs.mkdirSync(emptyProduct);
     assert.deepStrictEqual(loadComponents(emptyProduct), { components: [], source: 'none', file: '' });
 
-    assert.throws(() => validateComponents([{ name: 'screw', path: 'process_screw', branchPrefix: 'screw', tagPrefix: 'screw-v', commit: 'abc' }]), /不允许记录 commit/);
+    assert.throws(() => validateComponents([{ name: 'process_screw', path: 'process_screw', branchPrefix: 'screw', tagPrefix: 'screw-v', commit: 'abc' }]), /不允许记录 commit/);
     console.log('gitmodules-assistant tests passed');
     return 0;
   } finally {

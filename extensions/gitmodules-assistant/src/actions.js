@@ -135,6 +135,42 @@ async function startDevelopment(options) {
   };
 }
 
+/** 从固定提交或其他本地分支切回已有开发分支，不获取、不推送、不修改上游。 */
+async function resumeDevelopment(options) {
+  const opts = options || {};
+  if (!opts.repoRoot || !opts.componentName || !opts.branchName) {
+    throw new Error('恢复开发分支需要产品仓、组件和分支名');
+  }
+  const context = await resolveContext(opts.repoRoot, opts.componentName);
+  const submoduleRoot = await ensureSubmodule(context.productRoot, context.component);
+  await assertClean(submoduleRoot);
+  const branchName = String(opts.branchName).trim();
+  if (!matchesBranch(branchName, context.component)) {
+    throw new Error('分支 ' + branchName + ' 不符合组件分支规则 ' + (context.component.branchPattern || context.component.branchPrefix));
+  }
+  const localExists = await tryGit(submoduleRoot, ['show-ref', '--verify', '--quiet', 'refs/heads/' + branchName]);
+  if (!localExists.ok) throw new Error('本地开发分支不存在: ' + branchName);
+  const currentBranchResult = await tryGit(submoduleRoot, ['symbolic-ref', '--quiet', '--short', 'HEAD']);
+  const previousBranch = currentBranchResult.ok ? currentBranchResult.stdout.trim() : null;
+  const previousCommit = (await runGit(submoduleRoot, ['rev-parse', '--verify', 'HEAD'])).stdout.trim();
+  const commit = (await runGit(submoduleRoot, ['rev-parse', '--verify', 'refs/heads/' + branchName])).stdout.trim();
+  if (previousBranch !== branchName) {
+    const switched = await tryGit(submoduleRoot, ['switch', branchName]);
+    if (!switched.ok) throw new Error('恢复开发分支失败: ' + switched.stderr.trim());
+  }
+  return {
+    component: context.component.name,
+    path: context.component.path,
+    branch: branchName,
+    commit,
+    previousBranch,
+    previousCommit,
+    changed: previousBranch !== branchName,
+    fetched: false,
+    pushed: false
+  };
+}
+
 /** 解析 ls-remote 输出，返回引用名与对象号映射。 */
 function parseLsRemote(text) {
   const refs = new Map();
@@ -267,4 +303,4 @@ async function pinVersion(options) {
   };
 }
 
-module.exports = { prepareDevelopment, startDevelopment, preparePin, pinVersion, parseLsRemote, resolvePinTarget };
+module.exports = { prepareDevelopment, startDevelopment, resumeDevelopment, preparePin, pinVersion, parseLsRemote, resolvePinTarget };

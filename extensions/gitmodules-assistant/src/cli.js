@@ -3,7 +3,7 @@
 
 const path = require('path');
 const { buildStatus } = require('./status');
-const { prepareDevelopment, startDevelopment, pinVersion } = require('./actions');
+const { prepareDevelopment, startDevelopment, resumeDevelopment, pinVersion } = require('./actions');
 const { checkEnvironment } = require('./environment');
 const { formatStatus, formatEnvironment } = require('./format');
 const { configReport } = require('./config');
@@ -38,15 +38,16 @@ function emit(value, asJson, textFormatter) {
   process.stdout.write((asJson ? JSON.stringify(value, null, 2) : (textFormatter ? textFormatter(value) : JSON.stringify(value, null, 2))) + '\n');
 }
 
-/** 返回命令行帮助文本，说明四种无需插件的完整流程。 */
+/** 返回命令行帮助文本，说明无需插件的主要流程。 */
 function usage() {
   return [
     '用法:',
     '  gitmodules-assistant status --repo <产品仓> [--json]',
-    '  gitmodules-assistant check --repo <产品仓> [--json]',
+    '  gitmodules-assistant check --repo <产品仓> [--mode development|delivery] [--json]',
     '  gitmodules-assistant config --repo <产品仓> [--json]',
-    '  gitmodules-assistant start --repo <产品仓> --component <子模块> --base <分支或标签> --branch <新分支> [--json]',
-    '  gitmodules-assistant pin --repo <产品仓> --component <子模块> (--tag <标签> | --commit <提交号>) [--json]',
+    '  gitmodules-assistant start --repo <产品仓> --component <完整路径> --base <分支或标签> --branch <新分支> [--json]',
+    '  gitmodules-assistant resume --repo <产品仓> --component <完整路径> --branch <已有分支> [--json]',
+    '  gitmodules-assistant pin --repo <产品仓> --component <完整路径> (--tag <标签> | --commit <提交号>) [--json]',
     '',
     'start 会先获取 origin，再建立本地分支，不推送。',
     'pin 会更新子模块并只暂存产品仓 gitlink，不提交、不推送、不移动标签。'
@@ -72,7 +73,7 @@ async function main(argv) {
     return 0;
   }
   if (command === 'check') {
-    const report = await checkEnvironment(repoRoot);
+    const report = await checkEnvironment(repoRoot, null, { mode: flags.mode ? String(flags.mode) : 'delivery' });
     emit(report, !!flags.json, formatEnvironment);
     return report.counts.error ? 1 : 0;
   }
@@ -84,6 +85,16 @@ async function main(argv) {
       componentName: String(flags.component),
       prepared,
       baseRef: String(flags.base),
+      branchName: String(flags.branch)
+    });
+    emit(result, !!flags.json);
+    return 0;
+  }
+  if (command === 'resume') {
+    if (!flags.component || !flags.branch) throw new Error('resume 需要 --component 和 --branch');
+    const result = await resumeDevelopment({
+      repoRoot,
+      componentName: String(flags.component),
       branchName: String(flags.branch)
     });
     emit(result, !!flags.json);
