@@ -3,7 +3,7 @@
 const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
-const { execFileSync } = require('child_process');
+const { execFileSync, execFile } = require('child_process');
 const loadShared = require('./load_shared');
 const gitWorkspace = loadShared('git_workspace');
 
@@ -175,34 +175,83 @@ function gitHead(root) {
   } catch (_) { return ''; }
 }
 
+/** 异步读取 Git HEAD；失败时返回空串。 */
+function gitHeadAsync(root) {
+  return new Promise((resolve) => {
+    execFile('git', ['-C', root, 'rev-parse', 'HEAD'], {
+      windowsHide: true, timeout: 3000, encoding: 'utf8'
+    }, (error, stdout) => resolve(error ? '' : String(stdout || '').trim()));
+  });
+}
+
+/** 异步执行 Git 查询；返回成功标记和 stdout，便于调用方区分空输出与失败。 */
+function gitOutputAsync(root, args, maxBuffer) {
+  return new Promise((resolve) => {
+    execFile('git', ['-C', root].concat(args), {
+      windowsHide: true, timeout: 5000, encoding: 'utf8', maxBuffer: maxBuffer
+    }, (error, stdout) => resolve({ ok: !error, text: error ? '' : String(stdout || '') }));
+  });
+}
+
+/** 从 ls-files 和 status 输出构造 Git 输入状态；返回 OID、脏文件和未跟踪集合。 */
+function parseGitInputState(rawStage, rawStatus) {
+  const oids = new Map();
+  for (const rec of String(rawStage || '').split('\0')) {
+    const tab = rec.indexOf('\t');
+    if (tab < 0) continue;
+    const parts = rec.slice(0, tab).trim().split(/\s+/);
+    if (parts.length >= 3 && parts[2] === '0') oids.set(rec.slice(tab + 1).replace(/\\/g, '/'), parts[1]);
+  }
+  const worktreeDirty = new Set();
+  const untracked = new Set();
+  for (const rec of String(rawStatus || '').split('\0')) {
+    if (rec.length < 4) continue;
+    const x = rec.charAt(0);
+    const y = rec.charAt(1);
+    const rel = rec.slice(3).replace(/\\/g, '/');
+    if (x === '?' && y === '?') untracked.add(rel);
+    else if (y !== ' ') worktreeDirty.add(rel);
+  }
+  return { oids: oids, worktreeDirty: worktreeDirty, untracked: untracked };
+}
+
 /** 读取索引 blob 和工作区脏文件集合；Git 不可用返回 null，调用方退回元数据。 */
 function gitInputState(root) {
   try {
     const raw = execFileSync('git', ['-C', root, 'ls-files', '--stage', '-z'], {
       windowsHide: true, timeout: 5000, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], maxBuffer: 64 * 1024 * 1024
     });
-    const oids = new Map();
-    for (const rec of String(raw || '').split('\0')) {
-      const tab = rec.indexOf('\t');
-      if (tab < 0) continue;
-      const parts = rec.slice(0, tab).trim().split(/\s+/);
-      if (parts.length >= 3 && parts[2] === '0') oids.set(rec.slice(tab + 1).replace(/\\/g, '/'), parts[1]);
-    }
     const status = execFileSync('git', ['-C', root, 'status', '--porcelain=v1', '-z', '--untracked-files=all', '--no-renames'], {
       windowsHide: true, timeout: 5000, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], maxBuffer: 16 * 1024 * 1024
     });
-    const worktreeDirty = new Set();
-    const untracked = new Set();
-    for (const rec of String(status || '').split('\0')) {
-      if (rec.length < 4) continue;
-      const x = rec.charAt(0);
-      const y = rec.charAt(1);
-      const rel = rec.slice(3).replace(/\\/g, '/');
-      if (x === '?' && y === '?') untracked.add(rel);
-      else if (y !== ' ') worktreeDirty.add(rel);
-    }
-    return { oids: oids, worktreeDirty: worktreeDirty, untracked: untracked };
+    return parseGitInputState(raw, status);
   } catch (_) { return null; }
+}
+
+/** 并发读取一个仓库的索引 OID 和工作区状态；失败时返回 null。 */
+async function gitInputStateAsync(root) {
+  const stageReady = gitOutputAsync(root, ['ls-files', '--stage', '-z'], 64 * 1024 * 1024);
+  const statusReady = gitOutputAsync(root, ['status', '--porcelain=v1', '-z', '--untracked-files=all', '--no-renames'], 16 * 1024 * 1024);
+  const values = await Promise.all([stageReady, statusReady]);
+  if (!values[0].ok || !values[1].ok) return null;
+  return parseGitInputState(values[0].text, values[1].text);
+}
+
+/** 按并发上限执行异步任务；返回与输入顺序一致的结果。 */
+async function mapLimited(items, limit, worker) {
+  const source = Array.isArray(items) ? items : [];
+  const out = new Array(source.length);
+  let next = 0;
+  async function run() {
+    for (;;) {
+      const index = next++;
+      if (index >= source.length) return;
+      out[index] = await worker(source[index], index);
+    }
+  }
+  const count = Math.max(1, Math.min(source.length, Number(limit) || 1));
+  await Promise.all(Array.from({ length: count }, () => run()));
+  return out;
 }
 
 /** 计算文件元数据和内容摘要，缺失文件返回 exists=false。 */
@@ -226,8 +275,9 @@ function artifactSnapshot(root, layout) {
 }
 
 /** 扫描影响 Keil 构建的源文件、头文件、库、链接脚本和工程文件元数据。 */
-function inputSnapshot(root, context) {
+function inputSnapshot(root, context, preloaded) {
   const resolved = path.resolve(root);
+  const prepared = preloaded || null;
   const layout = context.layout || {};
   const excluded = new Set();
   for (const rel of [layout.relHex, layout.relAxf]) {
@@ -241,15 +291,17 @@ function inputSnapshot(root, context) {
   }
   const files = {};
   const visited = new Set();
-  const gitState = gitInputState(resolved);
-  const workspace = gitWorkspace.submoduleSnapshot(resolved);
+  const gitState = prepared && prepared.gitState ? prepared.gitState : gitInputState(resolved);
+  const workspace = prepared && prepared.workspace ? prepared.workspace : gitWorkspace.submoduleSnapshot(resolved);
   const repositories = [{ prefix: '', root: resolved, state: gitState }];
-  for (const item of workspace.submodules) {
+  for (let i = 0; i < workspace.submodules.length; i++) {
+    const item = workspace.submodules[i];
     if (!item.initialized) continue;
     repositories.push({
       prefix: item.path,
       root: item.absolutePath,
-      state: gitInputState(item.absolutePath)
+      state: prepared && prepared.submoduleStates && prepared.submoduleStates[i] !== undefined
+        ? prepared.submoduleStates[i] : gitInputState(item.absolutePath)
     });
   }
   let overflow = false;
@@ -309,7 +361,7 @@ function inputSnapshot(root, context) {
     }
   };
   walk(resolved, '', 0, rootReal);
-  const head = gitHead(resolved);
+  const head = prepared && prepared.head !== undefined ? prepared.head : gitHead(resolved);
   const projectFile = layout.projectFile || '';
   const project = fileArtifact(projectFile);
   const submodules = workspace.submodules.map((item) => ({
@@ -341,6 +393,28 @@ function inputSnapshot(root, context) {
     projectFile: value.projectFile, projectDigest: value.projectDigest, overflow: value.overflow,
     submodules: value.submodules, files: value.files }));
   return value;
+}
+
+/** 异步生成构建输入快照；返回与同步版本相同的文件摘要和 Git 状态。 */
+async function inputSnapshotAsync(root, context) {
+  const resolved = path.resolve(root);
+  const workspace = await gitWorkspace.submoduleSnapshotAsync(resolved);
+  const roots = [resolved].concat(workspace.submodules.filter((item) => item.initialized).map((item) => item.absolutePath));
+  const statesReady = mapLimited(roots, 5, (repoRoot) => gitInputStateAsync(repoRoot));
+  const headReady = gitHeadAsync(resolved);
+  const values = await Promise.all([statesReady, headReady]);
+  const states = values[0];
+  const submoduleStates = new Array(workspace.submodules.length).fill(null);
+  let stateIndex = 1;
+  for (let i = 0; i < workspace.submodules.length; i++) {
+    if (workspace.submodules[i].initialized) submoduleStates[i] = states[stateIndex++];
+  }
+  return inputSnapshot(resolved, context, {
+    workspace: workspace,
+    gitState: states[0],
+    submoduleStates: submoduleStates,
+    head: values[1]
+  });
 }
 
 /** 比较两次输入快照，返回配置和文件变化原因。 */
@@ -468,6 +542,11 @@ function buildPreflight(root, layout, nativeOn) {
   const state = readBuildState(root);
   const currentInput = inputSnapshot(root, { layout: layout, flavor: layout.flavor, target: layout.defaultTarget, nativeOn: nativeOn });
   const artifacts = artifactSnapshot(root, layout);
+  return buildPreflightResult(state, currentInput, artifacts);
+}
+
+/** 用已读取的构建状态、输入和产物生成预检结果；返回统一结构。 */
+function buildPreflightResult(state, currentInput, artifacts) {
   const reasons = [];
   let inputCompare = { same: false, reasons: ['no-build-state'], changedFiles: [] };
   let artifactCompare = { same: false, reasons: ['no-build-state'] };
@@ -490,6 +569,16 @@ function buildPreflight(root, layout, nativeOn) {
     inputChangesTruncated: inputCompare.changedFiles.length > 100,
     artifactChanges: artifactCompare.reasons
   };
+}
+
+/** 异步生成构建预检；返回与同步版本相同的结果。 */
+async function buildPreflightAsync(root, layout, nativeOn) {
+  const state = readBuildState(root);
+  const currentInput = await inputSnapshotAsync(root, {
+    layout: layout, flavor: layout.flavor, target: layout.defaultTarget, nativeOn: nativeOn
+  });
+  const artifacts = artifactSnapshot(root, layout);
+  return buildPreflightResult(state, currentInput, artifacts);
 }
 
 /** 返回 Keil 构建历史文件路径。扩展宿主和测试线程调用。 */
@@ -601,12 +690,14 @@ module.exports = {
   fileArtifact,
   artifactSnapshot,
   inputSnapshot,
+  inputSnapshotAsync,
   compareSnapshots,
   classifyBuildChanges,
   removedPathRelevant,
   compareArtifacts,
   compareDiagnostics,
   buildPreflight,
+  buildPreflightAsync,
   reuseBuildReason,
   buildReuseReason,
   historyPath,

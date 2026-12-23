@@ -21,7 +21,7 @@ function initRepo(root) {
 
 /** 验证代码上下文把子模块实际提交纳入 revision，并正确识别文件所属仓库。 */
 module.exports = async function runSubmoduleSupport() {
-  const { buildCodeContext } = require('../src/code_context');
+  const { buildCodeContext, buildCodeContextAsync } = require('../src/code_context');
   const { buildComponentBoundary } = require('../src/component_boundary');
   const gitWorkspace = require('../../shared/git_workspace');
   const scope = fs.mkdtempSync(path.join(os.tmpdir(), 'yt-code-submodule-'));
@@ -48,6 +48,9 @@ module.exports = async function runSubmoduleSupport() {
 
     const submodule = path.join(product, 'process_screw');
     const first = buildCodeContext(product);
+    const firstAsync = await buildCodeContextAsync(product);
+    assert.strictEqual(firstAsync.revision, first.revision);
+    assert.deepStrictEqual(firstAsync.workspace.submodules, first.workspace.submodules);
     const firstSub = first.workspace.submodules.find((item) => item.path === 'process_screw');
     assert.strictEqual(firstSub.state, 'clean');
     const fileRepo = gitWorkspace.fileRepository(product, path.join(submodule, 'yt_screw.c'));

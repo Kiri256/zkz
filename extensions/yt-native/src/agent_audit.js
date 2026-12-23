@@ -4,10 +4,9 @@ const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
 const {
-  git, gitDirOf, currentHead, currentBranch, readHeadName,
-  indexOidMap, isWorktreeClean
+  git, gitDirOf, readHeadName, indexOidMap
 } = require('./git_exec');
-const { isInstalled, isLocalInstalled } = require('./git_config');
+const { isLocalInstalled } = require('./git_config');
 const { loadTable, loadMeta, countByKind } = require('./enc_table');
 const {
   detectKind, isStrictUtf8, hasUtf8Bom, parseMapped, encodeCp936,
@@ -30,6 +29,7 @@ const { filterOperationBusy, encodingMismatchAsync } = require('./bootstrap');
 const loadShared = require('./load_shared');
 const { readOperation } = loadShared('project_operation');
 const gitWorkspace = loadShared('git_workspace');
+const nativeInstalled = loadShared('native_installed');
 
 /** 递归排序对象键，生成稳定状态摘要。 */
 function stable(value) {
@@ -91,27 +91,33 @@ function loadUnstable(repoRoot) {
   } catch (_) { return []; }
 }
 
-/** 判定编码表相对当前分支是否漂移，不写侧边文件。 */
-function tableDriftReadOnly(repoRoot) {
+/** 判定编码表相对当前分支是否漂移；可传入已读取的 ref，且不写侧边文件。 */
+function tableDriftReadOnly(repoRoot, currentRef) {
   const meta = loadMeta(repoRoot);
   if (!meta || !meta.ref) return false;
-  const ref = readHeadName(repoRoot);
+  const ref = currentRef === undefined ? readHeadName(repoRoot) : currentRef;
   return !!(ref && meta.ref !== ref);
 }
 
 /** 生成给 Agent 的结构化 native 状态和稳定 revision。 */
 async function nativeStatus(repoRoot) {
   const root = path.resolve(repoRoot);
-  const installed = isInstalled(root);
+  const installedReady = nativeInstalled.isNativeInstalledAsync(root);
+  const workspaceReady = gitWorkspace.submoduleSnapshotAsync(root);
+  const repositoryReady = gitWorkspace.repositoryStateAsync(root);
+  const installed = await installedReady;
+  const workspace = await workspaceReady;
+  const repository = await repositoryReady;
   const localOn = isLocalInstalled(root);
   const table = loadTable(root);
   const meta = loadMeta(root) || null;
+  const installedReadyList = Promise.all(workspace.submodules.map((item) => item.initialized
+    ? nativeInstalled.isNativeInstalledAsync(item.absolutePath)
+    : Promise.resolve(false)));
+  const mismatchReady = installed
+    ? encodingMismatchAsync(root).then((value) => value || [], () => [])
+    : Promise.resolve([]);
   let mismatch = [];
-  if (installed) {
-    try { mismatch = (await encodingMismatchAsync(root)) || []; } catch (_) { mismatch = []; }
-  }
-  let clean = null;
-  try { clean = isWorktreeClean(root); } catch (_) { clean = null; }
   const roundtrip = loadRoundtripFailures(root);
   const drops = loadCp936Drops(root);
   const filterFail = loadFilterFail(root);
@@ -123,17 +129,20 @@ async function nativeStatus(repoRoot) {
     headers: handshakeRaw.headers || {}
   } : null;
   const pending = pendingLocalState(root);
-  const keil = keilTreeStatus(root);
-  const workspace = gitWorkspace.submoduleSnapshot(root);
-  const submodules = workspace.submodules.map((item) => {
+  const keil = keilTreeStatus(root, workspace);
+  const mismatchAndInstalled = await Promise.all([mismatchReady, installedReadyList]);
+  mismatch = mismatchAndInstalled[0];
+  const submoduleInstalled = mismatchAndInstalled[1];
+  const submodules = workspace.submodules.map((item, index) => {
     let native = null;
     if (item.initialized) {
       const files = loadTable(item.absolutePath);
+      const ref = item.branch ? 'refs/heads/' + item.branch : (item.head ? 'detached' : '');
       native = {
-        filterInstalled: isInstalled(item.absolutePath),
+        filterInstalled: !!submoduleInstalled[index],
         tableCount: Object.keys(files).length,
-        tableDrift: tableDriftReadOnly(item.absolutePath),
-        worktreeClean: isWorktreeClean(item.absolutePath)
+        tableDrift: tableDriftReadOnly(item.absolutePath, ref),
+        worktreeClean: !item.dirty
       };
     }
     return Object.assign({}, item, { native: native });
@@ -148,8 +157,8 @@ async function nativeStatus(repoRoot) {
     schema: 1,
     readOnly: true,
     root: root,
-    branch: currentBranch(root) || '',
-    head: currentHead(root) || '',
+    branch: repository.branch || (repository.head ? 'detached' : ''),
+    head: repository.head || '',
     filter: {
       installed: installed,
       glob: sourceGlobs(root)
@@ -166,7 +175,7 @@ async function nativeStatus(repoRoot) {
       drift: tableDriftReadOnly(root)
     },
     worktree: {
-      clean: clean,
+      clean: !repository.dirty,
       gitLocks: gitLocks(root),
       operationBusy: operationBusy,
       operation: operationBusy ? {
@@ -290,7 +299,7 @@ function fileStatus(repoRoot, file) {
   const rel = repository.repositoryRel;
   const displayRel = target.rel;
   const abs = target.abs;
-  const installed = isInstalled(root);
+  const installed = nativeInstalled.isNativeInstalled(root);
   const source = isSourceExt(rel, root);
   const library = isLibRel(root, rel);
   const managed = installed && source && !library;

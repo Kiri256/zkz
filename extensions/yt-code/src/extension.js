@@ -43,7 +43,7 @@ function activate(context) {
   ensureSettings();
   context.subscriptions.push(vscode.workspace.onDidChangeWorkspaceFolders(ensureSettings));
   context.subscriptions.push(vscode.commands.registerCommand('yt-code.agentContext', (args) => {
-    return require('./agent_tools').getCodeContextTool(args || {});
+    return require('./agent_tools').getCodeContextToolAsync(args || {});
   }));
   context.subscriptions.push(vscode.commands.registerCommand('yt-code.agentImpact', (args) => {
     return require('./agent_tools').checkImpactTool(args || {});
@@ -370,7 +370,7 @@ function activate(context) {
 async function invokeAgentTool(name, args) {
   const tools = require('./agent_tools');
   let value;
-  if (name === 'yt_code_context') value = tools.codeContextTool(args);
+  if (name === 'yt_code_context') value = await tools.codeContextToolAsync(args);
   else if (name === 'yt_file_context') value = tools.fileContextTool(args);
   else if (name === 'yt_explain_preprocessor') value = tools.explainPreprocessorTool(args);
   else if (name === 'yt_refresh_compile_commands') value = await tools.refreshCompileCommandsTool(args);

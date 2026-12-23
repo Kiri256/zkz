@@ -152,8 +152,8 @@ function commitOid(value) {
 }
 
 /** 建立产品仓和子模块各自的源文件上下文，供编码和戳记使用。扩展宿主调用。 */
-function buildSourceContext(repoRoot, productTable) {
-  const snapshot = gitWorkspace.submoduleSnapshot(repoRoot);
+function buildSourceContext(repoRoot, productTable, snapshotOverride) {
+  const snapshot = snapshotOverride || gitWorkspace.submoduleSnapshot(repoRoot);
   const repositories = [{ prefix: '', root: repoRoot, table: productTable, sub: null, isLibraryPath: null }];
   for (const item of snapshot.submodules) {
     if (!item.initialized) continue;
@@ -249,20 +249,26 @@ function fileStamp(p) {
 // 已入库且和工作区一致时用 blob。工作区改过、问不到工作区、skip-worktree 或还没入库时用文件时间。文件不存在返回空串。扩展宿主调用。
 function sourceStamp(repoRoot, rel, worktreeDirty, forceStat, context) {
   const abs = path.join(repoRoot, rel);
-  let st = null;
-  try { st = fs.statSync(abs); } catch (err) {
-    if (err.code === 'ENOENT' || err.code === 'ENOTDIR') return '';
-    throw err;
-  }
-  if (!st.isFile()) return '';
-  const stat = [st.size, st.mtimeMs, st.ctimeMs, st.ino].join('|');
+  const statAt = () => {
+    try {
+      const st = fs.statSync(abs);
+      return st.isFile() ? [st.size, st.mtimeMs, st.ctimeMs, st.ino].join('|') : '';
+    } catch (err) {
+      if (err.code === 'ENOENT' || err.code === 'ENOTDIR') return '';
+      throw err;
+    }
+  };
   const owner = context ? ownerForRel(context, rel) : null;
-  if (owner && owner.sub) return 's:' + String(owner.sub.head || '') + ':' + stat;
+  if (owner && owner.sub) {
+    const subStat = statAt();
+    return subStat ? 's:' + String(owner.sub.head || '') + ':' + subStat : '';
+  }
   // worktreeDirty 为 null 表示 git 没问成，不能当成没改过。
-  if (forceStat || !worktreeDirty || worktreeDirty.has(rel)) return stat;
-  const oid = indexBlobOid(repoRoot, rel);
-  if (oid) return 'b:' + oid;
-  return stat;
+  if (!forceStat && worktreeDirty && !worktreeDirty.has(rel)) {
+    const oid = indexBlobOid(repoRoot, rel);
+    if (oid) return 'b:' + oid;
+  }
+  return statAt();
 }
 
 function blobStamp(value) {
@@ -867,11 +873,11 @@ function syncKeilTree(repoRoot, emit) {
 }
 
 /** 只读比较真源、编码表、仓库提交和当前编烧树，返回哪些文件或链接需要同步。 */
-function keilTreeStatus(repoRoot) {
+function keilTreeStatus(repoRoot, snapshotOverride) {
   const stamp = readJson(keilStampPath(repoRoot), null) || {};
   const kn = keilNativeRoot(repoRoot);
   const productTable = loadTable(repoRoot);
-  const sourceContext = buildSourceContext(repoRoot, productTable);
+  const sourceContext = buildSourceContext(repoRoot, productTable, snapshotOverride);
   const table = combinedSourceTable(sourceContext, productTable);
   const head = currentHead(repoRoot) || '';
   const listed = listWorktreeChanges(repoRoot);

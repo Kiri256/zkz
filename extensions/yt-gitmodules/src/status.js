@@ -75,7 +75,7 @@ async function buildStatus(repoRoot) {
   if (!productRoot) throw new Error('不是 Git 产品仓: ' + repoRoot);
   const loaded = resolveComponents(productRoot);
   const gitlinkStart = startTimer();
-  const snapshot = gitWorkspace.submoduleSnapshot(productRoot);
+  const snapshot = await gitWorkspace.submoduleSnapshotAsync(productRoot);
   const sharedByPath = new Map(snapshot.submodules.map((item) => [item.path, item]));
   const missingFacts = loaded.components.filter((item) => !sharedByPath.has(item.path));
   if (missingFacts.length) {
@@ -86,7 +86,7 @@ async function buildStatus(repoRoot) {
   }
   const snapshotMs = elapsedMs(gitlinkStart);
   let componentsMs = 0;
-  const components = await mapLimited(loaded.components, 3, async (component) => {
+  const components = await mapLimited(loaded.components, 5, async (component) => {
     const mark = startTimer();
     const value = await readComponentStatus(productRoot, component, sharedByPath.get(component.path));
     componentsMs += elapsedMs(mark);
@@ -106,7 +106,7 @@ async function buildStatus(repoRoot) {
     components
   };
   recordPerf(productRoot, 'yt-gitmodules.buildStatus', {
-    ms: elapsedMs(started), components: components.length, concurrency: 3,
+    ms: elapsedMs(started), components: components.length, concurrency: 5,
     snapshotMs: snapshotMs, componentsMs: componentsMs
   });
   return result;

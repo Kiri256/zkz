@@ -2061,7 +2061,7 @@ test('library attributes cancel -text so autocrlf still applies', () => {
   assert.ok(body.indexOf('output.hex') < 0);
 });
 
-test('new settings keep an installed filter and source lists follow glob', () => {
+test('new settings keep an installed filter and source lists follow glob', async () => {
   const os = require('os');
   const fs = require('fs');
   const path = require('path');
@@ -2101,6 +2101,7 @@ test('new settings keep an installed filter and source lists follow glob', () =>
     assert.strictEqual(Object.prototype.hasOwnProperty.call(before.native, 'enabled'), false);
     assert.strictEqual(Object.prototype.hasOwnProperty.call(before.native, 'local'), false);
     assert.strictEqual(isInstalled(root), true);
+    assert.strictEqual(await require('../../shared/native_installed').isNativeInstalledAsync(root), true);
     assert.strictEqual(filterSwitchWanted(root), true);
     const after = JSON.parse(fs.readFileSync(path.join(root, '.yt', 'settings.jsonc'), 'utf8'));
     assert.strictEqual(after.native.enabled, true);

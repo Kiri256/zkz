@@ -10,7 +10,7 @@ const loadShared = require('./load_shared');
 const { record: recordPerf, startTimer, elapsedMs } = loadShared('perf');
 const gitWorkspace = loadShared('git_workspace');
 const { resolveMacroRoot, parseFullMacroTable, getYtVersionText } = require('./macros');
-const { buildCodeContext, readSource, compileCommandCovers } = require('./code_context');
+const { buildCodeContext, buildCodeContextAsync, readSource, compileCommandCovers } = require('./code_context');
 const { explainPreprocessor } = require('./preprocessor');
 const { requestCompileCommands } = require('./refresh_controller');
 const { runClangdCheck, runClangdCheckReusable, runClangdChecks, runClangdNavigation } = require('./clangd_check');
@@ -148,10 +148,25 @@ function getCodeContextTool(args) {
   });
 }
 
+/** 异步返回代码上下文摘要；返回结构与同步入口一致。 */
+async function getCodeContextToolAsync(args) {
+  return codeContextView(await buildCodeContextAsync(activeRoot()), args, {
+    defaultMacroNames: require('./lists').loadWorkspaceLists().macroKeys
+  });
+}
+
 /** 按 action 返回工程上下文或全部配置，保持入口参数校验。扩展宿主调用。 */
 function codeContextTool(args) {
   const action = String(args && args.action || 'context').trim();
   if (action === 'context') return getCodeContextTool(args);
+  if (action === 'configurations') return listConfigurationsTool(args);
+  throw new Error('action 必须是 context 或 configurations');
+}
+
+/** 异步执行只读上下文查询；返回配置分析或代码上下文。 */
+async function codeContextToolAsync(args) {
+  const action = String(args && args.action || 'context').trim();
+  if (action === 'context') return getCodeContextToolAsync(args);
   if (action === 'configurations') return listConfigurationsTool(args);
   throw new Error('action 必须是 context 或 configurations');
 }
@@ -1868,7 +1883,7 @@ function configAnalysisTool(args) {
 async function refreshCompileCommandsTool() {
   const root = activeRoot();
   const refreshed = await requestCompileCommands(root, { log: () => { } });
-  const context = buildCodeContext(root);
+  const context = await buildCodeContextAsync(root);
   return {
     schema: 1,
     refreshed: true,
@@ -1892,7 +1907,9 @@ async function switchFlavorTool(args) {
 
 module.exports = {
   getCodeContextTool,
+  getCodeContextToolAsync,
   codeContextTool,
+  codeContextToolAsync,
   targetInputsTool,
   listConfigurationsTool,
   fileContextTool,

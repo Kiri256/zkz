@@ -172,14 +172,8 @@ function macroContext(root) {
 }
 
 /** 生成供 agent 查询的一份只读代码上下文；revision 随配置、宏和编译数据库内容变化。 */
-function buildCodeContext(root) {
-  const resolvedRoot = path.resolve(String(root || ''));
+function codeContextFrom(resolvedRoot, layout, layoutError, branch, submoduleState) {
   const revisionRoot = process.platform === 'win32' ? resolvedRoot.toLowerCase() : resolvedRoot;
-  const branch = readHeadName(resolvedRoot);
-  let layout = null;
-  let layoutError = '';
-  try { layout = resolveKeilLayout(resolvedRoot); }
-  catch (e) { layoutError = String(e && e.message ? e.message : e); }
   const branchStale = isCompileCommandsBranchStale(resolvedRoot);
   const layoutStale = isCompileCommandsLayoutStale(resolvedRoot);
   const projectFile = layout && layout.projectFile ? layout.projectFile : '';
@@ -187,7 +181,6 @@ function buildCodeContext(root) {
   const digest = projectExists ? projectDigest(projectFile) : '';
   const cc = compileCommandsInfo(resolvedRoot, layout, branch, branchStale, layoutStale, digest);
   const macros = macroContext(resolvedRoot);
-  const submoduleState = gitWorkspace.submoduleSnapshot(resolvedRoot);
   if (!projectExists && cc.current) {
     cc.current = false;
     cc.reasons.push('missing-project');
@@ -231,6 +224,30 @@ function buildCodeContext(root) {
   };
 }
 
+/** 同步生成代码上下文；保留给同步调用方，返回完整上下文对象。 */
+function buildCodeContext(root) {
+  const resolvedRoot = path.resolve(String(root || ''));
+  const branch = readHeadName(resolvedRoot);
+  let layout = null;
+  let layoutError = '';
+  try { layout = resolveKeilLayout(resolvedRoot); }
+  catch (e) { layoutError = String(e && e.message ? e.message : e); }
+  const submoduleState = gitWorkspace.submoduleSnapshot(resolvedRoot);
+  return codeContextFrom(resolvedRoot, layout, layoutError, branch, submoduleState);
+}
+
+/** 异步生成代码上下文；并发读取子模块后返回与同步版本相同的结构。 */
+async function buildCodeContextAsync(root) {
+  const resolvedRoot = path.resolve(String(root || ''));
+  const branch = readHeadName(resolvedRoot);
+  let layout = null;
+  let layoutError = '';
+  try { layout = resolveKeilLayout(resolvedRoot); }
+  catch (e) { layoutError = String(e && e.message ? e.message : e); }
+  const submoduleState = await gitWorkspace.submoduleSnapshotAsync(resolvedRoot);
+  return codeContextFrom(resolvedRoot, layout, layoutError, branch, submoduleState);
+}
+
 /** 某个绝对文件是否直接出现在 compile_commands 中；头文件允许由 clangd 推导线。 */
 function compileCommandCovers(root, file) {
   const info = fileInfo(path.join(root, 'compile_commands.json'));
@@ -249,6 +266,7 @@ function compileCommandCovers(root, file) {
 
 module.exports = {
   buildCodeContext,
+  buildCodeContextAsync,
   readSource,
   compileCommandCovers,
   stableStringify,

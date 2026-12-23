@@ -142,12 +142,12 @@ async function keilStatusText(args) {
   const flavor = require('./keil_layout').resolveKeilLayout(pair.root).flavor;
   const mark = flavorMark(flavor);
   const layout = require('./keil_layout').resolveKeilLayout(pair.root);
-  const nativeOn = loadShared('native_installed').isNativeInstalled(pair.root);
+  const nativeOn = await loadShared('native_installed').isNativeInstalledAsync(pair.root);
   const syncReady = nativeOn ? await require('./keil').nativeSyncCommandReady() : false;
   const buildState = require('./build_state');
   const lock = loadShared('project_operation').readOperation(pair.root);
   const busy = operationBusy(pair.root);
-  const pre = buildState.buildPreflight(pair.root, layout, nativeOn);
+  const pre = await buildState.buildPreflightAsync(pair.root, layout, nativeOn);
   const removalScope = pre.inputChanges.some((item) => item && item.change === 'removed')
     ? await targetInputScope(layout) : null;
   const classified = buildState.classifyBuildChanges(pre, removalScope);
@@ -409,8 +409,8 @@ async function buildPlanTool(args) {
   const root = pair.root;
   const layout = require('./keil_layout').resolveKeilLayout(root);
   const state = require('./build_state');
-  const nativeOn = loadShared('native_installed').isNativeInstalled(root);
-  const pre = state.buildPreflight(root, layout, nativeOn);
+  const nativeOn = await loadShared('native_installed').isNativeInstalledAsync(root);
+  const pre = await state.buildPreflightAsync(root, layout, nativeOn);
   const busy = operationBusy(root);
   const changes = Array.isArray(pre.inputChanges) ? pre.inputChanges : [];
   // 已删除路径不再属于当前 Target 的输入，只留计数和少量样本，避免目录清理淹没有效变化。

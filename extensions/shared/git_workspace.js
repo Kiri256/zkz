@@ -2,7 +2,7 @@
 
 const fs = require('fs');
 const path = require('path');
-const { execFileSync } = require('child_process');
+const { execFileSync, execFile } = require('child_process');
 
 const GIT_TIMEOUT_MS = 5000;
 const GIT_MAX_BUFFER = 64 * 1024 * 1024;
@@ -109,11 +109,27 @@ function gitText(root, args, allowFail) {
   }
 }
 
-/** 从 git ls-files --stage -z 中提取 gitlink 固定提交。 */
-function gitlinkMap(root) {
+/** 异步执行只读 Git 命令，供多个子模块并发取状态；失败时按 allowFail 返回空串。 */
+function gitTextAsync(root, args, allowFail) {
+  return new Promise((resolve, reject) => {
+    execFile(gitBin(), ['-C', path.resolve(root)].concat(args), {
+      windowsHide: true, timeout: GIT_TIMEOUT_MS, encoding: 'utf8',
+      maxBuffer: GIT_MAX_BUFFER
+    }, (error, stdout) => {
+      if (error) {
+        if (allowFail) resolve('');
+        else reject(error);
+        return;
+      }
+      resolve(String(stdout || ''));
+    });
+  });
+}
+
+/** 从 ls-files --stage 的原始输出中提取 Gitlink；返回路径到提交号的 Map。 */
+function parseStagedGitlinks(raw) {
   const map = new Map();
-  const raw = gitText(root, ['ls-files', '--stage', '-z'], true);
-  for (const rec of raw.split('\0')) {
+  for (const rec of String(raw || '').split('\0')) {
     const tab = rec.indexOf('\t');
     if (tab < 0) continue;
     const meta = rec.slice(0, tab).trim().split(/\s+/);
@@ -123,11 +139,10 @@ function gitlinkMap(root) {
   return map;
 }
 
-/** 从产品仓 HEAD 树读取已提交的 Gitlink，返回路径到提交号的 Map。 */
-function committedGitlinkMap(root) {
+/** 从 ls-tree HEAD 的原始输出中提取已提交 Gitlink；返回路径到提交号的 Map。 */
+function parseCommittedGitlinks(raw) {
   const map = new Map();
-  const raw = gitText(root, ['ls-tree', '-r', '-z', 'HEAD'], true);
-  for (const rec of raw.split('\0')) {
+  for (const rec of String(raw || '').split('\0')) {
     const tab = rec.indexOf('\t');
     if (tab < 0) continue;
     const meta = rec.slice(0, tab).trim().split(/\s+/);
@@ -135,6 +150,26 @@ function committedGitlinkMap(root) {
     map.set(rec.slice(tab + 1).replace(/\\/g, '/'), meta[2]);
   }
   return map;
+}
+
+/** 从 git ls-files --stage -z 中提取 gitlink 固定提交。 */
+function gitlinkMap(root) {
+  return parseStagedGitlinks(gitText(root, ['ls-files', '--stage', '-z'], true));
+}
+
+/** 异步提取已暂存 Gitlink；返回路径到提交号的 Map。 */
+async function gitlinkMapAsync(root) {
+  return parseStagedGitlinks(await gitTextAsync(root, ['ls-files', '--stage', '-z'], true));
+}
+
+/** 从产品仓 HEAD 树读取已提交的 Gitlink，返回路径到提交号的 Map。 */
+function committedGitlinkMap(root) {
+  return parseCommittedGitlinks(gitText(root, ['ls-tree', '-r', '-z', 'HEAD'], true));
+}
+
+/** 异步提取 HEAD 中已提交 Gitlink；返回路径到提交号的 Map。 */
+async function committedGitlinkMapAsync(root) {
+  return parseCommittedGitlinks(await gitTextAsync(root, ['ls-tree', '-r', '-z', 'HEAD'], true));
 }
 
 /** 返回指定路径的已提交和已暂存 Gitlink；路径省略时返回仓库内全部 Gitlink。 */
@@ -153,8 +188,7 @@ function gitlinkFacts(root, paths) {
 }
 
 /** 用一次 porcelain v2 状态读取子模块分支、HEAD 和脏状态。 */
-function repositoryState(root) {
-  const raw = gitText(root, ['status', '--porcelain=v2', '--branch', '-z', '--untracked-files=normal', '--no-renames'], true);
+function parseRepositoryState(raw) {
   const records = raw.split('\0');
   let head = '';
   let branch = '';
@@ -172,51 +206,68 @@ function repositoryState(root) {
   return { head: head, branch: branch, dirty: dirty };
 }
 
-/** 返回产品仓及各已初始化子模块的稳定快照；没有 .gitmodules 时返回空列表。 */
-function submoduleSnapshot(root) {
-  const productRoot = path.resolve(String(root || ''));
-  const mapped = readGitmodules(productRoot);
-  if (!mapped.length) return { present: false, available: true, count: 0, submodules: [], error: '' };
-  const pins = gitlinkMap(productRoot);
-  const committedPins = committedGitlinkMap(productRoot);
+/** 读取一个仓库的分支、HEAD 和脏状态；返回稳定对象。 */
+function repositoryState(root) {
+  return parseRepositoryState(gitText(root, ['status', '--porcelain=v2', '--branch', '-z', '--untracked-files=normal', '--no-renames'], true));
+}
+
+/** 异步读取一个仓库的分支、HEAD 和脏状态；返回稳定对象。 */
+async function repositoryStateAsync(root) {
+  return parseRepositoryState(await gitTextAsync(root, ['status', '--porcelain=v2', '--branch', '-z', '--untracked-files=normal', '--no-renames'], true));
+}
+
+/** 收集子模块声明、Gitlink 和初始化标记；只读文件系统，不启动 Git。 */
+function submoduleEntries(productRoot, mapped, pins, committedPins) {
   const known = new Map(mapped.map((item) => [item.path, item]));
   const paths = Array.from(known.keys()).sort();
-  const submodules = [];
-  for (let i = 0; i < paths.length; i++) {
-    const rel = paths[i].replace(/\\/g, '/');
+  return paths.map((rel0) => {
+    const rel = rel0.replace(/\\/g, '/');
     const declaration = known.get(rel) || { name: rel, path: rel, branch: '' };
     const absolutePath = path.resolve(productRoot, rel);
     const stagedGitlink = pins.get(rel) || '';
     const committedGitlink = committedPins.get(rel) || '';
-    const gitlink = stagedGitlink || committedGitlink;
-    const initialized = fs.existsSync(path.join(absolutePath, '.git'));
-    const repository = initialized ? repositoryState(absolutePath) : { head: '', branch: '', dirty: false };
+    return {
+      declaration: declaration,
+      absolutePath: absolutePath,
+      stagedGitlink: stagedGitlink,
+      committedGitlink: committedGitlink,
+      gitlink: stagedGitlink || committedGitlink,
+      initialized: fs.existsSync(path.join(absolutePath, '.git')),
+      path: rel
+    };
+  });
+}
+
+/** 合并子模块声明和各仓库现场状态；返回公共快照对象。 */
+function finishSubmoduleSnapshot(pins, committedPins, entries, repositories) {
+  const submodules = entries.map((entry, index) => {
+    const repository = repositories[index] || { head: '', branch: '', dirty: false };
     const head = repository.head;
     const dirty = repository.dirty;
-    const headDiffers = !!(gitlink && head && gitlink !== head);
+    const headDiffers = !!(entry.gitlink && head && entry.gitlink !== head);
     let state = 'clean';
-    if (!initialized) state = 'uninitialized';
+    if (!entry.initialized) state = 'uninitialized';
     else if (headDiffers) state = 'mismatch';
     else if (dirty) state = 'dirty';
     else if (!head) state = 'uninitialized';
-    submodules.push({
-      name: declaration.name || rel,
-      path: rel,
-      absolutePath: absolutePath,
-      declaredBranch: declaration.branch || '',
-      gitlink: gitlink,
-      committedGitlink: committedGitlink,
-      stagedGitlink: stagedGitlink,
+    return {
+      name: entry.declaration.name || entry.path,
+      path: entry.path,
+      absolutePath: entry.absolutePath,
+      declaredBranch: entry.declaration.branch || '',
+      gitlink: entry.gitlink,
+      committedGitlink: entry.committedGitlink,
+      stagedGitlink: entry.stagedGitlink,
       head: head,
       branch: repository.branch,
-      initialized: initialized,
+      initialized: entry.initialized,
       dirty: dirty,
       changed: dirty || headDiffers,
-      matchesPin: !!(gitlink && head && gitlink === head),
+      matchesPin: !!(entry.gitlink && head && entry.gitlink === head),
       marker: state === 'uninitialized' ? '-' : (state === 'mismatch' ? '+' : ' '),
       state: state
-    });
-  }
+    };
+  });
   return {
     present: true,
     available: pins.size > 0 || committedPins.size > 0,
@@ -224,6 +275,34 @@ function submoduleSnapshot(root) {
     submodules: submodules,
     error: pins.size > 0 || committedPins.size > 0 ? '' : '无法读取产品仓 Gitlink'
   };
+}
+
+/** 返回产品仓及各已初始化子模块的稳定快照；没有 .gitmodules 时返回空列表。 */
+function submoduleSnapshot(root) {
+  const productRoot = path.resolve(String(root || ''));
+  const mapped = readGitmodules(productRoot);
+  if (!mapped.length) return { present: false, available: true, count: 0, submodules: [], error: '' };
+  const pins = gitlinkMap(productRoot);
+  const committedPins = committedGitlinkMap(productRoot);
+  const entries = submoduleEntries(productRoot, mapped, pins, committedPins);
+  const repositories = entries.map((entry) => entry.initialized
+    ? repositoryState(entry.absolutePath) : { head: '', branch: '', dirty: false });
+  return finishSubmoduleSnapshot(pins, committedPins, entries, repositories);
+}
+
+/** 并发读取产品仓 Gitlink 和全部子模块状态；返回与同步快照相同的结构。 */
+async function submoduleSnapshotAsync(root) {
+  const productRoot = path.resolve(String(root || ''));
+  const mapped = readGitmodules(productRoot);
+  if (!mapped.length) return { present: false, available: true, count: 0, submodules: [], error: '' };
+  const pinsReady = gitlinkMapAsync(productRoot);
+  const committedReady = committedGitlinkMapAsync(productRoot);
+  const pins = await pinsReady;
+  const committedPins = await committedReady;
+  const entries = submoduleEntries(productRoot, mapped, pins, committedPins);
+  const repositories = await Promise.all(entries.map((entry) => entry.initialized
+    ? repositoryStateAsync(entry.absolutePath) : Promise.resolve({ head: '', branch: '', dirty: false })));
+  return finishSubmoduleSnapshot(pins, committedPins, entries, repositories);
 }
 
 /** 返回用于文件 Git 操作的最近仓库上下文；文件仍在产品根外时抛错。 */
@@ -398,6 +477,8 @@ module.exports = {
   parseGitmodules,
   readGitmodules,
   submoduleSnapshot,
+  submoduleSnapshotAsync,
+  repositoryStateAsync,
   gitlinkFacts,
   normalizeComponentPath,
   defaultComponent,
