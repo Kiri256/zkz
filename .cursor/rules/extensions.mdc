@@ -6,7 +6,7 @@ alwaysApply: false
 
 # 扩展
 
-现有扩展各自独立：`zkz-native`（编码与编烧树）、`zkz-code`（宏表、折叠、clangd）、`zkz-keil`（UV4、J-Link、Cortex-Debug）、`gitmodules-assistant`（`.gitmodules` 子模块流程，名称不带 `zkz` 前缀）。扩展之间只走公开命令。工程根、Keil 布局、工程根解析、设置和代理 MCP 协议在 `extensions/shared/`。四个扩展各自注册自己的 MCP：`zkz-native`、`zkz-keil`、`zkz-code`、`gitmodules-assistant`；子模块扩展只复用共享 MCP 协议。Cursor 写在该工程的 `.cursor/mcp.json`，VS Code 写在 `.vscode/mcp.json`，每个工作区一份；同一地址同时写项目 `.codex/config.toml` 的 `# >>> zkz mcp <名>` 托管块。端口变化替换托管块，其他配置和同名手写表不覆盖，停用去块。每个窗口按工作区听自己的端口，端口被占就顺延。四个扩展源码用同目录的 `load_shared.js`：`loadShared('模块名')`。这个函数从本文件所在目录向上找 `shared/<名>.js`。源码树命中 `extensions/shared/`，装进扩展后命中 `src/shared/`。四份 `src/load_shared.js` 内容相同。
+现有扩展各自独立：`zkz-native`（编码与编烧树）、`zkz-code`（宏表、折叠、clangd）、`zkz-keil`（UV4、J-Link、Cortex-Debug）、`zkz-gitmodules`（子模块流程与产品组合策略）。扩展之间只走公开命令。工程根、Keil 布局、工程根解析、设置、Git 子模块事实模型和代理 MCP 协议在 `extensions/shared/`；四个扩展统一消费 `shared/git_workspace.js`，子模块策略留在 `zkz-gitmodules`。四个扩展各自注册自己的 MCP：`zkz-native`、`zkz-keil`、`zkz-code`、`zkz-gitmodules`。Cursor 写在该工程的 `.cursor/mcp.json`，VS Code 写在 `.vscode/mcp.json`，每个工作区一份；同一地址同时写项目 `.codex/config.toml` 的 `# >>> zkz mcp <名>` 托管块。端口变化替换托管块，其他配置和同名手写表不覆盖，停用去块。每个窗口按工作区听自己的端口，端口被占就顺延。四个扩展源码用同目录的 `load_shared.js`：`loadShared('模块名')`。这个函数从本文件所在目录向上找 `shared/<名>.js`。源码树命中 `extensions/shared/`，装进扩展后命中 `src/shared/`。四份 `src/load_shared.js` 内容相同。
 
 打包不再改写 require。`src/` 里直接 `require('../../shared/...')` 或 `require('./shared/...')` 时打包失败。`extensions/package_*.py` 按白名单拷 `src/`，并按 `loadShared('名')` 把共享文件拷进 vsix 的 `src/shared/`。共享文件里 `require('./别的')` 的依赖一并拷走。新增或改名 JS、JSON 时，同步改对应打包脚本。测试只在仓库里跑，仍可 `require('../../shared/<名>')`。
 

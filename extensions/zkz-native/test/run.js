@@ -1985,6 +1985,13 @@ async function runAsync() {
     fail('push rejects a gbk file rewritten as utf8', e);
   }
 
+  try {
+    await require('./submodule_support')();
+    ok('submodule files use their own Git root, filters and Keil tree');
+  } catch (e) {
+    fail('submodule files use their own Git root, filters and Keil tree', e);
+  }
+
   finish(extra);
 }
 

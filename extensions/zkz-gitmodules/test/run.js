@@ -13,6 +13,7 @@ const {
   loadComponents, configReport, validateComponents, matchesBranch, matchesTag, looksLikeToolboxRoot
 } = require('../src/config');
 const { MCP_TOOLS, invokeMcpTool } = require('../src/mcp');
+const { deliveryCheck } = require('../src/delivery');
 const { handleMcp, portCandidates, startAgentBridge } = require('../../shared/agent_mcp');
 
 /** 同步执行 Git 命令，测试失败时直接展示命令和错误输出。 */
@@ -55,10 +56,10 @@ function createFixture(root) {
   git(product, ['init', '-b', 'main']);
   git(product, ['config', 'user.name', 'Product User']);
   git(product, ['config', 'user.email', 'product@example.com']);
-  fs.writeFileSync(path.join(product, '.gitmodules-assistant.json'), JSON.stringify({
-    components: [{ name: 'process_screw', path: 'process_screw', branchPrefix: 'process_screw', tagPrefix: 'process_screw-v' }]
+  fs.writeFileSync(path.join(product, '.zkz-gitmodules.json'), JSON.stringify({
+    components: [{ path: 'process_screw', branchPrefix: 'process_screw', tagPrefix: 'process_screw-v' }]
   }, null, 2) + '\n', 'utf8');
-  git(product, ['add', '.gitmodules-assistant.json']);
+  git(product, ['add', '.zkz-gitmodules.json']);
   git(product, ['add', 'process_screw']);
   git(product, ['commit', '-m', 'add screw gitlink']);
   return { origin, dev, product, submodule, first };
@@ -82,7 +83,7 @@ function publishSecondVersion(fixture, root) {
 async function callMcpTool(name, args, repoRoot) {
   const response = await handleMcp({
     jsonrpc: '2.0', id: 7, method: 'tools/call', params: { name, arguments: args || {} }
-  }, MCP_TOOLS, (tool, input) => invokeMcpTool(tool, input, repoRoot), 'gitmodules-assistant');
+  }, MCP_TOOLS, (tool, input) => invokeMcpTool(tool, input, repoRoot), 'zkz-gitmodules');
   assert.strictEqual(response.status, 200);
   assert.strictEqual(response.body.result.isError, false, response.body.result.content[0].text);
   return JSON.parse(response.body.result.content[0].text);
@@ -90,12 +91,13 @@ async function callMcpTool(name, args, repoRoot) {
 
 /** 运行本扩展的端到端测试，结束时清理临时仓库并返回进程退出码。 */
 async function run() {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'gitmodules-assistant-'));
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'zkz-gitmodules-'));
   try {
     const manifest = JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'package.json'), 'utf8'));
     const extensionSource = fs.readFileSync(path.join(__dirname, '..', 'src', 'extension.js'), 'utf8');
-    assert.strictEqual(manifest.name.startsWith('zkz-'), false);
-    assert.deepStrictEqual(portCandidates('gitmodules-assistant', ''), [49100]);
+    assert.strictEqual(manifest.name, 'zkz-gitmodules');
+    assert.strictEqual(manifest.publisher, 'zkz');
+    assert.deepStrictEqual(portCandidates('zkz-gitmodules', ''), [49100]);
     assert.strictEqual(looksLikeToolboxRoot(path.resolve(__dirname, '..', '..', '..')), true);
     for (const entry of manifest.contributes.commands) {
       assert(extensionSource.includes("registerCommand('" + entry.command + "'"), '未注册命令 ' + entry.command);
@@ -104,12 +106,12 @@ async function run() {
     const observed = [];
     const timed = await handleMcp({
       jsonrpc: '2.0', id: 1, method: 'tools/call',
-      params: { name: 'gitmodules_status', arguments: {} }
-    }, MCP_TOOLS, async () => '{"ok":true}', 'gitmodules-assistant', (event) => observed.push(event));
+      params: { name: 'zkz_gitmodules_status', arguments: {} }
+    }, MCP_TOOLS, async () => '{"ok":true}', 'zkz-gitmodules', (event) => observed.push(event));
     assert.strictEqual(timed.status, 200);
     assert.strictEqual(observed.length, 1);
-    assert.strictEqual(observed[0].extension, 'gitmodules-assistant');
-    assert.strictEqual(observed[0].tool, 'gitmodules_status');
+    assert.strictEqual(observed[0].extension, 'zkz-gitmodules');
+    assert.strictEqual(observed[0].tool, 'zkz_gitmodules_status');
     assert.strictEqual(observed[0].bytes, 11);
     assert.ok(observed[0].ms >= 0);
 
@@ -123,6 +125,7 @@ async function run() {
     assert.strictEqual(screw.relation.expectedMatches, true);
     assert.strictEqual(screw.repository.branch.name, 'process_screw');
     assert.strictEqual(screw.repository.branch.matchesPrefix, true);
+    assert.deepStrictEqual(screw.repository.allBranches, ['process_screw'], 'origin HEAD 符号引用不应被当作本地分支');
     assert.deepStrictEqual(screw.repository.tags.matchingAtHead, ['process_screw-v1.0.0']);
 
     const generalProduct = path.join(root, 'general-product');
@@ -140,7 +143,8 @@ async function run() {
     assert.strictEqual(general.tagPrefix, '');
     assert.strictEqual(general.repository.branch.matchesPrefix, true);
     assert.deepStrictEqual(general.repository.tags.matchingAtHead, ['process_screw-v1.0.0']);
-    assert.deepStrictEqual((await checkEnvironment(generalProduct, generalStatus)).counts, { error: 0, warning: 0, info: 0 });
+    const generalReport = await checkEnvironment(generalProduct, generalStatus);
+    assert.deepStrictEqual(generalReport.counts, { error: 0, warning: 0, info: 0 }, JSON.stringify(generalReport.issues));
     const generalStarted = await startDevelopment({
       repoRoot: generalProduct,
       componentName: 'vendor/screw',
@@ -157,20 +161,33 @@ async function run() {
 
     let report = await checkEnvironment(fixture.product, status);
     assert.deepStrictEqual(report.counts, { error: 0, warning: 0, info: 0 });
+    const delivery = await deliveryCheck({ repoRoot: fixture.product });
+    assert.strictEqual(delivery.ok, true);
+    assert.strictEqual(delivery.buildMatrix[0].selected, true);
+    const deliveryNoChanges = await deliveryCheck({ repoRoot: fixture.product, base: 'HEAD' });
+    assert.strictEqual(deliveryNoChanges.ok, true);
+    assert.strictEqual(deliveryNoChanges.buildMatrix[0].current, true);
+    assert.strictEqual(deliveryNoChanges.buildMatrix[0].selected, true);
+    const deliveryWithBuild = await deliveryCheck({ repoRoot: fixture.product, requireBuild: true });
+    assert.strictEqual(deliveryWithBuild.ok, false);
+    assert(deliveryWithBuild.errors.some((item) => /缺少 Keil 构建状态/.test(item)));
+    const deliveryBadBase = await deliveryCheck({ repoRoot: fixture.product, base: 'missing-base-ref' });
+    assert.strictEqual(deliveryBadBase.ok, false);
+    assert(deliveryBadBase.errors.some((item) => /基准提交不存在/.test(item)));
     const init = await handleMcp({
       jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-11-25' }
-    }, MCP_TOOLS, (tool, input) => invokeMcpTool(tool, input, fixture.product), 'gitmodules-assistant');
-    assert.strictEqual(init.body.result.serverInfo.name, 'gitmodules-assistant');
+    }, MCP_TOOLS, (tool, input) => invokeMcpTool(tool, input, fixture.product), 'zkz-gitmodules');
+    assert.strictEqual(init.body.result.serverInfo.name, 'zkz-gitmodules');
     const listed = await handleMcp({ jsonrpc: '2.0', id: 2, method: 'tools/list', params: {} }, MCP_TOOLS, () => '');
     assert.deepStrictEqual(listed.body.result.tools.map((tool) => tool.name), [
-      'gitmodules_status', 'gitmodules_check', 'gitmodules_config',
-      'gitmodules_start_development', 'gitmodules_pin_version', 'gitmodules_resume_branch'
+      'zkz_gitmodules_status', 'zkz_gitmodules_check', 'zkz_gitmodules_config',
+      'zkz_gitmodules_start_development', 'zkz_gitmodules_pin_version', 'zkz_gitmodules_resume_branch'
     ]);
-    const mcpStatus = await callMcpTool('gitmodules_status', {}, fixture.product);
+    const mcpStatus = await callMcpTool('zkz_gitmodules_status', {}, fixture.product);
     assert.strictEqual(mcpStatus.components[0].gitlink.committed, fixture.first);
-    const mcpCheck = await callMcpTool('gitmodules_check', {}, fixture.product);
+    const mcpCheck = await callMcpTool('zkz_gitmodules_check', {}, fixture.product);
     assert.strictEqual(mcpCheck.ok, true);
-    const mcpConfig = await callMcpTool('gitmodules_config', {}, fixture.product);
+    const mcpConfig = await callMcpTool('zkz_gitmodules_config', {}, fixture.product);
     assert.strictEqual(mcpConfig.mappingSource, 'product');
     assert.deepStrictEqual(mcpConfig.added, ['process_screw']);
     const bridgeContext = {
@@ -178,27 +195,14 @@ async function run() {
       subscriptions: []
     };
     fs.mkdirSync(path.join(fixture.product, '.cursor'), { recursive: true });
-    fs.writeFileSync(path.join(fixture.product, '.cursor', 'mcp.json'), JSON.stringify({ mcpServers: {
-      'process-assistant': { url: 'http://127.0.0.1:1/old' },
-      'process-submodule-assistant': { url: 'http://127.0.0.1:1/older' }
-    } }, null, 2) + '\n', 'utf8');
+    fs.writeFileSync(path.join(fixture.product, '.cursor', 'mcp.json'), JSON.stringify({ mcpServers: {} }, null, 2) + '\n', 'utf8');
     fs.mkdirSync(path.join(fixture.product, '.codex'), { recursive: true });
-    fs.writeFileSync(path.join(fixture.product, '.codex', 'config.toml'), [
-      '# >>> zkz mcp process-assistant',
-      '[mcp_servers.process-assistant]',
-      'url = "http://127.0.0.1:1/old"',
-      '# <<< zkz mcp process-assistant', '',
-      '# >>> zkz mcp process-submodule-assistant',
-      '[mcp_servers.process-submodule-assistant]',
-      'url = "http://127.0.0.1:1/old"',
-      '# <<< zkz mcp process-submodule-assistant', ''
-    ].join('\n'), 'utf8');
+    fs.writeFileSync(path.join(fixture.product, '.codex', 'config.toml'), '', 'utf8');
     const bridge = await startAgentBridge({
       cursor: true,
       workspace: { workspaceFolders: [{ uri: { fsPath: fixture.product } }] }
     }, bridgeContext, {
-      name: 'gitmodules-assistant',
-      legacyNames: ['process-assistant', 'process-submodule-assistant'],
+      name: 'zkz-gitmodules',
       roots: [fixture.product],
       tools: MCP_TOOLS,
       invoke: (tool, input) => invokeMcpTool(tool, input, fixture.product)
@@ -206,13 +210,9 @@ async function run() {
     assert(bridge && bridge.url.startsWith('http://127.0.0.1:'));
     assert(bridgeContext.subscriptions.length > 0);
     const cursorConfig = JSON.parse(fs.readFileSync(path.join(fixture.product, '.cursor', 'mcp.json'), 'utf8'));
-    assert.strictEqual(cursorConfig.mcpServers['gitmodules-assistant'].url, bridge.url);
-    assert.strictEqual(cursorConfig.mcpServers['process-assistant'], undefined);
-    assert.strictEqual(cursorConfig.mcpServers['process-submodule-assistant'], undefined);
+    assert.strictEqual(cursorConfig.mcpServers['zkz-gitmodules'].url, bridge.url);
     const codexConfig = fs.readFileSync(path.join(fixture.product, '.codex', 'config.toml'), 'utf8');
-    assert(codexConfig.includes('[mcp_servers.gitmodules-assistant]'));
-    assert.strictEqual(codexConfig.includes('[mcp_servers.process-assistant]'), false);
-    assert.strictEqual(codexConfig.includes('process-submodule-assistant'), false);
+    assert(codexConfig.includes('[mcp_servers.zkz-gitmodules]'));
     assert(codexConfig.includes(JSON.stringify(bridge.url)));
     for (const disposable of bridgeContext.subscriptions) disposable.dispose();
     const cliResult = spawnSync(process.execPath, [path.join(__dirname, '..', 'src', 'cli.js'), 'status', '--repo', fixture.product, '--json'], {
@@ -339,36 +339,38 @@ async function run() {
     git(uninitialized, ['init', '-b', 'main']);
     git(uninitialized, ['config', 'user.name', 'Product User']);
     git(uninitialized, ['config', 'user.email', 'product@example.com']);
-    fs.writeFileSync(path.join(uninitialized, '.process-submodules.json'), JSON.stringify({
-      components: [{ name: 'weld', path: 'process_weld', branchPrefix: 'weld', tagPrefix: 'weld-v' }]
+    fs.writeFileSync(path.join(uninitialized, '.zkz-gitmodules.json'), JSON.stringify({
+      components: [{ path: 'process_weld', branchPrefix: 'weld', tagPrefix: 'weld-v' }],
+      products: [{ name: 'weld-product', branch: 'main', components: ['process_weld'] }]
     }), 'utf8');
-    git(uninitialized, ['add', '.process-submodules.json']);
+    git(uninitialized, ['add', '.zkz-gitmodules.json']);
     git(uninitialized, ['commit', '-m', 'configure weld']);
     fs.mkdirSync(path.join(uninitialized, 'process_weld'));
     git(uninitialized, ['update-index', '--add', '--cacheinfo', '160000,' + fixture.first + ',process_weld']);
     git(uninitialized, ['commit', '-m', 'add uninitialized weld gitlink']);
     const uninitializedStatus = await buildStatus(uninitialized);
-    assert(uninitializedStatus.mappingFile.endsWith('.process-submodules.json'), '旧产品清单应继续作为回退读取');
+    assert(uninitializedStatus.mappingFile.endsWith('.zkz-gitmodules.json'));
     assert.strictEqual(uninitializedStatus.components[0].initialized, false);
     assert.strictEqual(uninitializedStatus.components[0].repository, null);
     const uninitializedReport = await checkEnvironment(uninitialized, uninitializedStatus);
     assert(uninitializedReport.issues.some((item) => item.component === 'process_weld' && item.code === 'missing-submodule'));
+    assert(uninitializedReport.issues.some((item) => item.component === 'weld-product' && item.code === 'missing-product-component'));
 
     const mcpRoot = path.join(root, 'mcp-case');
     fs.mkdirSync(mcpRoot);
     const mcpFixture = createFixture(mcpRoot);
-    const mcpStart = await callMcpTool('gitmodules_start_development', {
+    const mcpStart = await callMcpTool('zkz_gitmodules_start_development', {
       component: 'process_screw', base: 'origin/process_screw', branch: 'process_screw-mcp-branch'
     }, mcpFixture.product);
     assert.strictEqual(mcpStart.branch, 'process_screw-mcp-branch');
     assert.strictEqual(mcpStart.pushed, false);
     const mcpSecond = publishSecondVersion(mcpFixture, mcpRoot);
-    const mcpPin = await callMcpTool('gitmodules_pin_version', {
+    const mcpPin = await callMcpTool('zkz_gitmodules_pin_version', {
       component: 'process_screw', targetType: 'tag', target: 'process_screw-v2.0.0'
     }, mcpFixture.product);
     assert.strictEqual(mcpPin.commit, mcpSecond);
     assert.strictEqual(mcpPin.stagedGitlink, mcpSecond);
-    const mcpResume = await callMcpTool('gitmodules_resume_branch', {
+    const mcpResume = await callMcpTool('zkz_gitmodules_resume_branch', {
       component: 'process_screw', branch: 'process_screw-mcp-branch'
     }, mcpFixture.product);
     assert.strictEqual(mcpResume.branch, 'process_screw-mcp-branch');
@@ -412,12 +414,15 @@ async function run() {
     const optionalReport = await checkEnvironment(conventionProduct, conventionStatus);
     assert.strictEqual(optionalReport.issues.some((item) => item.component === 'Libraries' && item.code === 'missing-gitlink'), false);
     assert.strictEqual(optionalReport.issues.some((item) => item.component === 'modules/process_nested' && item.code === 'missing-gitlink'), false);
-    fs.writeFileSync(path.join(conventionProduct, '.gitmodules-assistant.json'), JSON.stringify({ components: [
-      { name: 'process_coat', path: 'process_coat', branchPrefix: 'coat', tagPrefix: 'coat-release' },
-      { name: 'process_weld', path: 'process_weld', branchPrefix: 'weld', tagPrefix: 'weld-v' }
+    fs.writeFileSync(path.join(conventionProduct, '.zkz-gitmodules.json'), JSON.stringify({ components: [
+      { path: 'process_coat', branchPrefix: 'coat', tagPrefix: 'coat-release' },
+      { path: 'process_weld', branchPrefix: 'weld', tagPrefix: 'weld-v' }
+    ], products: [
+      { name: 'combined-product', branch: 'combined', components: ['process_screw', 'process_coat'] }
     ] }), 'utf8');
     const merged = loadComponents(conventionProduct);
     assert.strictEqual(merged.source, 'product+gitmodules');
+    assert.deepStrictEqual(merged.products, [{ name: 'combined-product', branch: 'combined', components: ['process_screw', 'process_coat'] }]);
     assert.deepStrictEqual(merged.components.map((item) => [item.name, item.tagPrefix]), [
       ['Libraries', ''], ['modules/process_nested', 'modules/process_nested-v'], ['process_coat', 'coat-release'],
       ['process_screw', 'process_screw-v'], ['process_weld', 'weld-v']
@@ -426,30 +431,32 @@ async function run() {
     assert.strictEqual(reportConfig.discoveredCount, 4);
     assert.deepStrictEqual(reportConfig.overrides, ['process_coat']);
     assert.deepStrictEqual(reportConfig.added, ['process_weld']);
+    assert.strictEqual(reportConfig.products[0].name, 'combined-product');
     fs.writeFileSync(path.join(conventionProduct, '.process-submodules.json'), JSON.stringify({ components: [
-      { name: 'process_coat', path: 'process_coat', branchPrefix: 'coat', tagPrefix: 'legacy-v' }
+      { path: 'process_coat', branchPrefix: 'coat', tagPrefix: 'legacy-v' }
     ] }), 'utf8');
-    assert.strictEqual(loadComponents(conventionProduct).components.find((item) => item.name === 'process_coat').tagPrefix, 'coat-release');
+    assert.strictEqual(loadComponents(conventionProduct).components.find((item) => item.name === 'process_coat').tagPrefix, 'coat-release',
+      '旧清单 .process-submodules.json 不应被读取');
 
     const patterned = validateComponents([{
-      name: 'process_coat', path: 'process_coat', branchPrefix: '', tagPrefix: '',
+      path: 'process_coat', branchPrefix: '', tagPrefix: '',
       branchPattern: '^coat(?:/|$)', tagPattern: '^coat-v\\d+\\.'
     }])[0];
     assert.strictEqual(matchesBranch('coat/fix', patterned), true);
     assert.strictEqual(matchesBranch('coatfix', patterned), false);
     assert.strictEqual(matchesTag('coat-v1.2.3', patterned), true);
     assert.strictEqual(matchesTag('other-v1.2.3', patterned), false);
-    const unrestricted = validateComponents([{ name: 'vendor/lib', path: 'vendor/lib' }])[0];
+    const unrestricted = validateComponents([{ path: 'vendor/lib' }])[0];
     assert.strictEqual(matchesBranch('feature/plain', unrestricted), true);
     assert.strictEqual(matchesBranch('release', unrestricted), true);
     assert.strictEqual(matchesTag('v1.2.3', unrestricted), true);
     assert.strictEqual(matchesTag('snapshot', unrestricted), true);
     const emptyProduct = path.join(root, 'empty-product');
     fs.mkdirSync(emptyProduct);
-    assert.deepStrictEqual(loadComponents(emptyProduct), { components: [], source: 'none', file: '' });
+    assert.deepStrictEqual(loadComponents(emptyProduct), { components: [], products: [], source: 'none', file: '' });
 
-    assert.throws(() => validateComponents([{ name: 'process_screw', path: 'process_screw', branchPrefix: 'screw', tagPrefix: 'screw-v', commit: 'abc' }]), /不允许记录 commit/);
-    console.log('gitmodules-assistant tests passed');
+    assert.throws(() => validateComponents([{ path: 'process_screw', branchPrefix: 'screw', tagPrefix: 'screw-v', commit: 'abc' }]), /不允许记录 commit/);
+    console.log('zkz-gitmodules tests passed');
     return 0;
   } finally {
     fs.rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });

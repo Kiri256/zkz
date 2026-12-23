@@ -8,6 +8,7 @@ const { spawnSync } = require('child_process');
 const vscode = require('vscode');
 const loadShared = require('./load_shared');
 const { record: recordPerf, startTimer, elapsedMs } = loadShared('perf');
+const gitWorkspace = loadShared('git_workspace');
 const { resolveMacroRoot, parseFullMacroTable, getYtVersionText } = require('./macros');
 const { buildCodeContext, readSource, compileCommandCovers } = require('./code_context');
 const { explainPreprocessor } = require('./preprocessor');
@@ -39,6 +40,7 @@ const { resolveBranchScenarios, resolveScenarioTarget, rewriteAllDefinitions } =
 const { buildRtosStateMap } = require('./rtos_state_map');
 const { buildFeatureAtlas } = require('./feature_atlas');
 const { buildConfigSandbox } = require('./config_sandbox');
+const { buildComponentBoundary } = require('./component_boundary');
 const { readReportSlice, listReports, readReport } = require('./report_store');
 const { buildContextMarkdown, saveContextBrief } = require('./context_brief');
 const {
@@ -212,6 +214,7 @@ function fileContextTool(args) {
     readOnly: true,
     revision: context.revision,
     file: file,
+    repository: gitWorkspace.fileRepository(root, file),
     configuration: {
       flavor: variant.flavor,
       target: variant.target,
@@ -1833,6 +1836,22 @@ function rtosStateMapTool(args) {
   }, result);
 }
 
+/** 扫描组件间 include 方向和分层违规，返回带当前代码 revision 的只读结果。扩展宿主调用。 */
+function componentBoundaryTool(args) {
+  const input = args || {};
+  const root = activeRoot();
+  const context = buildCodeContext(root);
+  return Object.assign({
+    revision: context.revision,
+    configuration: briefConfig(context)
+  }, buildComponentBoundary(root, {
+    files: input.files,
+    from: input.from,
+    to: input.to,
+    maxViolations: input.maxViolations
+  }));
+}
+
 /** 按 action 分派配置分析工具，返回对应只读分析结果。扩展宿主调用。 */
 function configAnalysisTool(args) {
   const action = String(args && args.action || '').trim();
@@ -1841,7 +1860,8 @@ function configAnalysisTool(args) {
   if (action === 'feature-atlas') return featureAtlasTool(args);
   if (action === 'sandbox') return configSandboxTool(args);
   if (action === 'rtos-state-map') return rtosStateMapTool(args);
-  throw new Error('action 必须是 macro-impact、branch-matrix、feature-atlas、sandbox 或 rtos-state-map');
+  if (action === 'component-boundary') return componentBoundaryTool(args);
+  throw new Error('action 必须是 macro-impact、branch-matrix、feature-atlas、sandbox、rtos-state-map 或 component-boundary');
 }
 
 /** 经共享队列刷新编译数据库并返回实际落盘配置。 */
@@ -1890,6 +1910,7 @@ module.exports = {
   reportGetTool,
   contextBriefTool,
   rtosStateMapTool,
+  componentBoundaryTool,
   configAnalysisTool,
   refreshCompileCommandsTool,
   switchFlavorTool,

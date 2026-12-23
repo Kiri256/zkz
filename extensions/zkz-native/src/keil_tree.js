@@ -14,6 +14,7 @@ const { acquireLock, releaseLock } = require('./lock');
 const { inspectLibEncoding, formatLibWarning, loadLibWarnings, saveLibWarnings } = require('./lib_encoding');
 const loadShared = require('./load_shared');
 const { record: recordPerf } = loadShared('perf');
+const gitWorkspace = loadShared('git_workspace');
 
 const BUSINESS_FALLBACK = ['User', 'core', 'driver', 'application', 'fpga_motion', 'emWin'];
 const SKIP_DIR = new Set(DEFAULT_SKIP_DIR);
@@ -150,6 +151,55 @@ function commitOid(value) {
   return /^[0-9a-f]{40}$/.test(oid) ? oid : '';
 }
 
+/** 建立产品仓和子模块各自的源文件上下文，供编码和戳记使用。扩展宿主调用。 */
+function buildSourceContext(repoRoot, productTable) {
+  const snapshot = gitWorkspace.submoduleSnapshot(repoRoot);
+  const repositories = [{ prefix: '', root: repoRoot, table: productTable, sub: null, isLibraryPath: null }];
+  for (const item of snapshot.submodules) {
+    if (!item.initialized) continue;
+    repositories.push({
+      prefix: item.path,
+      root: item.absolutePath,
+      table: loadTable(item.absolutePath),
+      sub: item,
+      isLibraryPath: createLibMatcher(item.absolutePath, true)
+    });
+  }
+  return { snapshot: snapshot, repositories: repositories };
+}
+
+/** 选择路径所属的产品仓或子模块上下文。 */
+function ownerForRel(context, rel) {
+  let owner = context.repositories[0];
+  const value = slashRel(rel);
+  for (let i = 1; i < context.repositories.length; i++) {
+    const item = context.repositories[i];
+    if ((value === item.prefix || value.startsWith(item.prefix + '/'))
+      && item.prefix.length > owner.prefix.length) owner = item;
+  }
+  return owner;
+}
+
+/** 把各子模块编码表换成产品仓路径，便于指纹和 Keil 状态统一比较。 */
+function combinedSourceTable(context, fallback) {
+  const table = Object.assign({}, fallback || {});
+  for (let i = 1; i < context.repositories.length; i++) {
+    const item = context.repositories[i];
+    for (const rel of Object.keys(item.table || {})) table[item.prefix + '/' + rel] = item.table[rel];
+  }
+  return table;
+}
+
+/** 返回所有已初始化子模块中的文件，路径相对于产品仓。 */
+function listSubmoduleFiles(context) {
+  const out = [];
+  for (let i = 1; i < context.repositories.length; i++) {
+    const item = context.repositories[i];
+    for (const rel of gitWorkspace.listRepositoryFiles(item.root)) out.push(item.prefix + '/' + rel);
+  }
+  return out;
+}
+
 // 换提交的编烧树缓存已停用。同步时删掉残留，避免继续占磁盘。扩展宿主调用。
 function removeKeilCache(repoRoot) {
   const dir = path.join(path.dirname(keilStampPath(repoRoot)), 'keil-cache');
@@ -197,7 +247,7 @@ function fileStamp(p) {
 }
 
 // 已入库且和工作区一致时用 blob。工作区改过、问不到工作区、skip-worktree 或还没入库时用文件时间。文件不存在返回空串。扩展宿主调用。
-function sourceStamp(repoRoot, rel, worktreeDirty, forceStat) {
+function sourceStamp(repoRoot, rel, worktreeDirty, forceStat, context) {
   const abs = path.join(repoRoot, rel);
   let st = null;
   try { st = fs.statSync(abs); } catch (err) {
@@ -206,6 +256,8 @@ function sourceStamp(repoRoot, rel, worktreeDirty, forceStat) {
   }
   if (!st.isFile()) return '';
   const stat = [st.size, st.mtimeMs, st.ctimeMs, st.ino].join('|');
+  const owner = context ? ownerForRel(context, rel) : null;
+  if (owner && owner.sub) return 's:' + String(owner.sub.head || '') + ':' + stat;
   // worktreeDirty 为 null 表示 git 没问成，不能当成没改过。
   if (forceStat || !worktreeDirty || worktreeDirty.has(rel)) return stat;
   const oid = indexBlobOid(repoRoot, rel);
@@ -317,7 +369,7 @@ function idleSourceReady(stamp, isLibraryPath, skipped) {
 }
 
 // 已跟踪且没被点名的文件沿用 blob 戳。点名的改动、未跟踪、skip-worktree 和项目辅助文件仍读取。返回和全量扫描相同的快照。扩展宿主调用。
-function reuseSourceSnapshot(repoRoot, stamp, isLibraryPath, topDirs, worktreeDirty, index, indexBlobs, untracked, gitListMs) {
+function reuseSourceSnapshot(repoRoot, stamp, isLibraryPath, topDirs, worktreeDirty, index, indexBlobs, untracked, gitListMs, context, subFiles) {
   const started = process.hrtime.bigint();
   const tops = new Set(topDirs);
   const skipped = new Set(stamp.skipped || []);
@@ -327,7 +379,7 @@ function reuseSourceSnapshot(repoRoot, stamp, isLibraryPath, topDirs, worktreeDi
   const paths = new Set();
   const named = worktreeDirty || new Set();
   const extra = untracked || [];
-  if (worktreeDirty instanceof Set && named.size === 0 && extra.length === 0 && idleSourceReady(stamp, isLibraryPath, skipped) && !missingProjectFile(repoRoot, stamp)) {
+  if (worktreeDirty instanceof Set && named.size === 0 && extra.length === 0 && !subFiles.length && idleSourceReady(stamp, isLibraryPath, skipped) && !missingProjectFile(repoRoot, stamp)) {
     return {
       files: Object.assign({}, stamp.files),
       libraryFiles: Object.assign({}, stamp.libraryFiles || {}),
@@ -352,6 +404,7 @@ function reuseSourceSnapshot(repoRoot, stamp, isLibraryPath, topDirs, worktreeDi
   });
   named.forEach((rel) => paths.add(rel));
   (untracked || []).forEach((rel) => paths.add(rel));
+  subFiles.forEach((rel) => paths.add(rel));
   collectProjectRels(repoRoot).forEach((rel) => {
     if (!files[rel]) paths.add(rel);
   });
@@ -359,7 +412,7 @@ function reuseSourceSnapshot(repoRoot, stamp, isLibraryPath, topDirs, worktreeDi
     if (!acceptSyncedRel(rel, stamp, isLibraryPath, tops, repoRoot)) continue;
     const library = isLibraryPath(rel);
     const previous = library ? stamp.libraryFiles : stamp.files;
-    const current = sourceStamp(repoRoot, rel, worktreeDirty, skipped.has(rel));
+    const current = sourceStamp(repoRoot, rel, worktreeDirty, skipped.has(rel), context);
     noteSource(rel, current, previous, library, files, libraryFiles, dirty);
   }
   return {
@@ -370,10 +423,10 @@ function reuseSourceSnapshot(repoRoot, stamp, isLibraryPath, topDirs, worktreeDi
   };
 }
 
-function sourceSnapshot(repoRoot, stamp, isLibraryPath, topDirs, opts) {
+function sourceSnapshot(repoRoot, stamp, isLibraryPath, topDirs, opts, context, subFiles) {
   const opt = opts || {};
   if (opt.reuse) {
-    return reuseSourceSnapshot(repoRoot, stamp, isLibraryPath, topDirs, opt.worktreeDirty, opt.index, opt.indexBlobs, opt.untracked, opt.gitListMs);
+    return reuseSourceSnapshot(repoRoot, stamp, isLibraryPath, topDirs, opt.worktreeDirty, opt.index, opt.indexBlobs, opt.untracked, opt.gitListMs, context, subFiles);
   }
   const started = process.hrtime.bigint();
   // Enumerate names without Git's index/worktree comparison and clean filters.
@@ -384,6 +437,7 @@ function sourceSnapshot(repoRoot, stamp, isLibraryPath, topDirs, opts) {
   Object.keys(stamp.files || {}).forEach((rel) => paths.add(rel));
   Object.keys(stamp.libraryFiles || {}).forEach((rel) => paths.add(rel));
   collectProjectRels(repoRoot).forEach((rel) => paths.add(rel));
+  subFiles.forEach((rel) => paths.add(rel));
   const tops = new Set(topDirs);
   const files = {};
   const libraryFiles = {};
@@ -397,7 +451,7 @@ function sourceSnapshot(repoRoot, stamp, isLibraryPath, topDirs, opts) {
     if (!acceptSyncedRel(rel, stamp, isLibraryPath, tops, repoRoot)) continue;
     const library = isLibraryPath(rel);
     const previous = library ? stamp.libraryFiles : stamp.files;
-    const current = sourceStamp(repoRoot, rel, worktreeDirty, skipped.has(rel));
+    const current = sourceStamp(repoRoot, rel, worktreeDirty, skipped.has(rel), context);
     noteSource(rel, current, previous, library, files, libraryFiles, dirty);
   }
   return {
@@ -446,14 +500,20 @@ function ensureRealParent(repoRoot, kn, rel) {
   }
 }
 
-function writeSourceOrCopy(repoRoot, kn, table, rel, isLibraryPath) {
+function writeSourceOrCopy(repoRoot, kn, table, rel, isLibraryPath, context) {
   ensureRealParent(repoRoot, kn, rel);
   const src = path.join(repoRoot, rel);
   const dst = path.join(kn, rel);
-  if (isSourceExt(rel, repoRoot)) {
+  const owner = context ? ownerForRel(context, rel) : null;
+  const ownerRel = owner && owner.sub ? rel.slice(owner.prefix.length + 1) : rel;
+  const ownerRoot = owner ? owner.root : repoRoot;
+  const ownerLib = owner && owner.sub ? owner.isLibraryPath : isLibraryPath;
+  const ownerTable = owner ? owner.table : table;
+  if (isSourceExt(ownerRel, ownerRoot)) {
     const wt = fs.readFileSync(src);
     // 未入表的新文件按当前编码登记，编译树保留原字节。
-    const bytes = clean(rel, wt, table, repoRoot, isLibraryPath);
+    const bytes = clean(ownerRel, wt, ownerTable, ownerRoot, ownerLib);
+    if (owner) table[rel] = ownerTable[ownerRel] || '';
     fs.mkdirSync(path.dirname(dst), { recursive: true });
     fs.writeFileSync(dst, bytes);
     try {
@@ -465,7 +525,7 @@ function writeSourceOrCopy(repoRoot, kn, table, rel, isLibraryPath) {
   }
 }
 
-function syncOne(repoRoot, kn, table, stamp, nextStamp, rel, full, dirty, isLibraryPath, worktreeDirty, skipped) {
+function syncOne(repoRoot, kn, table, stamp, nextStamp, rel, full, dirty, isLibraryPath, worktreeDirty, skipped, context) {
   if (skipSyncPath(rel)) return 'skipped';
   // 库由 junction 统一挂载：绝不逐文件拷贝/删除（否则会写进 junction 目标即真实仓库，或把 junction 内容删空）。
   // 原先抄进 files 的路径改成库之后，从文件戳里拿掉，下次不再当库时才会重新写出并拆掉 junction。
@@ -477,7 +537,7 @@ function syncOne(repoRoot, kn, table, stamp, nextStamp, rel, full, dirty, isLibr
   }
   const src = path.join(repoRoot, rel);
   const dst = path.join(kn, rel);
-  const st = sourceStamp(repoRoot, rel, worktreeDirty, skipped && skipped.has(rel));
+  const st = sourceStamp(repoRoot, rel, worktreeDirty, skipped && skipped.has(rel), context);
   if (!st) {
     delete nextStamp.files[rel];
     delete nextStamp.targets[rel];
@@ -491,7 +551,7 @@ function syncOne(repoRoot, kn, table, stamp, nextStamp, rel, full, dirty, isLibr
     nextStamp.targets[rel] = stamp.targets[rel];
     return 'skipped';
   }
-  writeSourceOrCopy(repoRoot, kn, table, rel, isLibraryPath);
+  writeSourceOrCopy(repoRoot, kn, table, rel, isLibraryPath, context);
   // clean 会把识别出的编码写回这份 table。拷贝前 table 还是空的，提前记会变成空串，下次同步就把没改过的文件当成编码变了。
   if (nextStamp.kinds) nextStamp.kinds[rel] = table[rel] || '';
   nextStamp.targets[rel] = fileStamp(dst);
@@ -541,12 +601,15 @@ function syncKeilTree(repoRoot, emit) {
   fs.mkdirSync(kn, { recursive: true });
   // 换分支时同步命令先写好编码表。这里只读一次，不再空等。
   const tableLock = acquireLock(repoRoot, 'encoding-table');
-  let table;
+  let productTable;
   try {
-    table = loadTable(repoRoot);
+    productTable = loadTable(repoRoot);
   } finally {
     releaseLock(tableLock);
   }
+  const sourceContext = buildSourceContext(repoRoot, productTable);
+  const table = combinedSourceTable(sourceContext, productTable);
+  const submoduleFiles = listSubmoduleFiles(sourceContext);
   const isLibraryPath = createLibMatcher(repoRoot, true);
   const libraryTops = libTops(repoRoot);
   const libraries = [libTopNames(repoRoot).sort(), libraryTops.slice().sort()];
@@ -579,7 +642,7 @@ function syncKeilTree(repoRoot, emit) {
   const snapshot = sourceSnapshot(repoRoot, stamp, isLibraryPath, topDirs, {
     reuse: reuse, worktreeDirty: knownDirty, untracked: listed && listed.untracked,
     gitListMs: listed && listed.ms, index: indexNow, indexBlobs: indexBlobs
-  });
+  }, sourceContext, submoduleFiles);
   const dirty = snapshot.dirty;
   const worktreeDirty = snapshot.worktreeDirty;
   const skippedSet = new Set(snapshot.skipped || []);
@@ -709,19 +772,19 @@ function syncKeilTree(repoRoot, emit) {
     if (incremental) {
       // Reuse entries whose current metadata matches the previous build.
       for (const rel of dirty) {
-        tally(syncOne(repoRoot, kn, table, stamp, nextStamp, rel, false, dirty, isLibraryPath, worktreeDirty, skippedSet));
+        tally(syncOne(repoRoot, kn, table, stamp, nextStamp, rel, false, dirty, isLibraryPath, worktreeDirty, skippedSet, sourceContext));
       }
     } else if (clean && stamp.files) {
       const rels = new Set(Object.keys(stamp.files));
       collectProjectRels(repoRoot).forEach((rel) => rels.add(rel));
       for (const rel of rels) {
-        tally(syncOne(repoRoot, kn, table, stamp, nextStamp, rel, false, dirty, isLibraryPath, worktreeDirty, skippedSet));
+        tally(syncOne(repoRoot, kn, table, stamp, nextStamp, rel, false, dirty, isLibraryPath, worktreeDirty, skippedSet, sourceContext));
       }
     } else {
       const rels = new Set(Object.keys(snapshot.files));
       collectProjectRels(repoRoot).forEach((rel) => rels.add(rel));
       for (const rel of rels) {
-        tally(syncOne(repoRoot, kn, table, stamp, nextStamp, rel, full, dirty, isLibraryPath, worktreeDirty, skippedSet));
+        tally(syncOne(repoRoot, kn, table, stamp, nextStamp, rel, full, dirty, isLibraryPath, worktreeDirty, skippedSet, sourceContext));
       }
     }
   } finally {
@@ -807,7 +870,9 @@ function syncKeilTree(repoRoot, emit) {
 function keilTreeStatus(repoRoot) {
   const stamp = readJson(keilStampPath(repoRoot), null) || {};
   const kn = keilNativeRoot(repoRoot);
-  const table = loadTable(repoRoot);
+  const productTable = loadTable(repoRoot);
+  const sourceContext = buildSourceContext(repoRoot, productTable);
+  const table = combinedSourceTable(sourceContext, productTable);
   const head = currentHead(repoRoot) || '';
   const listed = listWorktreeChanges(repoRoot);
   const dirty = listed ? listed.dirty : null;
@@ -823,6 +888,7 @@ function keilTreeStatus(repoRoot) {
     ...Object.keys(table || {}),
     ...Array.from(dirty || []),
     ...untracked,
+    ...listSubmoduleFiles(sourceContext),
     ...collectProjectRels(repoRoot)
   ]);
   const staged = git(repoRoot, ['diff', '--name-only', '--no-renames', '-z', 'HEAD'], { allowFail: true });
@@ -838,7 +904,7 @@ function keilTreeStatus(repoRoot) {
     const rel = slashRel(rel0);
     if (!rel || isLibraryPath(rel) || skipSyncPath(rel)) continue;
     if (!acceptSyncedRel(rel, stamp, isLibraryPath, tops, repoRoot)) continue;
-    const currentSource = sourceStamp(repoRoot, rel, dirty, skipped && skipped.has(rel));
+    const currentSource = sourceStamp(repoRoot, rel, dirty, skipped && skipped.has(rel), sourceContext);
     const previousSource = stamp.files ? stamp.files[rel] || '' : '';
     const target = path.join(kn, rel);
     const targetStamp = fileStamp(target);

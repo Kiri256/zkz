@@ -13,6 +13,12 @@
 
 输入快照和产物摘要没有变化时，增量构建直接复用上次成功结果，不启动 UV4。烧录前会检查构建产物是否属于当前源码和配置；旧产物默认拒绝，调试会话存在时会先确认是否断开。
 
+## Git 子模块
+
+产品仓存在 `.gitmodules` 时，构建输入快照会记录各子模块的 Gitlink、实际提交、初始化和脏状态。子模块中的源文件使用子模块仓库索引里的 blob 标识，干净文件只改时间戳不会触发重建；子模块提交、工作区修改或产品固定的 Gitlink 变化会改变快照并阻止复用旧构建结果。
+
+每次写入构建状态时还会生成 `.zkz/run/keil-dependency-report.json`，记录产品提交、机型、Target、工程摘要、编码树开关、Keil 扩展版本，以及每个组件的已提交/暂存/实际 SHA、声明分支和产品组合矩阵。`zkz_keil_status.dependencies` 返回当前依赖身份和受影响产品；`zkz-gitmodules delivery --require-build` 会核对最近一次成功构建是否对应当前完整依赖。
+
 ## 调试
 
 “配置调试”会写入 `.vscode/launch.json`，复用 Cortex-Debug 和当前机型的 J-Link GDB Server。

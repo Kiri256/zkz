@@ -79,7 +79,7 @@ async function readRepositoryState(submoduleRoot, component) {
   const [statusResult, headResult, branchesResult, tagsResult, unpushedResult, changes] = await Promise.all([
     runGit(submoduleRoot, ['status', '--porcelain=v1', '-z', '--branch', '--untracked-files=all', '--no-renames']),
     tryGit(submoduleRoot, ['show', '-s', '--format=%H%x00%s', 'HEAD']),
-    tryGit(submoduleRoot, ['for-each-ref', '--format=%(refname:short)', 'refs/heads', 'refs/remotes/origin']),
+    tryGit(submoduleRoot, ['for-each-ref', '--format=%(refname)%00%(symref)', 'refs/heads', 'refs/remotes/origin']),
     tryGit(submoduleRoot, ['for-each-ref', '--format=%(refname:short)%00%(objectname)%00%(*objectname)%00%(objecttype)', 'refs/tags']),
     tryGit(submoduleRoot, ['rev-list', '--count', 'HEAD', '--not', '--remotes']),
     readChanges(submoduleRoot)
@@ -94,11 +94,14 @@ async function readRepositoryState(submoduleRoot, component) {
   const allBranches = [];
   const remoteBranches = [];
   for (const line of String(branchesResult.ok ? branchesResult.stdout : '').split(/\r?\n/).filter(Boolean)) {
-    if (line.startsWith('origin/')) {
-      const name = line.slice('origin/'.length);
+    const fields = line.split('\0');
+    const ref = fields[0] || '';
+    if (!ref || fields[1]) continue;
+    if (ref.startsWith('refs/remotes/origin/')) {
+      const name = ref.slice('refs/remotes/origin/'.length);
       if (name && name !== 'HEAD') remoteBranches.push(name);
-    } else {
-      allBranches.push(line);
+    } else if (ref.startsWith('refs/heads/')) {
+      allBranches.push(ref.slice('refs/heads/'.length));
     }
   }
   const allTags = [];

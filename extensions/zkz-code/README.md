@@ -43,6 +43,12 @@
 
 `zkz_check_cpp` 默认用 clangd 检查；传入 `compiler=armcc` 或版本宏 `overrides` 时使用真实 ARMCC。检查期间源码或配置发生变化、结果超时或无法确认时，返回 `verified=false`。
 
+`zkz_config_analysis action=component-boundary` 使用共享组件模型扫描产品仓和子模块源码的 include 关系，列出组件依赖边，并检查 `platform` 不得依赖上层、`process_*` 只能依赖 `platform`、`product_common` 不得依赖具体产品等分层规则。可用 `from`、`to`、`files` 缩小到指定组件或改动文件。
+
+## Git 子模块
+
+产品仓存在 `.gitmodules` 时，代码上下文的 `workspace.submodules` 会列出各子模块的 Gitlink、实际提交、分支和状态。代码上下文 revision 包含这些子模块提交，切换或更新子模块后不会错误复用旧上下文或缓存。文件上下文会返回文件所属的真实仓库根和仓库内相对路径。
+
 ## 设置
 
 设置位于 `.zkz/settings.jsonc`：

@@ -14,6 +14,7 @@ const { applySkipWorktree, stopLocalWatch } = require('./local_filter');
 const { currentBranch } = require('./git_exec');
 const { acquireProjectOperation } = loadShared('project_operation');
 const agentJobs = loadShared('agent_jobs');
+const gitWorkspace = loadShared('git_workspace');
 
 function tryRepo(filePath) {
   try { return commands.resolveRepo(filePath); } catch (_) { return ''; }
@@ -127,15 +128,22 @@ function activate(context) {
     watchLocal(repo);
     const installed = !!(repo && isInstalled(repo));
     const localOn = !!(repo && isLocalInstalled(repo));
+    const repositories = repo ? gitWorkspace.workspaceRepositories(repo) : [];
     if (installed || localOn) {
       startWatch(repo);
       if (verify && (installed || localOn)) {
-        try { verifyHooks(repo, extensionRoot); } catch (e) { warnActivate('verifyHooks', e); }
+        for (const root of repositories) {
+          if (!isInstalled(root) && !isLocalInstalled(root)) continue;
+          try { verifyHooks(root, extensionRoot); } catch (e) { warnActivate('verifyHooks', e); }
+        }
       }
       if (installed && verify) {
-        try { verifyGitConfig(repo, extensionRoot); } catch (e) { warnActivate('verifyGitConfig', e); }
         let drift = false;
-        try { drift = tableDrift(repo); } catch (e) { warnActivate('encodingTable', e); }
+        for (const root of repositories) {
+          if (!isInstalled(root)) continue;
+          try { verifyGitConfig(root, extensionRoot); } catch (e) { warnActivate('verifyGitConfig', e); }
+          try { if (tableDrift(root)) drift = true; } catch (e) { warnActivate('encodingTable', e); }
+        }
         if (drift) {
           void withLock(repo, () => refresh(repo, extensionRoot))
             .then(() => bar.refresh())

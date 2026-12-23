@@ -5,6 +5,7 @@ const path = require('path');
 const { isWorktreeClean, currentHead, readHeadName, gitOutAsync, gitDirOf, indexBlobFingerprint } = require('./git_exec');
 const { encodingMismatchFrom, parseDiffPaths, pathBatches } = require('./git_status');
 const { isLibRel } = require('./paths');
+const gitWorkspace = require('./load_shared')('git_workspace');
 const { buildTable, loadTable, loadMeta, countByKind, noteTableRef, noteTableHead } = require('./enc_table');
 const { installGitConfig, uninstallGitConfig, isInstalled } = require('./git_config');
 const { installHooks, uninstallHooks } = require('./hooks');
@@ -247,47 +248,69 @@ async function applyFilterSwitch(repoRoot, extensionRoot) {
   const on = isInstalled(repoRoot);
   const quiet = filterOp.root === repoRoot && Date.now() - filterOp.at < 800;
   if (quiet && want !== on) return;
-  if (want && !on) return enable(repoRoot, extensionRoot);
-  if (!want && on) return disable(repoRoot);
-  if (want) verifyGitConfig(repoRoot, extensionRoot);
+  let result;
+  if (want && !on) result = await enable(repoRoot, extensionRoot);
+  else if (!want && on) result = disable(repoRoot);
+  else if (want) verifyGitConfig(repoRoot, extensionRoot);
+  const repositories = gitWorkspace.workspaceRepositories(repoRoot);
+  for (let i = 1; i < repositories.length; i++) {
+    const child = repositories[i];
+    if (want && !isInstalled(child)) await enable(child, extensionRoot);
+    else if (!want && isInstalled(child)) disable(child);
+    else if (want) verifyGitConfig(child, extensionRoot);
+  }
+  return result;
 }
 
 async function enable(repoRoot, extensionRoot, opts) {
   const force = !!(opts && opts.force);
-  if (!force && !isWorktreeClean(repoRoot)) {
-    const err = new Error('工作区不干净，请先提交或暂存后再启用 zkz-native');
-    err.code = 'ZKZ_DIRTY';
-    throw err;
+  const repositories = gitWorkspace.workspaceRepositories(repoRoot);
+  if (!force) {
+    for (const root of repositories) {
+      if (isWorktreeClean(root)) continue;
+      const err = new Error('工作区不干净，请先提交或暂存后再启用 zkz-native: ' + root);
+      err.code = 'ZKZ_DIRTY';
+      throw err;
+    }
   }
-  const built = await buildTable(repoRoot);
-  installGitConfig(repoRoot, extensionRoot);
-  installHooks(repoRoot, extensionRoot);
-  const sm = smudgeWorktree(repoRoot);
-  const unstable = sm.unstable || [];
-  try {
-    ensureZkz(repoRoot);
-    atomicWriteJson(nativeStatusPath(repoRoot), {
-      unstable: unstable,
-      at: formatLocalNow()
+  const results = [];
+  for (const root of repositories) {
+    const built = await buildTable(root);
+    installGitConfig(root, extensionRoot);
+    installHooks(root, extensionRoot);
+    const sm = smudgeWorktree(root);
+    const unstable = sm.unstable || [];
+    try {
+      ensureZkz(root);
+      atomicWriteJson(nativeStatusPath(root), {
+        unstable: unstable,
+        at: formatLocalNow()
+      });
+    } catch (_) { /* ignore */ }
+    results.push({
+      root: root,
+      installed: true,
+      tableCount: Object.keys(built.files).length,
+      counts: built.counts,
+      unstable: unstable
     });
-  } catch (_) { /* ignore */ }
-  return {
-    installed: true,
-    tableCount: Object.keys(built.files).length,
-    counts: built.counts,
-    unstable: unstable
-  };
+  }
+  return Object.assign({}, results[0], { repositories: results });
 }
 
 function disable(repoRoot) {
-  uninstallGitConfig(repoRoot);
-  if (!require('./git_config').isLocalInstalled(repoRoot)) uninstallHooks(repoRoot);
-  const r = restoreOriginalStale(repoRoot);
-  return { installed: false, restored: r.checked, leftover: r.leftover };
+  const results = [];
+  for (const root of gitWorkspace.workspaceRepositories(repoRoot)) {
+    uninstallGitConfig(root);
+    if (!require('./git_config').isLocalInstalled(root)) uninstallHooks(root);
+    const r = restoreOriginalStale(root);
+    results.push({ root: root, installed: false, restored: r.checked, leftover: r.leftover });
+  }
+  return Object.assign({}, results[0], { repositories: results });
 }
 
 // 编烧同步前让编码表对上当前提交。同分支只改提交号，换分支才重算。重算过返回 true。扩展宿主调用。
-async function settleEncodingTable(repoRoot) {
+async function settleEncodingTableOne(repoRoot) {
   const meta = loadMeta(repoRoot);
   const head = currentHead(repoRoot);
   const got = String(meta && meta.head || '').trim().toLowerCase();
@@ -300,6 +323,15 @@ async function settleEncodingTable(repoRoot) {
   }
   await silentRefresh(repoRoot, { from: meta.head, to: head });
   return true;
+}
+
+// 同时结算产品仓和已初始化子模块的编码表。任一仓库换到新提交时返回 true。扩展宿主调用。
+async function settleEncodingTable(repoRoot) {
+  let changed = false;
+  for (const root of gitWorkspace.workspaceRepositories(repoRoot)) {
+    if (await settleEncodingTableOne(root)) changed = true;
+  }
+  return changed;
 }
 
 // 索引锁还在就说明检出没写完。返回是否还被占用。扩展宿主调用。
@@ -341,7 +373,7 @@ async function silentRefresh(repoRoot, opts) {
   return { errors: errors };
 }
 
-async function refresh(repoRoot, extensionRoot, opts) {
+async function refreshOne(repoRoot, extensionRoot, opts) {
   const force = !!(opts && opts.force);
   const meta = loadMeta(repoRoot);
   const head = currentHead(repoRoot);
@@ -371,6 +403,18 @@ async function refresh(repoRoot, extensionRoot, opts) {
     counts: built.counts,
     unstable: []
   };
+}
+
+// 刷新产品仓和已初始化子模块的编码表；未安装过滤器的子模块保持不变。扩展宿主调用。
+async function refresh(repoRoot, extensionRoot, opts) {
+  const repositories = gitWorkspace.workspaceRepositories(repoRoot);
+  const results = [];
+  for (let i = 0; i < repositories.length; i++) {
+    const root = repositories[i];
+    if (i > 0 && !isInstalled(root)) continue;
+    results.push(await refreshOne(root, extensionRoot, opts));
+  }
+  return Object.assign({}, results[0], { repositories: results });
 }
 
 module.exports = {

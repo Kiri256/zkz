@@ -4,7 +4,7 @@
 
 | 扩展 | 命令前缀 | 职责 |
 | --- | --- | --- |
-| `gitmodules-assistant` | `gitmodules.*` | `.gitmodules` 中全部子模块的状态、开发分支、固定版本和环境检查 |
+| `zkz-gitmodules` | `zkz-gitmodules.*` | `.gitmodules` 中全部子模块的状态、开发分支、固定版本和环境检查 |
 | `zkz-native` | `zkz-native.*` | UTF-8 真源、编码表、本地配置保护、Keil 编烧树 |
 | `zkz-code` | `zkz-code.*` | 宏表、条件编译折叠、编译数据库、代码校验和配置分析 |
 | `zkz-keil` | `zkz-keil.*` | Keil 编译、J-Link 烧录、Cortex-Debug 和调试 MCP |
@@ -17,6 +17,7 @@
 
 - `.zkz/settings.jsonc` 读取与写入
 - Keil 工程布局和工程根解析
+- Git 子模块仓库根、Gitlink 和实际提交状态
 - 跨扩展工程操作锁
 - MCP 服务、配置托管、调用计时和工具调用统计
 - 后台任务与结果存储
@@ -30,7 +31,7 @@
 - `zkz-native`
 - `zkz-code`
 - `zkz-keil`
-- `gitmodules-assistant`
+- `zkz-gitmodules`
 
 服务地址会写入当前编辑器的 `.cursor/mcp.json` 或 `.vscode/mcp.json`，并同步到 `.codex/config.toml` 的托管块。
 
@@ -39,7 +40,7 @@
 在仓库根目录执行：
 
 ```powershell
-python .\extensions\package_gitmodules_assistant.py
+python .\extensions\package_zkz_gitmodules.py
 python .\extensions\package_zkz_native.py
 python .\extensions\package_zkz_code.py
 python .\extensions\package_zkz_keil.py

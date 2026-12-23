@@ -3,7 +3,9 @@
 const fs = require('fs');
 const { runGit, gitText, tryGit, findGitRoot, inside, samePath } = require('./git');
 const { loadComponents, findComponent, matchesBranch, matchesTag } = require('./config');
-const { readChanges, parseTreeGitlink, parseIndexGitlink } = require('./status');
+const { readChanges } = require('./status');
+const loadShared = require('./load_shared');
+const gitWorkspace = loadShared('git_workspace');
 
 /** 查找产品仓、组件和子模块绝对路径，供各流程动作复用。 */
 async function resolveContext(repoRoot, componentName) {
@@ -16,12 +18,9 @@ async function resolveContext(repoRoot, componentName) {
 
 /** 读取产品仓当前 gitlink，确认配置目录确实是产品仓子模块。 */
 async function requireGitlink(productRoot, componentPath) {
-  const [tree, index] = await Promise.all([
-    tryGit(productRoot, ['ls-tree', '-z', 'HEAD', '--', componentPath]),
-    tryGit(productRoot, ['ls-files', '--stage', '-z', '--', componentPath])
-  ]);
-  const committed = tree.ok ? parseTreeGitlink(tree.stdout, componentPath) : '';
-  const staged = index.ok ? parseIndexGitlink(index.stdout, componentPath) : '';
+  const facts = gitWorkspace.gitlinkFacts(productRoot, [componentPath]).get(componentPath) || {};
+  const committed = facts.committedGitlink || '';
+  const staged = facts.stagedGitlink || '';
   if (!committed && !staged) throw new Error('产品仓缺少子模块 gitlink: ' + componentPath);
   return { committed: committed || null, staged: staged || null };
 }
@@ -286,8 +285,8 @@ async function pinVersion(options) {
   if (!staged.ok) {
     throw new Error('子模块已切换到 ' + target.commit + '，但产品仓 gitlink 暂存失败: ' + staged.stderr.trim());
   }
-  const index = await runGit(prepared.productRoot, ['ls-files', '--stage', '-z', '--', prepared.component.path]);
-  const stagedPin = parseIndexGitlink(index.stdout, prepared.component.path);
+  const stagedPin = (gitWorkspace.gitlinkFacts(prepared.productRoot, [prepared.component.path])
+    .get(prepared.component.path) || {}).stagedGitlink || '';
   if (stagedPin !== target.commit) throw new Error('暂存完成后 gitlink 校验失败: ' + prepared.component.path);
   return {
     component: prepared.component.name,

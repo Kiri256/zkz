@@ -13,7 +13,7 @@ const { StatusTreeProvider } = require('./view');
 const loadShared = require('./load_shared');
 const { MCP_TOOLS, invokeMcpTool } = require('./mcp');
 
-const MCP_NAME = 'gitmodules-assistant';
+const MCP_NAME = 'zkz-gitmodules';
 
 /** 把用户选择、树节点或组件名统一成组件名称；扩展宿主线程调用。 */
 function componentNameFrom(arg) {
@@ -31,8 +31,7 @@ function looksLikeProduct(root) {
 /** 从配置或工作区中确定唯一产品仓，多候选时允许用户明确选择；扩展宿主线程调用。 */
 async function resolveProductRoot(interactive) {
   const configured = String(
-    vscode.workspace.getConfiguration('gitmodules').get('productRepository') ||
-    vscode.workspace.getConfiguration('processSubmodule').get('productRepository') || ''
+    vscode.workspace.getConfiguration('zkzGitmodules').get('productRepository') || ''
   ).trim();
   if (configured) {
     const folders = vscode.workspace.workspaceFolders || [];
@@ -40,7 +39,7 @@ async function resolveProductRoot(interactive) {
       ? configured
       : (folders.length ? path.resolve(folders[0].uri.fsPath, configured) : path.resolve(configured));
     const root = await findGitRoot(candidate);
-    if (!root) throw new Error('gitmodules.productRepository 不是 Git 产品仓: ' + candidate);
+    if (!root) throw new Error('zkzGitmodules.productRepository 不是 Git 产品仓: ' + candidate);
     return root;
   }
   const folders = vscode.workspace.workspaceFolders || [];
@@ -53,7 +52,7 @@ async function resolveProductRoot(interactive) {
   const preferred = productRoots.filter(looksLikeProduct);
   if (preferred.length === 1) return preferred[0];
   if (productRoots.length === 1) return productRoots[0];
-  if (!interactive) throw new Error('无法唯一识别产品仓，请打开产品仓或设置 gitmodules.productRepository');
+  if (!interactive) throw new Error('无法唯一识别产品仓，请打开产品仓或设置 zkzGitmodules.productRepository');
   if (productRoots.length) {
     const picked = await vscode.window.showQuickPick(productRoots.map((root) => ({ label: path.basename(root), description: root, root })), {
       placeHolder: '选择产品仓（gitlink 所在仓库）'
@@ -302,21 +301,20 @@ function guarded(handler) {
 }
 
 /** 为已识别的产品仓启动 MCP 服务并写入编辑器与 Codex 配置；扩展宿主线程异步调用。 */
-async function startProcessMcp(context, provider) {
+async function startGitmodulesMcp(context, provider) {
   const repoRoot = await resolveProductRoot(false);
   if (!repoRoot) return null;
   const invoke = async (name, args) => {
     const currentRoot = await resolveProductRoot(false);
     if (!currentRoot) throw new Error('无法唯一识别产品仓');
     const result = await invokeMcpTool(name, args, currentRoot);
-    if (name === 'gitmodules_start_development' || name === 'gitmodules_pin_version') {
+    if (name === 'zkz_gitmodules_start_development' || name === 'zkz_gitmodules_pin_version') {
       await refreshStatus(provider, false);
     }
     return result;
   };
   return loadShared('agent_mcp').startAgentBridge(vscode, context, {
     name: MCP_NAME,
-    legacyNames: ['process-assistant', 'process-submodule-assistant'],
     roots: [repoRoot],
     tools: MCP_TOOLS,
     invoke
@@ -326,29 +324,29 @@ async function startProcessMcp(context, provider) {
 /** 激活子模块扩展，注册状态视图、流程命令和刷新事件；扩展宿主线程调用。 */
 function activate(context) {
   const provider = new StatusTreeProvider();
-  const output = vscode.window.createOutputChannel('子模块流程助手');
-  const tree = vscode.window.createTreeView('gitmodules.status', { treeDataProvider: provider, showCollapseAll: true });
+  const output = vscode.window.createOutputChannel('zkz Gitmodules');
+  const tree = vscode.window.createTreeView('zkzGitmodules.status', { treeDataProvider: provider, showCollapseAll: true });
   context.subscriptions.push(provider, output, tree);
-  context.subscriptions.push(vscode.commands.registerCommand('gitmodules.refresh', guarded(async () => {
+  context.subscriptions.push(vscode.commands.registerCommand('zkz-gitmodules.refresh', guarded(async () => {
     const result = await refreshStatus(provider, true);
     if (result) vscode.window.showInformationMessage('子模块状态已刷新。');
     return result;
   })));
-  context.subscriptions.push(vscode.commands.registerCommand('gitmodules.startDevelopment', guarded(() => startDevelopmentFlow(provider))));
-  context.subscriptions.push(vscode.commands.registerCommand('gitmodules.resumeBranch', guarded((arg) => resumeBranchFlow(provider, arg))));
-  context.subscriptions.push(vscode.commands.registerCommand('gitmodules.pinVersion', guarded(() => pinVersionFlow(provider))));
-  context.subscriptions.push(vscode.commands.registerCommand('gitmodules.checkEnvironment', guarded(() => checkEnvironmentFlow(provider, output))));
-  context.subscriptions.push(vscode.commands.registerCommand('gitmodules.openDirectory', guarded((arg) => openDirectory(arg, provider))));
-  context.subscriptions.push(vscode.commands.registerCommand('gitmodules.openChanges', guarded((arg) => openChanges(arg, provider))));
-  context.subscriptions.push(vscode.commands.registerCommand('gitmodules.openTerminal', guarded((arg) => openTerminal(arg, provider))));
+  context.subscriptions.push(vscode.commands.registerCommand('zkz-gitmodules.startDevelopment', guarded(() => startDevelopmentFlow(provider))));
+  context.subscriptions.push(vscode.commands.registerCommand('zkz-gitmodules.resumeBranch', guarded((arg) => resumeBranchFlow(provider, arg))));
+  context.subscriptions.push(vscode.commands.registerCommand('zkz-gitmodules.pinVersion', guarded(() => pinVersionFlow(provider))));
+  context.subscriptions.push(vscode.commands.registerCommand('zkz-gitmodules.checkEnvironment', guarded(() => checkEnvironmentFlow(provider, output))));
+  context.subscriptions.push(vscode.commands.registerCommand('zkz-gitmodules.openDirectory', guarded((arg) => openDirectory(arg, provider))));
+  context.subscriptions.push(vscode.commands.registerCommand('zkz-gitmodules.openChanges', guarded((arg) => openChanges(arg, provider))));
+  context.subscriptions.push(vscode.commands.registerCommand('zkz-gitmodules.openTerminal', guarded((arg) => openTerminal(arg, provider))));
   context.subscriptions.push(vscode.workspace.onDidChangeWorkspaceFolders(() => { void refreshStatus(provider, false); }));
   context.subscriptions.push(vscode.workspace.onDidChangeConfiguration((event) => {
-    if (event.affectsConfiguration('gitmodules.productRepository') || event.affectsConfiguration('processSubmodule.productRepository')) {
+    if (event.affectsConfiguration('zkzGitmodules.productRepository')) {
       void refreshStatus(provider, false);
     }
   }));
   void refreshStatus(provider, false);
-  void startProcessMcp(context, provider).catch(() => { /* MCP 不可用时仍保留命令、状态视图和独立 CLI */ });
+  void startGitmodulesMcp(context, provider).catch(() => { /* MCP 不可用时仍保留命令、状态视图和独立 CLI */ });
 }
 
 module.exports = { activate };

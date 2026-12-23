@@ -1,9 +1,9 @@
 {
-  "name": "gitmodules-assistant",
-  "displayName": "Gitmodules Assistant",
-  "description": "检查并协助维护产品仓中的全部子模块，版本始终以产品仓 gitlink 为准。",
-  "version": "0.1.20",
-  "publisher": "local",
+  "name": "zkz-gitmodules",
+  "displayName": "zkz Gitmodules",
+  "description": "zkz 子模块流程入口：维护组件分支、固定产品 Gitlink，并把同一依赖模型提供给代码、编译和编码工具。",
+  "version": "0.2.4",
+  "publisher": "zkz",
   "engines": {
     "vscode": "^1.80.0"
   },
@@ -18,50 +18,50 @@
   "contributes": {
     "commands": [
       {
-        "command": "gitmodules.refresh",
+        "command": "zkz-gitmodules.refresh",
         "title": "子模块：刷新状态",
         "icon": "$(refresh)"
       },
       {
-        "command": "gitmodules.startDevelopment",
+        "command": "zkz-gitmodules.startDevelopment",
         "title": "子模块：开始开发",
         "icon": "$(git-branch)"
       },
       {
-        "command": "gitmodules.resumeBranch",
+        "command": "zkz-gitmodules.resumeBranch",
         "title": "子模块：恢复开发分支",
         "icon": "$(debug-continue)"
       },
       {
-        "command": "gitmodules.pinVersion",
+        "command": "zkz-gitmodules.pinVersion",
         "title": "子模块：固定版本",
         "icon": "$(pin)"
       },
       {
-        "command": "gitmodules.checkEnvironment",
+        "command": "zkz-gitmodules.checkEnvironment",
         "title": "子模块：检查环境",
         "icon": "$(checklist)"
       },
       {
-        "command": "gitmodules.openDirectory",
+        "command": "zkz-gitmodules.openDirectory",
         "title": "子模块：打开目录",
         "icon": "$(folder-opened)"
       },
       {
-        "command": "gitmodules.openChanges",
+        "command": "zkz-gitmodules.openChanges",
         "title": "子模块：打开差异",
         "icon": "$(diff)"
       },
       {
-        "command": "gitmodules.openTerminal",
+        "command": "zkz-gitmodules.openTerminal",
         "title": "子模块：打开终端",
         "icon": "$(terminal)"
       }
     ],
     "configuration": {
-      "title": "子模块流程助手",
+      "title": "zkz Gitmodules",
       "properties": {
-        "gitmodules.productRepository": {
+        "zkzGitmodules.productRepository": {
           "type": "string",
           "default": "",
           "scope": "window",
@@ -72,7 +72,7 @@
     "views": {
       "scm": [
         {
-          "id": "gitmodules.status",
+          "id": "zkzGitmodules.status",
           "name": "子模块"
         }
       ]
@@ -80,50 +80,50 @@
     "menus": {
       "view/title": [
         {
-          "command": "gitmodules.startDevelopment",
-          "when": "view == gitmodules.status",
+          "command": "zkz-gitmodules.startDevelopment",
+          "when": "view == zkzGitmodules.status",
           "group": "navigation@1"
         },
         {
-          "command": "gitmodules.pinVersion",
-          "when": "view == gitmodules.status",
+          "command": "zkz-gitmodules.pinVersion",
+          "when": "view == zkzGitmodules.status",
           "group": "navigation@3"
         },
         {
-          "command": "gitmodules.resumeBranch",
-          "when": "view == gitmodules.status",
+          "command": "zkz-gitmodules.resumeBranch",
+          "when": "view == zkzGitmodules.status",
           "group": "navigation@2"
         },
         {
-          "command": "gitmodules.checkEnvironment",
-          "when": "view == gitmodules.status",
+          "command": "zkz-gitmodules.checkEnvironment",
+          "when": "view == zkzGitmodules.status",
           "group": "navigation@4"
         },
         {
-          "command": "gitmodules.refresh",
-          "when": "view == gitmodules.status",
+          "command": "zkz-gitmodules.refresh",
+          "when": "view == zkzGitmodules.status",
           "group": "navigation@5"
         }
       ],
       "view/item/context": [
         {
-          "command": "gitmodules.openDirectory",
-          "when": "view == gitmodules.status && viewItem == gitmodules.component",
+          "command": "zkz-gitmodules.openDirectory",
+          "when": "view == zkzGitmodules.status && viewItem == zkzGitmodules.component",
           "group": "inline"
         },
         {
-          "command": "gitmodules.openChanges",
-          "when": "view == gitmodules.status && viewItem == gitmodules.component",
+          "command": "zkz-gitmodules.openChanges",
+          "when": "view == zkzGitmodules.status && viewItem == zkzGitmodules.component",
           "group": "inline@2"
         },
         {
-          "command": "gitmodules.openTerminal",
-          "when": "view == gitmodules.status && viewItem == gitmodules.component",
+          "command": "zkz-gitmodules.openTerminal",
+          "when": "view == zkzGitmodules.status && viewItem == zkzGitmodules.component",
           "group": "inline@3"
         },
         {
-          "command": "gitmodules.resumeBranch",
-          "when": "view == gitmodules.status && viewItem == gitmodules.component",
+          "command": "zkz-gitmodules.resumeBranch",
+          "when": "view == zkzGitmodules.status && viewItem == zkzGitmodules.component",
           "group": "inline@4"
         }
       ]

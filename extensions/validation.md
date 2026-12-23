@@ -14,7 +14,7 @@ git diff --check
 
 `test_all.js` 会依次运行四个扩展的测试：
 
-- `gitmodules-assistant`
+- `zkz-gitmodules`
 - `zkz-native`
 - `zkz-code`
 - `zkz-keil`
@@ -26,11 +26,12 @@ git diff --check
 3. 确认四个扩展出现在扩展列表，命令和 MCP 服务名正确。
 4. 打开产品仓，确认 `.vscode/mcp.json` 或 `.cursor/mcp.json` 以及 `.codex/config.toml` 已生成四个服务。
 
-## Gitmodules Assistant
+## zkz Gitmodules
 
 - 在根目录 `.gitmodules` 添加 `process_<name>` 后，组件名、分支前缀和标签前缀都使用完整路径约定。
 - 组件在视图、命令行、MCP 和配置结果中始终使用完整相对路径，例如 `process_screw`。
-- `.gitmodules-assistant.json` 可覆盖默认前缀或加入非约定路径；没有新文件时读取旧文件 `.process-submodules.json`。
+- `.zkz-gitmodules.json` 可覆盖默认规则或加入非约定路径；旧清单不再读取。
+- `.zkz-gitmodules.json` 的 `products` 声明各产品分支需要的组件，四个扩展和 CI 使用同一份模型。
 - 自动发现但当前产品版本未使用的子模块不报缺失 gitlink；产品清单中的必选组件仍严格检查。
 - 状态视图显示 gitlink、实际提交、分支、标签、上游和未提交修改。
 - 环境检查区分开发与交付模式，识别未初始化子模块、脏工作区、错误前缀和未推送提交；不访问远端。
@@ -38,6 +39,7 @@ git diff --check
 - 固定版本核对 `origin`，切换子模块并只暂存产品仓 gitlink。
 - 固定版本进入 detached HEAD 后，可以切回已有本地开发分支。
 - 子模块不干净时写操作直接停止。
+- `delivery` 命令可作为 CI 入口，核对清洁状态、Gitlink、提交所属远端分支、产品必需组件并输出受影响产品矩阵；`--require-build` 同时核对 Keil 构建状态。
 
 ## zkz Native
 
@@ -47,6 +49,16 @@ git diff --check
 - 同步编烧树后，业务源为仓库编码，库目录为链接和预期编码。
 - 本地配置保护开启时，`native.paths` 文件不影响普通 Git 差异，且检出、拉取和 reset 后本地内容保留。
 - 编码不一致或含不可表示字符的文件在提交前被阻止或报告。
+
+## zkz Code
+
+- `zkz_config_analysis action=component-boundary` 扫描产品与子模块源码，输出组件依赖边和分层违规。
+- `platform` 依赖上层、工艺依赖其他工艺或产品、`product_common` 依赖具体产品时报告违规。
+
+## zkz Keil
+
+- 构建状态同时写入 `.zkz/run/keil-dependency-report.json`，记录产品提交、配置、工具版本和各组件完整版本。
+- `zkz_keil_status.dependencies` 返回当前依赖身份、变化组件和受影响产品矩阵。
 
 ## zkz Code
 

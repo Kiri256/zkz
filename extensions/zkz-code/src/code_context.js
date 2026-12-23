@@ -13,6 +13,7 @@ const {
 const { resolveKeilLayout } = require('./compile_commands');
 const { lastCompileRefresh } = require('./refresh_controller');
 const { bufferToText } = require('./encoding');
+const gitWorkspace = require('./load_shared')('git_workspace');
 
 /** 计算 UTF-8 文本的 SHA-1 摘要。 */
 function sha1(text) {
@@ -186,6 +187,7 @@ function buildCodeContext(root) {
   const digest = projectExists ? projectDigest(projectFile) : '';
   const cc = compileCommandsInfo(resolvedRoot, layout, branch, branchStale, layoutStale, digest);
   const macros = macroContext(resolvedRoot);
+  const submoduleState = gitWorkspace.submoduleSnapshot(resolvedRoot);
   if (!projectExists && cc.current) {
     cc.current = false;
     cc.reasons.push('missing-project');
@@ -198,13 +200,25 @@ function buildCodeContext(root) {
     project: projectFile,
     projectDigest: digest,
     macros: { key: macros.key, values: macros.values },
-    compileCommands: { digest: cc.digest, stamp: cc.stamp }
+    compileCommands: { digest: cc.digest, stamp: cc.stamp },
+    submodules: submoduleState.submodules.map((item) => ({
+      path: item.path, gitlink: item.gitlink, head: item.head,
+      initialized: item.initialized, dirty: item.dirty, state: item.state
+    }))
   }));
   return {
     schema: 1,
     readOnly: true,
     revision: revision,
-    workspace: { root: resolvedRoot, branch: branch },
+    workspace: {
+      root: resolvedRoot,
+      branch: branch,
+      submodules: submoduleState.submodules.map((item) => ({
+        path: item.path, absolutePath: item.absolutePath, declaredBranch: item.declaredBranch,
+        gitlink: item.gitlink, head: item.head, branch: item.branch, initialized: item.initialized,
+        dirty: item.dirty, changed: item.changed, matchesPin: item.matchesPin, state: item.state
+      }))
+    },
     configuration: {
       flavor: layout && layout.flavor || '',
       target: layout && layout.defaultTarget || '',

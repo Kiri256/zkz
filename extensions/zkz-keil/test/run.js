@@ -1608,5 +1608,13 @@ function finish() {
   console.log('\nall passed');
 }
 
-if (pending.length) Promise.all(pending).then(finish, finish);
-else finish();
+Promise.resolve(pending.length ? Promise.all(pending) : null)
+  .then(() => require('./submodule_support')())
+  .then(() => {
+    console.log('ok  build inputs track Git submodule blobs, pin state and dirty changes');
+  }, (e) => {
+    failed += 1;
+    console.log('FAIL build inputs track Git submodule blobs, pin state and dirty changes');
+    console.log('  ' + (e && e.stack ? e.stack : e));
+  })
+  .then(finish, finish);

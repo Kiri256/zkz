@@ -29,6 +29,7 @@ const { keilTreeStatus } = require('./keil_tree');
 const { filterOperationBusy, encodingMismatchAsync } = require('./bootstrap');
 const loadShared = require('./load_shared');
 const { readOperation } = loadShared('project_operation');
+const gitWorkspace = loadShared('git_workspace');
 
 /** 递归排序对象键，生成稳定状态摘要。 */
 function stable(value) {
@@ -123,6 +124,20 @@ async function nativeStatus(repoRoot) {
   } : null;
   const pending = pendingLocalState(root);
   const keil = keilTreeStatus(root);
+  const workspace = gitWorkspace.submoduleSnapshot(root);
+  const submodules = workspace.submodules.map((item) => {
+    let native = null;
+    if (item.initialized) {
+      const files = loadTable(item.absolutePath);
+      native = {
+        filterInstalled: isInstalled(item.absolutePath),
+        tableCount: Object.keys(files).length,
+        tableDrift: tableDriftReadOnly(item.absolutePath),
+        worktreeClean: isWorktreeClean(item.absolutePath)
+      };
+    }
+    return Object.assign({}, item, { native: native });
+  });
   const operations = readOperation(root);
   const operationBusy = !!(operations.busy && operations.owner && (() => {
     try { process.kill(Number(operations.owner.pid), 0); return true; }
@@ -171,7 +186,12 @@ async function nativeStatus(repoRoot) {
     handshakeReject: handshake,
     libraryWarnings: loadLibWarnings(root),
     localRecovery: pending,
-    keilSync: keil
+    keilSync: keil,
+    submodules: {
+      present: workspace.present,
+      count: submodules.length,
+      items: submodules
+    }
   };
   const revisionInput = {
     root: state.root, branch: state.branch, head: state.head, filter: state.filter,
@@ -188,7 +208,11 @@ async function nativeStatus(repoRoot) {
       keepFiles: state.localRecovery.keepFiles,
       orphanFiles: state.localRecovery.orphanFiles
     },
-    keilSync: state.keilSync
+    keilSync: state.keilSync,
+    submodules: state.submodules.items.map((item) => ({
+      path: item.path, gitlink: item.gitlink, head: item.head, initialized: item.initialized,
+      dirty: item.dirty, state: item.state, native: item.native
+    }))
   };
   state.revision = digest(JSON.stringify(stable(revisionInput)));
   return state;
@@ -259,9 +283,12 @@ function simulateManaged(buffer, mapped) {
 
 /** 查询单个文件对 Agent 编辑和提交是否安全，不写文件。 */
 function fileStatus(repoRoot, file) {
-  const root = path.resolve(repoRoot);
-  const target = resolveFile(root, file);
-  const rel = target.rel;
+  const productRoot = path.resolve(repoRoot);
+  const target = resolveFile(productRoot, file);
+  const repository = gitWorkspace.fileRepository(productRoot, target.abs);
+  const root = repository.repositoryRoot;
+  const rel = repository.repositoryRel;
+  const displayRel = target.rel;
   const abs = target.abs;
   const installed = isInstalled(root);
   const source = isSourceExt(rel, root);
@@ -311,8 +338,15 @@ function fileStatus(repoRoot, file) {
   const baseLossless = managed ? !!(sim && sim.lossless)
     : (source && !library && !installed ? strictUtf8 : true);
   return {
-    rel: rel,
+    rel: displayRel,
+    repositoryRel: rel,
     path: abs,
+    repository: {
+      root: root,
+      rel: rel,
+      productRel: displayRel,
+      submodule: repository.isSubmodule
+    },
     exists: exists,
     tracked: tracked,
     source: source,
@@ -410,6 +444,8 @@ function checkFiles(repoRoot, files, opts) {
 /** 读取 Git 工作树和索引里的改动文件，返回状态、路径和源码文件列表。扩展宿主和测试线程调用。 */
 function changedFiles(repoRoot) {
   const root = path.resolve(repoRoot);
+  const workspace = gitWorkspace.submoduleSnapshot(root);
+  const submodules = new Map(workspace.submodules.map((item) => [item.path, item]));
   const result = git(root, ['status', '--porcelain=v1', '-z', '--untracked-files=all'], { allowFail: true });
   if (!result || result.status !== 0) {
     return { available: false, files: [], sourceFiles: [], error: String(result && result.stderr || 'git status 失败').trim() };
@@ -425,8 +461,35 @@ function changedFiles(repoRoot) {
     const rel = slashRel(record.slice(3));
     if (/[RC]/.test(status) && i + 1 < parts.length) i += 1;
     if (!rel) continue;
+    if (submodules.has(rel)) continue;
     files.push({ status: status, path: rel });
     if (isSourceExt(rel, root)) sourceFiles.push(rel);
+  }
+  for (const sub of workspace.submodules) {
+    if (!sub.initialized) {
+      if (sub.gitlink && sub.head !== sub.gitlink) {
+        files.push({ status: ' M', path: sub.path, repository: sub.path, state: sub.state });
+      }
+      continue;
+    }
+    const subResult = git(sub.absolutePath, ['status', '--porcelain=v1', '-z', '--untracked-files=all', '--no-renames'], { allowFail: true });
+    let count = 0;
+    if (subResult && subResult.status === 0) {
+      const subParts = String(subResult.stdout || '').split('\0');
+      for (const record of subParts) {
+        if (!record || record.length < 4) continue;
+        const subStatus = record.slice(0, 2);
+        const subRel = slashRel(record.slice(3));
+        if (!subRel) continue;
+        const combined = sub.path + '/' + subRel;
+        files.push({ status: subStatus, path: combined, repository: sub.path, repositoryPath: subRel });
+        if (isSourceExt(subRel, sub.absolutePath)) sourceFiles.push(combined);
+        count += 1;
+      }
+    }
+    if (!count && sub.gitlink && sub.head && sub.gitlink !== sub.head) {
+      files.push({ status: ' M', path: sub.path, repository: sub.path, state: sub.state });
+    }
   }
   files.sort((a, b) => a.path.localeCompare(b.path));
   sourceFiles.sort((a, b) => a.localeCompare(b));

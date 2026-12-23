@@ -2180,7 +2180,13 @@ test('RTOS state map classifies handlers and downgrades timer counter pattern', 
   ]);
 });
 
-Promise.all(asyncTests).then(() => {
+Promise.all(asyncTests).then(() => require('./submodule_support')().then(() => {
+  console.log('ok  code context revision includes Git submodule commits');
+}, (e) => {
+  failed += 1;
+  console.log('FAIL code context revision includes Git submodule commits');
+  console.log('  ' + (e && e.stack ? e.stack : e));
+})).then(() => {
   if (failed) {
     console.log('\n' + failed + ' failed');
     process.exit(1);

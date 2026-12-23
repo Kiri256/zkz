@@ -147,7 +147,7 @@ const MCP_PORT = {
   'zkz-native': 47100,
   'zkz-keil': 47642,
   'zkz-code': 48100,
-  'gitmodules-assistant': 49100
+  'zkz-gitmodules': 49100
 };
 const MCP_SPAN = 32;
 
@@ -491,12 +491,6 @@ function startAgentBridge(vscode, context, spec) {
         written.push(roots[i]);
       }
       if (setCodexMcp(roots[i], name, session.url)) codexWritten.push(roots[i]);
-      const legacyNames = Array.isArray(spec.legacyNames) ? spec.legacyNames : [];
-      for (const legacyName of legacyNames) {
-        if (!legacyName || legacyName === name) continue;
-        try { setWorkspaceMcp(roots[i], legacyName, '', target); } catch (_) { /* 旧配置损坏时不挡新服务 */ }
-        try { setCodexMcp(roots[i], legacyName, ''); } catch (_) { /* 旧配置损坏时不挡新服务 */ }
-      }
     }
     if (written.length) {
       disposers.push(() => {

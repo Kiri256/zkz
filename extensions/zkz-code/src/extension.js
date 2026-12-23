@@ -252,11 +252,11 @@ function activate(context) {
       },
       {
         name: 'zkz_config_analysis',
-        description: '只读配置分析统一入口。action=macro-impact 模拟版本宏变化；action=branch-matrix 计算改动行覆盖；action=feature-atlas 生成功能地图；action=sandbox 比较两套配置；action=rtos-state-map 分析任务、中断和共享状态风险。',
+        description: '只读配置分析统一入口。action=macro-impact 模拟版本宏变化；action=branch-matrix 计算改动行覆盖；action=feature-atlas 生成功能地图；action=sandbox 比较两套配置；action=rtos-state-map 分析任务、中断和共享状态风险；action=component-boundary 检查跨组件 include 和分层违规。',
         inputSchema: {
           type: 'object',
           properties: {
-            action: { type: 'string', enum: ['macro-impact', 'branch-matrix', 'feature-atlas', 'sandbox', 'rtos-state-map'] },
+            action: { type: 'string', enum: ['macro-impact', 'branch-matrix', 'feature-atlas', 'sandbox', 'rtos-state-map', 'component-boundary'] },
             macro: { type: 'string', description: 'macro-impact 必填' },
             value: { type: 'string', description: 'macro-impact 必填的新宏值' },
             flavor: { type: 'string', enum: ['F429', 'H750'] },
@@ -284,6 +284,9 @@ function activate(context) {
             },
             includeCurrent: { type: 'boolean', description: '在场景前补入当前配置' },
             files: { type: 'array', items: { type: 'string' }, description: 'branch-matrix 只保留这些改动文件' },
+            from: { type: 'string', description: 'component-boundary 只保留指定来源组件' },
+            to: { type: 'string', description: 'component-boundary 只保留指定目标组件' },
+            maxViolations: { type: 'integer', minimum: 1, maximum: 2000 },
             changes: {
               type: 'array',
               description: 'branch-matrix 显式指定文件和行范围；省略时读取 Git 改动行',

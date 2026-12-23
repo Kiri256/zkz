@@ -78,6 +78,20 @@ function inspectStatus(status, options) {
   const mode = checkMode(options);
   const issues = [];
   for (const component of status.components) checkComponent(component, status.components, issues, mode);
+  for (const product of status.products || []) {
+    for (const rel of product.components || []) {
+      const component = status.components.find((item) => item.path === rel);
+      const usable = component && component.initialized && component.relation && component.relation.expectedMatches;
+      if (usable) continue;
+      issues.push({
+        component: product.name,
+        path: rel,
+        severity: 'error',
+        code: 'missing-product-component',
+        message: '产品 ' + product.name + ' 缺少可用组件 ' + rel
+      });
+    }
+  }
   const counts = { error: 0, warning: 0, info: 0 };
   for (const issue of issues) counts[issue.severity] += 1;
   return {

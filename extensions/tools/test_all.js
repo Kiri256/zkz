@@ -17,7 +17,7 @@ function run(label, script, args, cwd) {
 }
 
 let ok = true;
-for (const pkg of ['gitmodules-assistant', 'zkz-code', 'zkz-keil', 'zkz-native']) {
+for (const pkg of ['zkz-gitmodules', 'zkz-code', 'zkz-keil', 'zkz-native']) {
   ok = run(pkg + ' unit', 'test/run.js', [], path.join(base, pkg)) && ok;
 }
 if (workspaceArg) {

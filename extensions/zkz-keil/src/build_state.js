@@ -4,6 +4,8 @@ const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
 const { execFileSync } = require('child_process');
+const loadShared = require('./load_shared');
+const gitWorkspace = loadShared('git_workspace');
 
 const INPUT_EXT_RE = /\.(?:c|h|cc|cpp|cxx|hpp|hh|hxx|inc|s|asm|a|lib|sct|scf|icf|ld|uvproj|uvprojx)$/i;
 const SKIP_DIR_RE = /^(?:\.git|\.zkz|\.cache|node_modules)$/i;
@@ -57,7 +59,111 @@ function readBuildState(root) {
 
 /** 写入构建状态。 */
 function writeBuildState(root, value) {
+  const previous = readBuildState(root);
   writeJsonAtomic(statePath(root), value);
+  try { writeDependencyReport(root, dependencyReport(root, {
+    state: value, input: value.input, previousInput: previous && previous.input
+  })); }
+  catch (_) { /* 依赖报告写失败不影响构建状态 */ }
+}
+
+/** 返回 Keil 扩展版本；读取失败返回空串。 */
+function extensionVersion() {
+  try { return String(JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'package.json'), 'utf8')).version || ''); }
+  catch (_) { return ''; }
+}
+
+/** 读取当前分支名；detached 时返回空串。 */
+function gitBranch(root) {
+  try {
+    return String(execFileSync('git', ['-C', root, 'symbolic-ref', '--quiet', '--short', 'HEAD'], {
+      windowsHide: true, timeout: 3000, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore']
+    }) || '').trim();
+  } catch (_) { return ''; }
+}
+
+/** 返回独立构建依赖报告路径。 */
+function dependencyReportPath(root) {
+  return path.join(path.resolve(root), '.zkz', 'run', 'keil-dependency-report.json');
+}
+
+/** 写入独立构建依赖报告。 */
+function writeDependencyReport(root, report) {
+  writeJsonAtomic(dependencyReportPath(root), report);
+}
+
+/** 读取最近一次持久化依赖报告；缺失或损坏返回 null。 */
+function readDependencyReport(root) {
+  try {
+    const value = JSON.parse(fs.readFileSync(dependencyReportPath(root), 'utf8'));
+    return value && value.schema === 1 ? value : null;
+  } catch (_) { return null; }
+}
+
+/** 比较前后构建输入中的组件集合，返回发生提交或脏状态变化的组件路径。 */
+function changedComponents(previous, current) {
+  const before = new Map(((previous && previous.submodules) || []).map((item) => [item.path, item]));
+  const changed = new Set();
+  for (const item of (current && current.submodules) || []) {
+    const old = before.get(item.path);
+    if (!old || old.gitlink !== item.gitlink || old.head !== item.head
+      || old.initialized !== item.initialized || old.dirty !== item.dirty) changed.add(item.path);
+  }
+  for (const rel of before.keys()) if (!((current.submodules || []).some((item) => item.path === rel))) changed.add(rel);
+  return Array.from(changed).sort();
+}
+
+/** 生成当前构建的完整依赖身份、产品组合和受影响消费产品矩阵。 */
+function dependencyReport(root, options) {
+  const opts = options || {};
+  const resolved = path.resolve(String(root || ''));
+  const state = opts.state || readBuildState(resolved) || null;
+  const input = opts.input || inputSnapshot(resolved, opts);
+  const previousInput = opts.previousInput !== undefined ? opts.previousInput : (state && state.input);
+  const model = gitWorkspace.componentModel(resolved);
+  const currentBranch = gitBranch(resolved);
+  const changed = new Set(changedComponents(previousInput, input));
+  const available = new Set((input.submodules || [])
+    .filter((item) => item.initialized && item.gitlink).map((item) => item.path));
+  let products = model.products.map((item) => {
+    const needed = item.components;
+    return {
+      name: item.name,
+      branch: item.branch,
+      current: !!currentBranch && item.branch === currentBranch,
+      components: needed,
+      missing: needed.filter((rel) => !available.has(rel)),
+      affected: needed.some((rel) => changed.has(rel)),
+      needsBuild: needed.some((rel) => changed.has(rel))
+    };
+  });
+  if (!products.length) products = [{
+    name: currentBranch || 'current', branch: currentBranch, current: true,
+    components: Array.from(available).sort(), missing: [],
+    affected: changed.size > 0, needsBuild: changed.size > 0
+  }];
+  return {
+    schema: 1,
+    capturedAt: new Date().toISOString(),
+    tool: { name: 'zkz-keil', version: extensionVersion() },
+    product: { root: resolved, branch: currentBranch, head: gitHead(resolved) },
+    configuration: {
+      flavor: (state && state.flavor) || opts.flavor || '',
+      target: (state && state.target) || opts.target || '',
+      project: (state && state.projectFile) || (opts.layout && opts.layout.projectFile) || '',
+      nativeOn: !!(state ? state.nativeOn : opts.nativeOn)
+    },
+    inputDigest: input && input.digest || '',
+    fileCount: input && input.fileCount || 0,
+    submodules: (input.submodules || []).map((item) => Object.assign({}, item)),
+    changedComponents: Array.from(changed).sort(),
+    products: products,
+    build: state ? {
+      status: state.status || '', action: state.action || '',
+      startedAt: state.startedAt || '', finishedAt: state.finishedAt || '',
+      verified: !!(state.result && state.result.verified)
+    } : null
+  };
 }
 
 /** 读取 Git HEAD，失败返回空串。 */
@@ -136,6 +242,16 @@ function inputSnapshot(root, context) {
   const files = {};
   const visited = new Set();
   const gitState = gitInputState(resolved);
+  const workspace = gitWorkspace.submoduleSnapshot(resolved);
+  const repositories = [{ prefix: '', root: resolved, state: gitState }];
+  for (const item of workspace.submodules) {
+    if (!item.initialized) continue;
+    repositories.push({
+      prefix: item.path,
+      root: item.absolutePath,
+      state: gitInputState(item.absolutePath)
+    });
+  }
   let overflow = false;
   let fileCount = 0;
   const normalizeReal = (value) => process.platform === 'win32' ? value.toLowerCase() : value;
@@ -173,8 +289,15 @@ function inputSnapshot(root, context) {
       if (isDir) { walk(abs, rel, depth + 1, childReal); continue; }
       if (!INPUT_EXT_RE.test(entry.name)) continue;
       if (fileCount >= 30000) { overflow = true; return; }
-      if (gitState && gitState.oids.has(rel) && !gitState.worktreeDirty.has(rel) && !gitState.untracked.has(rel)) {
-        files[rel] = 'b:' + gitState.oids.get(rel);
+      let owner = repositories[0];
+      for (let i = 1; i < repositories.length; i++) {
+        const prefix = repositories[i].prefix + '/';
+        if (rel.startsWith(prefix) && prefix.length > owner.prefix.length) owner = repositories[i];
+      }
+      const repoRel = owner.prefix ? rel.slice(owner.prefix.length + 1) : rel;
+      const ownerState = owner.state;
+      if (ownerState && ownerState.oids.has(repoRel) && !ownerState.worktreeDirty.has(repoRel) && !ownerState.untracked.has(repoRel)) {
+        files[rel] = 'b:' + ownerState.oids.get(repoRel);
         fileCount += 1;
         continue;
       }
@@ -189,6 +312,18 @@ function inputSnapshot(root, context) {
   const head = gitHead(resolved);
   const projectFile = layout.projectFile || '';
   const project = fileArtifact(projectFile);
+  const submodules = workspace.submodules.map((item) => ({
+    path: item.path,
+    gitlink: item.gitlink,
+    committedGitlink: item.committedGitlink || '',
+    stagedGitlink: item.stagedGitlink || '',
+    head: item.head,
+    declaredBranch: item.declaredBranch || '',
+    branch: item.branch || '',
+    initialized: item.initialized,
+    dirty: item.dirty,
+    state: item.state
+  }));
   const value = {
     version: 1,
     flavor: context.flavor || layout.flavor || '',
@@ -199,10 +334,12 @@ function inputSnapshot(root, context) {
     projectDigest: project.digest,
     fileCount: fileCount,
     overflow: overflow,
+    submodules: submodules,
     files: files
   };
   value.digest = sha256(JSON.stringify({ flavor: value.flavor, target: value.target, nativeOn: value.nativeOn, head: value.head,
-    projectFile: value.projectFile, projectDigest: value.projectDigest, overflow: value.overflow, files: value.files }));
+    projectFile: value.projectFile, projectDigest: value.projectDigest, overflow: value.overflow,
+    submodules: value.submodules, files: value.files }));
   return value;
 }
 
@@ -219,6 +356,9 @@ function compareSnapshots(previous, current) {
     const differs = key === 'projectFile'
       ? !samePath(previous[key], current[key]) : previous[key] !== current[key];
     if (differs) reasons.push(key + '-changed');
+  }
+  if (JSON.stringify(previous.submodules || []) !== JSON.stringify(current.submodules || [])) {
+    reasons.push('submodules-changed');
   }
   if (previous.overflow || current.overflow) reasons.push('snapshot-overflow');
   const a = previous.files || {};
@@ -454,6 +594,10 @@ module.exports = {
   writeJsonAtomic,
   readBuildState,
   writeBuildState,
+  dependencyReportPath,
+  writeDependencyReport,
+  readDependencyReport,
+  dependencyReport,
   fileArtifact,
   artifactSnapshot,
   inputSnapshot,

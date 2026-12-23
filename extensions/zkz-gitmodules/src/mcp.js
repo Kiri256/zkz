@@ -7,13 +7,13 @@ const { configReport } = require('./config');
 
 const MCP_TOOLS = Object.freeze([
   Object.freeze({
-    name: 'gitmodules_status',
+    name: 'zkz_gitmodules_status',
     description: '只读返回产品仓全部子模块状态，区分产品仓已提交 gitlink、已暂存 gitlink、子模块实际提交、分支标签和工作区改动。只读取本地 Git 信息，不获取远程。',
     inputSchema: { type: 'object', properties: {}, additionalProperties: false },
     annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true }
   }),
   Object.freeze({
-    name: 'gitmodules_check',
+    name: 'zkz_gitmodules_check',
     description: '只读检查子模块环境。delivery 模式严格检查固定值，development 模式把开发提交与产品仓固定值的差异降为提示。只检查本地 Git，不获取远程。',
     inputSchema: {
       type: 'object',
@@ -25,13 +25,13 @@ const MCP_TOOLS = Object.freeze([
     annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true }
   }),
   Object.freeze({
-    name: 'gitmodules_config',
+    name: 'zkz_gitmodules_config',
     description: '只读返回组件映射来源、.gitmodules 自动发现数量、产品清单覆盖项、追加项和最终组件列表。',
     inputSchema: { type: 'object', properties: {}, additionalProperties: false },
     annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true }
   }),
   Object.freeze({
-    name: 'gitmodules_start_development',
+    name: 'zkz_gitmodules_start_development',
     description: '为指定子模块获取 origin 并建立新的本地开发分支。必须明确给出符合组件规则的新分支名和远端分支或标签基础版本；不设置上游，不提交，不推送。工作区不干净时直接拒绝。',
     inputSchema: {
       type: 'object',
@@ -46,7 +46,7 @@ const MCP_TOOLS = Object.freeze([
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false }
   }),
   Object.freeze({
-    name: 'gitmodules_pin_version',
+    name: 'zkz_gitmodules_pin_version',
     description: '获取并核对 origin 后，把指定子模块切换到明确选择的远端标签或提交，并只暂存产品仓对应 gitlink。工作区不干净时直接拒绝；不自动选最新、不提交、不推送、不移动标签。',
     inputSchema: {
       type: 'object',
@@ -61,7 +61,7 @@ const MCP_TOOLS = Object.freeze([
     annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false }
   }),
   Object.freeze({
-    name: 'gitmodules_resume_branch',
+    name: 'zkz_gitmodules_resume_branch',
     description: '在子模块工作区干净时切回已有本地开发分支，用于从固定版本的 detached HEAD 恢复开发。不获取、不推送、不修改上游。',
     inputSchema: {
       type: 'object',
@@ -85,16 +85,16 @@ function textResult(value) {
 async function invokeMcpTool(name, args, repoRoot) {
   const input = args && typeof args === 'object' ? args : {};
   if (!repoRoot) throw new Error('未找到产品仓');
-  if (name === 'gitmodules_status') {
+  if (name === 'zkz_gitmodules_status') {
     const status = await buildStatus(repoRoot);
     return textResult({ schema: 1, readOnly: true, ...status });
   }
-  if (name === 'gitmodules_check') {
+  if (name === 'zkz_gitmodules_check') {
     const report = await checkEnvironment(repoRoot, null, { mode: String(input.mode || 'delivery') });
     return textResult({ schema: 1, readOnly: true, ...report });
   }
-  if (name === 'gitmodules_config') return textResult(configReport(repoRoot));
-  if (name === 'gitmodules_start_development') {
+  if (name === 'zkz_gitmodules_config') return textResult(configReport(repoRoot));
+  if (name === 'zkz_gitmodules_start_development') {
     const component = String(input.component || '').trim();
     const base = String(input.base || '').trim();
     const branch = String(input.branch || '').trim();
@@ -105,7 +105,7 @@ async function invokeMcpTool(name, args, repoRoot) {
     });
     return textResult({ schema: 1, ...result });
   }
-  if (name === 'gitmodules_pin_version') {
+  if (name === 'zkz_gitmodules_pin_version') {
     const component = String(input.component || '').trim();
     const type = String(input.targetType || '').trim();
     const target = String(input.target || '').trim();
@@ -117,7 +117,7 @@ async function invokeMcpTool(name, args, repoRoot) {
     });
     return textResult({ schema: 1, ...result });
   }
-  if (name === 'gitmodules_resume_branch') {
+  if (name === 'zkz_gitmodules_resume_branch') {
     const component = String(input.component || '').trim();
     const branch = String(input.branch || '').trim();
     if (!component || !branch) throw new Error('恢复开发分支需要 component 和 branch');

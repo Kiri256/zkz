@@ -7,6 +7,7 @@ const { prepareDevelopment, startDevelopment, resumeDevelopment, pinVersion } = 
 const { checkEnvironment } = require('./environment');
 const { formatStatus, formatEnvironment } = require('./format');
 const { configReport } = require('./config');
+const { deliveryCheck, formatDelivery } = require('./delivery');
 
 /** 解析命令行参数，返回位置参数和 --name 值映射；命令层同步调用。 */
 function parseArgs(argv) {
@@ -42,12 +43,13 @@ function emit(value, asJson, textFormatter) {
 function usage() {
   return [
     '用法:',
-    '  gitmodules-assistant status --repo <产品仓> [--json]',
-    '  gitmodules-assistant check --repo <产品仓> [--mode development|delivery] [--json]',
-    '  gitmodules-assistant config --repo <产品仓> [--json]',
-    '  gitmodules-assistant start --repo <产品仓> --component <完整路径> --base <分支或标签> --branch <新分支> [--json]',
-    '  gitmodules-assistant resume --repo <产品仓> --component <完整路径> --branch <已有分支> [--json]',
-    '  gitmodules-assistant pin --repo <产品仓> --component <完整路径> (--tag <标签> | --commit <提交号>) [--json]',
+    '  zkz-gitmodules status --repo <产品仓> [--json]',
+    '  zkz-gitmodules check --repo <产品仓> [--mode development|delivery] [--json]',
+    '  zkz-gitmodules config --repo <产品仓> [--json]',
+    '  zkz-gitmodules start --repo <产品仓> --component <完整路径> --base <分支或标签> --branch <新分支> [--json]',
+    '  zkz-gitmodules resume --repo <产品仓> --component <完整路径> --branch <已有分支> [--json]',
+    '  zkz-gitmodules pin --repo <产品仓> --component <完整路径> (--tag <标签> | --commit <提交号>) [--json]',
+    '  zkz-gitmodules delivery --repo <产品仓> [--base <基准提交>] [--fetch] [--require-build] [--json]',
     '',
     'start 会先获取 origin，再建立本地分支，不推送。',
     'pin 会更新子模块并只暂存产品仓 gitlink，不提交、不推送、不移动标签。'
@@ -109,6 +111,16 @@ async function main(argv) {
     });
     emit(result, !!flags.json);
     return 0;
+  }
+  if (command === 'delivery') {
+    const result = await deliveryCheck({
+      repoRoot: repoRoot,
+      base: flags.base ? String(flags.base) : '',
+      fetch: !!flags.fetch,
+      requireBuild: !!flags['require-build']
+    });
+    emit(result, !!flags.json, formatDelivery);
+    return result.ok ? 0 : 1;
   }
   throw new Error('未知命令: ' + command + '\n\n' + usage());
 }

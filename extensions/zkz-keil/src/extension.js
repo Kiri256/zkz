@@ -153,6 +153,10 @@ async function keilStatusText(args) {
       changesSinceBuild: pre.inputChanges, inputChangesTruncated: pre.inputChangesTruncated,
       ignoredRemovedCount: classified.irrelevantRemoved.length },
     lastBuild: lastBuild,
+    dependencies: buildState.dependencyReport(pair.root, {
+      state: saved, input: pre.currentInput, layout: layout, flavor: layout.flavor,
+      target: layout.defaultTarget, nativeOn: nativeOn
+    }),
     artifacts: pre.artifacts,
     flash: Object.assign(flashInfo, {
       checked: includeFlash,
