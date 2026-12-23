@@ -3,25 +3,26 @@
 const fs = require('fs');
 const path = require('path');
 const gitWorkspace = require('./load_shared')('git_workspace');
-const { scanIncludeDirectives, includeDirs, normFile } = require('./include_graph');
-const { bufferToText } = require('./encoding');
+const { cachedSource, includeDirs, normFile } = require('./include_graph');
 const { loadWorkspaceLists } = require('./lists');
 
 const SOURCE_RE = /\.(?:c|cc|cpp|cxx|h|hh|hpp|hxx)$/i;
+let compiledDirsCache = { file: '', stamp: '', dirs: [] };
+const WORKSPACE_LISTS = loadWorkspaceLists();
+const SKIP_SCAN_PARTS = new Set((WORKSPACE_LISTS.skipTopDirNames || [])
+  .concat(WORKSPACE_LISTS.excludeDirNames || [], WORKSPACE_LISTS.libraryDirNames || []));
 
 /** 判断路径是否属于应扫描的业务源码。 */
 function includeScanPath(rel) {
   if (!SOURCE_RE.test(rel) || /(^|\/)(?:Obj|List|Listings|DebugConfig)(?:\/|$)/i.test(rel)) return false;
-  const lists = loadWorkspaceLists();
   const parts = rel.split('/');
-  const skip = new Set((lists.skipTopDirNames || []).concat(lists.excludeDirNames || []).concat(lists.libraryDirNames || []));
-  return !parts.some((part) => skip.has(part));
+  return !parts.some((part) => SKIP_SCAN_PARTS.has(part));
 }
 
 /** 把文件所属仓库和路径映射为组件及层级。 */
 function componentOf(root, file, components) {
   const repo = gitWorkspace.fileRepository(root, file);
-  if (!repo.isSubmodule) return { name: 'product', path: '', layer: 'product', repositoryRel: repo.productRel };
+  if (!repo.isSubmodule) return { name: 'product', path: '', layer: 'product', repositoryRel: repo.productRel, productRel: repo.productRel };
   const hit = components.filter((item) => repo.productRel === item.path || repo.productRel.startsWith(item.path + '/'))
     .sort((left, right) => right.path.length - left.path.length)[0];
   const name = hit ? hit.path : repo.productRel.split('/')[0];
@@ -29,7 +30,22 @@ function componentOf(root, file, components) {
   if (name === 'platform') layer = 'platform';
   else if (name === 'product_common') layer = 'product_common';
   else if (/^process_/.test(name)) layer = 'process';
-  return { name: name, path: hit ? hit.path : '', layer: layer, repositoryRel: repo.repositoryRel };
+  return { name: name, path: hit ? hit.path : '', layer: layer, repositoryRel: repo.repositoryRel, productRel: repo.productRel };
+}
+
+/** 根据已扫描的产品相对路径快速判断组件，避免逐文件访问文件系统。 */
+function componentFromRel(rel, components, submodulePaths) {
+  const under = submodulePaths.some((item) => rel === item || rel.startsWith(item + '/'));
+  if (!under) return { name: 'product', path: '', layer: 'product', repositoryRel: rel, productRel: rel };
+  const hit = components.filter((item) => rel === item.path || rel.startsWith(item.path + '/'))
+    .sort((left, right) => right.path.length - left.path.length)[0];
+  const name = hit ? hit.path : rel.split('/')[0];
+  let layer = 'component';
+  if (name === 'platform') layer = 'platform';
+  else if (name === 'product_common') layer = 'product_common';
+  else if (/^process_/.test(name)) layer = 'process';
+  const repositoryRel = hit && rel.startsWith(hit.path + '/') ? rel.slice(hit.path.length + 1) : rel;
+  return { name: name, path: hit ? hit.path : '', layer: layer, repositoryRel: repositoryRel, productRel: rel };
 }
 
 /** 判断组件之间是否允许 include，返回空串表示允许。 */
@@ -53,46 +69,61 @@ function dependencyRule(from, to) {
 function buildFileIndex(root, files) {
   const abs = new Map();
   const rel = new Map();
+  const relativeByAbs = new Map();
   const base = new Map();
   for (const item of files) {
     const file = path.resolve(root, item);
     abs.set(normFile(file), file);
+    relativeByAbs.set(normFile(file), item);
     rel.set(item.toLowerCase(), file);
     const name = path.basename(item).toLowerCase();
     if (!base.has(name)) base.set(name, []);
     base.get(name).push(file);
   }
-  return { abs: abs, rel: rel, base: base };
+  return { abs: abs, rel: rel, base: base, relativeByAbs: relativeByAbs };
 }
 
 /** 解析 C include 到实际产品内文件；找不到或外部头返回空串。 */
-function resolveInclude(root, fromFile, name, index, searchDirs) {
+function resolveInclude(root, fromFile, name, index, searchDirs, cache) {
   const normalized = String(name || '').replace(/\\/g, '/');
   if (!normalized || normalized.startsWith('/') || /^[A-Za-z]:/.test(normalized)) return '';
+  const cacheKey = normFile(path.dirname(fromFile)) + '\0' + normalized.toLowerCase();
+  if (cache && cache.has(cacheKey)) return cache.get(cacheKey);
   const candidates = [path.resolve(path.dirname(fromFile), normalized), path.resolve(root, normalized)];
   for (const dir of searchDirs) candidates.push(path.resolve(dir, normalized));
   for (const candidate of candidates) {
     const found = index.abs.get(normFile(candidate));
-    if (found) return found;
+    if (found) { if (cache) cache.set(cacheKey, found); return found; }
   }
   const direct = index.rel.get(normalized.toLowerCase());
-  if (direct) return direct;
+  if (direct) { if (cache) cache.set(cacheKey, direct); return direct; }
   const byName = index.base.get(path.basename(normalized).toLowerCase()) || [];
-  return byName.length === 1 ? byName[0] : '';
+  const resolved = byName.length === 1 ? byName[0] : '';
+  if (cache) cache.set(cacheKey, resolved);
+  return resolved;
 }
 
 /** 从编译数据库提取统一头文件搜索目录。 */
 function compileSearchDirs(root) {
+  const file = path.join(root, 'compile_commands.json');
+  let stamp = '';
+  try {
+    const st = fs.statSync(file);
+    stamp = [st.size, st.mtimeMs, st.ctimeMs].join(':');
+  } catch (_) { return []; }
+  if (compiledDirsCache.file === file && compiledDirsCache.stamp === stamp) return compiledDirsCache.dirs.slice();
   const dirs = new Set();
   try {
-    const list = JSON.parse(fs.readFileSync(path.join(root, 'compile_commands.json'), 'utf8'));
+    const list = JSON.parse(fs.readFileSync(file, 'utf8'));
     for (const entry of Array.isArray(list) ? list : []) {
       const args = Array.isArray(entry.arguments) ? entry.arguments
         : String(entry.command || '').match(/"[^"]*"|\S+/g) || [];
       for (const dir of includeDirs(args.map((item) => String(item).replace(/^"|"$/g, '')))) dirs.add(path.resolve(dir));
     }
   } catch (_) { /* 没有编译数据库时使用相对路径和唯一文件名匹配 */ }
-  return Array.from(dirs);
+  const value = Array.from(dirs);
+  compiledDirsCache = { file: file, stamp: stamp, dirs: value };
+  return value.slice();
 }
 
 /** 扫描当前产品和子模块源码的跨组件 include，返回依赖边和分层违规。 */
@@ -100,30 +131,33 @@ function buildComponentBoundary(root, options) {
   const resolved = path.resolve(String(root || ''));
   const opts = options || {};
   const model = gitWorkspace.componentModel(resolved);
-  const files = gitWorkspace.listWorkspaceFiles(resolved).filter(includeScanPath);
+  const snapshot = gitWorkspace.submoduleSnapshot(resolved);
+  const submodulePaths = snapshot.submodules.filter((item) => item.initialized).map((item) => item.path);
+  const files = gitWorkspace.listWorkspaceFiles(resolved, snapshot).filter(includeScanPath);
   const index = buildFileIndex(resolved, files);
   const searchDirs = compileSearchDirs(resolved);
   const owners = new Map();
   for (const rel of files) {
     const file = path.resolve(resolved, rel);
-    owners.set(normFile(file), componentOf(resolved, file, model.components));
+    owners.set(normFile(file), componentFromRel(rel, model.components, submodulePaths));
   }
+  const resolveCache = new Map();
   const violations = [];
   const edges = new Map();
   let resolvedCount = 0;
   let unresolvedCount = 0;
   for (const rel of files) {
     const file = path.resolve(resolved, rel);
-    let text = '';
-    try { text = bufferToText(fs.readFileSync(file)); } catch (_) { continue; }
+    const source = cachedSource(file);
+    if (!source) continue;
     const from = owners.get(normFile(file));
-    for (const directive of scanIncludeDirectives(text)) {
+    for (const directive of source.includes) {
       if (directive.macro) continue;
-      const target = resolveInclude(resolved, file, directive.name, index, searchDirs);
+      const target = resolveInclude(resolved, file, directive.name, index, searchDirs, resolveCache);
       if (!target) { unresolvedCount += 1; continue; }
       const to = owners.get(normFile(target));
-      const fromRel = gitWorkspace.fileRepository(resolved, file).productRel;
-      const toRel = gitWorkspace.fileRepository(resolved, target).productRel;
+      const fromRel = rel;
+      const toRel = to && to.productRel || index.relativeByAbs.get(normFile(target)) || '';
       resolvedCount += 1;
       if (from && to && from.name !== to.name) {
         const edgeKey = from.name + '\0' + to.name;

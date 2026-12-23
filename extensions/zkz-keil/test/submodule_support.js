@@ -69,6 +69,8 @@ module.exports = async function runSubmoduleSupport() {
     const report = state.dependencyReport(product, {
       input: dirty, previousInput: first, layout: layout, flavor: 'h750', target: 'H750_N', nativeOn: false
     });
+    assert.strictEqual(report.configuration.flavor, 'h750');
+    assert.strictEqual(report.configuration.target, 'H750_N');
     assert.deepStrictEqual(report.changedComponents, ['process_screw']);
     assert.strictEqual(report.products[0].name, 'screw-product');
     assert.strictEqual(report.products[0].current, true);

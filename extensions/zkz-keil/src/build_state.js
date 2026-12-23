@@ -148,10 +148,10 @@ function dependencyReport(root, options) {
     tool: { name: 'zkz-keil', version: extensionVersion() },
     product: { root: resolved, branch: currentBranch, head: gitHead(resolved) },
     configuration: {
-      flavor: (state && state.flavor) || opts.flavor || '',
-      target: (state && state.target) || opts.target || '',
-      project: (state && state.projectFile) || (opts.layout && opts.layout.projectFile) || '',
-      nativeOn: !!(state ? state.nativeOn : opts.nativeOn)
+      flavor: opts.flavor || (state && state.flavor) || '',
+      target: opts.target || (state && state.target) || '',
+      project: (opts.layout && opts.layout.projectFile) || (state && state.projectFile) || '',
+      nativeOn: opts.nativeOn !== undefined ? !!opts.nativeOn : !!(state && state.nativeOn)
     },
     inputDigest: input && input.digest || '',
     fileCount: input && input.fileCount || 0,

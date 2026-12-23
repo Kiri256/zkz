@@ -2,7 +2,7 @@
   "name": "zkz-native",
   "displayName": "zkz Native",
   "description": "让真源工作区保持 UTF-8，仓库对象保留原编码，并管理本地配置与 Keil 编烧树。",
-  "version": "0.2.13",
+  "version": "0.2.14",
   "publisher": "zkz",
   "engines": {
     "vscode": "^1.80.0"

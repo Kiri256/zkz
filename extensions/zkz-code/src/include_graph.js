@@ -286,6 +286,7 @@ function affectedTranslationUnits(entries, targetFile, opts) {
 
 module.exports = {
   scanIncludeDirectives,
+  cachedSource,
   includeDirs,
   affectedTranslationUnits,
   normFile

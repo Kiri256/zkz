@@ -2,7 +2,7 @@
   "name": "zkz-keil",
   "displayName": "zkz Keil",
   "description": "执行 Keil 编译与烧录，准备 Cortex-Debug，并提供构建和调试 MCP 工具。",
-  "version": "0.2.26",
+  "version": "0.2.28",
   "publisher": "zkz",
   "icon": "media/zkz-keil.png",
   "engines": {

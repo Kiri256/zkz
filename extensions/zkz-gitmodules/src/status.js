@@ -77,10 +77,12 @@ async function buildStatus(repoRoot) {
   const gitlinkStart = startTimer();
   const snapshot = gitWorkspace.submoduleSnapshot(productRoot);
   const sharedByPath = new Map(snapshot.submodules.map((item) => [item.path, item]));
-  const links = gitWorkspace.gitlinkFacts(productRoot, loaded.components.map((item) => item.path));
-  for (const component of loaded.components) {
-    const facts = links.get(component.path) || {};
-    sharedByPath.set(component.path, Object.assign({ initialized: false }, facts, sharedByPath.get(component.path) || {}));
+  const missingFacts = loaded.components.filter((item) => !sharedByPath.has(item.path));
+  if (missingFacts.length) {
+    const links = gitWorkspace.gitlinkFacts(productRoot, missingFacts.map((item) => item.path));
+    for (const component of missingFacts) {
+      sharedByPath.set(component.path, Object.assign({ initialized: false }, links.get(component.path) || {}));
+    }
   }
   const snapshotMs = elapsedMs(gitlinkStart);
   let componentsMs = 0;

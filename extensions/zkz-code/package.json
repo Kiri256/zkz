@@ -2,7 +2,7 @@
   "name": "zkz-code",
   "displayName": "zkz Code",
   "description": "提供宏表、条件编译折叠、编译数据库、C/C++ 校验和工程配置分析。",
-  "version": "0.2.17",
+  "version": "0.2.18",
   "publisher": "zkz",
   "icon": "media/zkz-code.png",
   "engines": {

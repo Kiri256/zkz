@@ -152,41 +152,24 @@ function gitlinkFacts(root, paths) {
   return out;
 }
 
-/** 解析子模块状态行，保留状态标记、实际提交、路径和分支提示。 */
-function parseSubmoduleStatus(text) {
-  const list = [];
-  for (const rawLine of String(text || '').split(/\r?\n/)) {
-    if (!rawLine) continue;
-    const m = /^([ +\-U])([0-9a-f]{40}) (.+)$/.exec(rawLine);
-    if (!m) continue;
-    let rest = m[3];
-    let branch = '';
-    const suffix = /^(.*) \(([^()]*)\)$/.exec(rest);
-    if (suffix) {
-      rest = suffix[1];
-      if (/^heads\//.test(suffix[2])) branch = suffix[2].slice(6);
-    }
-    list.push({ marker: m[1], sha: m[2], path: rest.replace(/\\/g, '/'), branch: branch });
+/** 用一次 porcelain v2 状态读取子模块分支、HEAD 和脏状态。 */
+function repositoryState(root) {
+  const raw = gitText(root, ['status', '--porcelain=v2', '--branch', '-z', '--untracked-files=normal', '--no-renames'], true);
+  const records = raw.split('\0');
+  let head = '';
+  let branch = '';
+  let dirty = false;
+  for (const record of records) {
+    if (!record) continue;
+    if (record.startsWith('# branch.oid ')) {
+      const value = record.slice('# branch.oid '.length).trim().toLowerCase();
+      if (/^[0-9a-f]{40,64}$/.test(value)) head = value;
+    } else if (record.startsWith('# branch.head ')) {
+      const value = record.slice('# branch.head '.length).trim();
+      if (value && value !== '(detached)' && value !== '(unknown)') branch = value;
+    } else if (/^[12?u] /.test(record)) dirty = true;
   }
-  return list;
-}
-
-/** 读取工作区状态中的路径集合；用于判断产品仓把子模块记为改动。 */
-function statusPaths(root) {
-  const set = new Set();
-  const raw = gitText(root, ['status', '--porcelain=v1', '-z', '--ignore-submodules=none', '--untracked-files=normal', '--no-renames'], true);
-  for (const rec of raw.split('\0')) {
-    if (rec.length < 4) continue;
-    set.add(rec.slice(3).replace(/\\/g, '/'));
-  }
-  return set;
-}
-
-/** 判断子模块仓库自身是否有未提交或未跟踪内容。 */
-function repositoryDirty(root) {
-  try {
-    return gitText(root, ['status', '--porcelain=v1', '-z', '--untracked-files=normal', '--no-renames'], true).length > 0;
-  } catch (_) { return false; }
+  return { head: head, branch: branch, dirty: dirty };
 }
 
 /** 返回产品仓及各已初始化子模块的稳定快照；没有 .gitmodules 时返回空列表。 */
@@ -196,32 +179,26 @@ function submoduleSnapshot(root) {
   if (!mapped.length) return { present: false, available: true, count: 0, submodules: [], error: '' };
   const pins = gitlinkMap(productRoot);
   const committedPins = committedGitlinkMap(productRoot);
-  const parentChanged = statusPaths(productRoot);
-  const statusText = gitText(productRoot, ['submodule', 'status', '--recursive'], true);
-  const statusMap = new Map(parseSubmoduleStatus(statusText).map((item) => [item.path, item]));
   const known = new Map(mapped.map((item) => [item.path, item]));
-  const paths = Array.from(new Set(Array.from(known.keys()).concat(Array.from(statusMap.keys())))).sort();
+  const paths = Array.from(known.keys()).sort();
   const submodules = [];
   for (let i = 0; i < paths.length; i++) {
     const rel = paths[i].replace(/\\/g, '/');
     const declaration = known.get(rel) || { name: rel, path: rel, branch: '' };
     const absolutePath = path.resolve(productRoot, rel);
-    const status = statusMap.get(rel) || null;
     const stagedGitlink = pins.get(rel) || '';
     const committedGitlink = committedPins.get(rel) || '';
     const gitlink = stagedGitlink || committedGitlink;
     const initialized = fs.existsSync(path.join(absolutePath, '.git'));
-    const marker = status ? status.marker : (initialized ? '+' : '-');
-    const head = marker === '-' ? '' : (status ? status.sha : '');
-    const parentDirty = parentChanged.has(rel) || parentChanged.has(rel + '/');
-    const dirty = initialized && parentDirty ? repositoryDirty(absolutePath) : false;
+    const repository = initialized ? repositoryState(absolutePath) : { head: '', branch: '', dirty: false };
+    const head = repository.head;
+    const dirty = repository.dirty;
     const headDiffers = !!(gitlink && head && gitlink !== head);
     let state = 'clean';
-    if (!initialized || marker === '-') state = 'uninitialized';
-    else if (marker === 'U') state = 'conflict';
+    if (!initialized) state = 'uninitialized';
     else if (headDiffers) state = 'mismatch';
-    else if (dirty || parentDirty) state = 'dirty';
-    else if (marker === '+') state = 'mismatch';
+    else if (dirty) state = 'dirty';
+    else if (!head) state = 'uninitialized';
     submodules.push({
       name: declaration.name || rel,
       path: rel,
@@ -231,21 +208,21 @@ function submoduleSnapshot(root) {
       committedGitlink: committedGitlink,
       stagedGitlink: stagedGitlink,
       head: head,
-      branch: status && status.branch || '',
+      branch: repository.branch,
       initialized: initialized,
       dirty: dirty,
       changed: dirty || headDiffers,
       matchesPin: !!(gitlink && head && gitlink === head),
-      marker: marker,
+      marker: state === 'uninitialized' ? '-' : (state === 'mismatch' ? '+' : ' '),
       state: state
     });
   }
   return {
     present: true,
-    available: statusText.length > 0 || pins.size > 0,
+    available: pins.size > 0 || committedPins.size > 0,
     count: submodules.length,
     submodules: submodules,
-    error: statusText ? '' : '无法读取 git submodule status'
+    error: pins.size > 0 || committedPins.size > 0 ? '' : '无法读取产品仓 Gitlink'
   };
 }
 
@@ -282,10 +259,10 @@ function listRepositoryFiles(root) {
 }
 
 /** 列出产品仓和已初始化子模块中的全部文件，返回产品仓相对路径。 */
-function listWorkspaceFiles(root) {
+function listWorkspaceFiles(root, knownSnapshot) {
   const product = path.resolve(String(root || ''));
   const files = listRepositoryFiles(product);
-  const snapshot = submoduleSnapshot(product);
+  const snapshot = knownSnapshot || submoduleSnapshot(product);
   for (const sub of snapshot.submodules) {
     if (!sub.initialized) continue;
     const list = listRepositoryFiles(sub.absolutePath);
