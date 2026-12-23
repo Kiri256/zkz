@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""Shared helpers for zkz tooling across multiple project copies."""
+"""Shared helpers for yt tooling across multiple project copies."""
 
 from __future__ import annotations
 
@@ -9,8 +9,8 @@ import subprocess
 import sys
 from pathlib import Path
 
-# This toolkit root (…/zkz)
-ZKZ_ROOT = Path(__file__).resolve().parent
+# This toolkit root (…/yt)
+YT_ROOT = Path(__file__).resolve().parent
 
 # Source of shared Cursor rules/skills
 MALL_ROOT = Path(r"E:\work\mall")
@@ -54,10 +54,10 @@ def resolve_project_root(script_file: str | Path, parents: int) -> Path:
     """Resolve project root for multiple repo copies.
 
     Prefer the classic relative layout:
-      <project>/zkz/scripts/xxx.py           -> parents=2
-      <project>/zkz/scripts/fileTran/xxx.py  -> parents=4
+      <project>/yt/scripts/xxx.py           -> parents=2
+      <project>/yt/scripts/fileTran/xxx.py  -> parents=4
 
-    When zkz is shared (e.g. Desktop/zkz), relative parents may not point to a
+    When yt is shared (e.g. Desktop/yt), relative parents may not point to a
     project; then use argv[1] / B01_PROJECT_ROOT / git toplevel / cwd walk.
     """
     script_path = Path(script_file).resolve()

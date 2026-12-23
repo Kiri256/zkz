@@ -14,7 +14,7 @@ const WAIT_BUFFER = new Int32Array(new SharedArrayBuffer(4));
 
 /** 返回工程调用统计文件路径。扩展宿主和测试线程调用。 */
 function metricsFile(root) {
-  return path.join(path.resolve(String(root || '')), '.zkz', 'run', METRICS_FILE);
+  return path.join(path.resolve(String(root || '')), '.yt', 'run', METRICS_FILE);
 }
 
 /** 把数值限制为非负有限数，返回规范化结果。 */

@@ -1,0 +1,51 @@
+{
+  "name": "yt-native",
+  "displayName": "yt Native",
+  "description": "让真源工作区保持 UTF-8，仓库对象保留原编码，并管理本地配置与 Keil 编烧树。",
+  "version": "0.2.17",
+  "publisher": "yt",
+  "engines": {
+    "vscode": "^1.80.0"
+  },
+  "categories": [
+    "Other"
+  ],
+  "activationEvents": [
+    "onStartupFinished"
+  ],
+  "main": "./src/extension.js",
+  "contributes": {
+    "commands": [
+      {
+        "command": "yt-native.enable",
+        "title": "yt Native: Enable filter"
+      },
+      {
+        "command": "yt-native.disable",
+        "title": "yt Native: Disable filter"
+      },
+      {
+        "command": "yt-native.refreshTable",
+        "title": "yt Native: Refresh encoding table"
+      },
+      {
+        "command": "yt-native.syncKeilTree",
+        "title": "yt Native: Sync Keil tree"
+      },
+      {
+        "command": "yt-native.toggleLocalConfig",
+        "title": "yt Native: Toggle local config"
+      },
+      {
+        "command": "yt-native.recoverLocal",
+        "title": "yt Native: Recover local config snapshots"
+      }
+    ]
+  },
+  "scripts": {
+    "test": "node test/run.js"
+  },
+  "dependencies": {
+    "iconv-lite": "^0.6.3"
+  }
+}

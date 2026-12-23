@@ -6,7 +6,7 @@ const crypto = require('crypto');
 const { AsyncLocalStorage } = require('async_hooks');
 
 const LOCK_DIR_NAME = 'project-operation.lock';
-const STORE_KEY = Symbol.for('zkz.projectOperationStore');
+const STORE_KEY = Symbol.for('yt.projectOperationStore');
 
 /** 返回跨异步调用保留的嵌套操作上下文。 */
 function operationStore() {
@@ -22,7 +22,7 @@ function rootKey(root) {
 
 /** 操作锁目录。 */
 function lockDir(root) {
-  return path.join(path.resolve(root), '.zkz', 'run', LOCK_DIR_NAME);
+  return path.join(path.resolve(root), '.yt', 'run', LOCK_DIR_NAME);
 }
 
 /** 判断进程号是否仍存活。 */
@@ -65,7 +65,7 @@ function wait(ms) {
 
 /**
  * 获取工程独占操作权。同一异步调用内的嵌套获取直接复用，其他调用按先来后到轮询等待。
- * 返回带 release 的租约；超时会抛 ZKZ_OPERATION_BUSY。
+ * 返回带 release 的租约；超时会抛 YT_OPERATION_BUSY。
  */
 async function acquireProjectOperation(root, opts) {
   if (!root) throw new Error('缺少工程根目录');
@@ -122,7 +122,7 @@ async function acquireProjectOperation(root, opts) {
       if (timeoutMs && Date.now() - started >= timeoutMs) {
         const busy = current.busy ? current.owner : null;
         const err = new Error('工程正被其他操作占用' + (busy ? ': ' + busy.purpose : ''));
-        err.code = 'ZKZ_OPERATION_BUSY';
+        err.code = 'YT_OPERATION_BUSY';
         err.owner = busy;
         throw err;
       }

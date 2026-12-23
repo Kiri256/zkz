@@ -6,18 +6,18 @@ alwaysApply: false
 
 # 扩展
 
-现有扩展各自独立：`zkz-native`（编码与编烧树）、`zkz-code`（宏表、折叠、clangd）、`zkz-keil`（UV4、J-Link、Cortex-Debug）、`zkz-gitmodules`（子模块流程与产品组合策略）。扩展之间只走公开命令。工程根、Keil 布局、工程根解析、设置、Git 子模块事实模型和代理 MCP 协议在 `extensions/shared/`；四个扩展统一消费 `shared/git_workspace.js`，子模块策略留在 `zkz-gitmodules`。四个扩展各自注册自己的 MCP：`zkz-native`、`zkz-keil`、`zkz-code`、`zkz-gitmodules`。Cursor 写在该工程的 `.cursor/mcp.json`，VS Code 写在 `.vscode/mcp.json`，每个工作区一份；同一地址同时写项目 `.codex/config.toml` 的 `# >>> zkz mcp <名>` 托管块。端口变化替换托管块，其他配置和同名手写表不覆盖，停用去块。每个窗口按工作区听自己的端口，端口被占就顺延。四个扩展源码用同目录的 `load_shared.js`：`loadShared('模块名')`。这个函数从本文件所在目录向上找 `shared/<名>.js`。源码树命中 `extensions/shared/`，装进扩展后命中 `src/shared/`。四份 `src/load_shared.js` 内容相同。
+现有扩展各自独立：`yt-native`（编码与编烧树）、`yt-code`（宏表、折叠、clangd）、`yt-keil`（UV4、J-Link、Cortex-Debug）、`yt-gitmodules`（子模块流程与产品组合策略）。扩展之间只走公开命令。工程根、Keil 布局、工程根解析、设置、Git 子模块事实模型和代理 MCP 协议在 `extensions/shared/`；四个扩展统一消费 `shared/git_workspace.js`，子模块策略留在 `yt-gitmodules`。四个扩展各自注册自己的 MCP：`yt-native`、`yt-keil`、`yt-code`、`yt-gitmodules`。Cursor 写在该工程的 `.cursor/mcp.json`，VS Code 写在 `.vscode/mcp.json`，每个工作区一份；同一地址同时写项目 `.codex/config.toml` 的 `# >>> yt mcp <名>` 托管块。端口变化替换托管块，其他配置和同名手写表不覆盖，停用去块。每个窗口按工作区听自己的端口，端口被占就顺延。四个扩展源码用同目录的 `load_shared.js`：`loadShared('模块名')`。这个函数从本文件所在目录向上找 `shared/<名>.js`。源码树命中 `extensions/shared/`，装进扩展后命中 `src/shared/`。四份 `src/load_shared.js` 内容相同。
 
-打包不再改写 require。`src/` 里直接 `require('../../shared/...')` 或 `require('./shared/...')` 时打包失败。`extensions/package_*.py` 按白名单拷 `src/`，并按 `loadShared('名')` 把共享文件拷进 vsix 的 `src/shared/`。共享文件里 `require('./别的')` 的依赖一并拷走。新增或改名 JS、JSON 时，同步改对应打包脚本。测试只在仓库里跑，仍可 `require('../../shared/<名>')`。
+打包不再改写 require。`src/` 里直接 `require('../../shared/...')` 或 `require('./shared/...')` 时打包失败。`extensions/package_*.py` 自动收集 `src/` 文件，并按 `loadShared('名')` 把共享文件拷进 vsix 的 `src/shared/`；共享文件里 `require('./别的')` 的依赖一并拷走。不要向 `src/` 放临时或测试文件。测试只在仓库里跑，仍可 `require('../../shared/<名>')`。
 
 ## 缓存
 
 内存是工作副本，文件只做持久化。命中不改持久化文件。算出新结果先改内存，再写文件。
 
-- 设置按文件状态做内存缓存，读出的是副本。只读写 `.zkz/settings.jsonc`，`//` 用来切换顶层 `flavor`。状态栏「切换机型」只对调这两行。改一项只动该项，注释和已有键留在原文里，不读、不搬迁 `settings.json`。解析失败不改写。
-- `zkz-native` 编码按 blob 留在进程内，文件是 `.zkz/run/encoding-blob.json`。同一份内容判定过就直接用。换提交时，当前编码表文件写一次，给下一个过滤进程读。同分支新提交只改表里的提交号。换分支按目标提交的 blob 重算编码，不沿用另一支上改过的文件的旧编码；索引锁还在时先等检出写完。编烧树正文留在 `.zkz/keil-native`。换提交不另存编烧树，切回来按差异重写。源文件和工作区一致时戳用 blob，改过的工作区仍用文件时间。同一提交上索引里的 blob 没变时，没被点名的已跟踪源文件不再逐个 stat；工作区改动只重写点名的路径。工作区没有改动、也没有要收录的未跟踪文件，并且戳都是 blob 时，不再 stat 已跟踪源文件；编烧副本仍逐个看时间戳。索引只刷新了时间也算 blob 没变。编码表在提交号和索引 blob 集合都没变时直接用已有表。本地配置名单目录列不全时不当成空目录去删，副本留在 `.zkz/local`。已暂存且 blob 变了仍整批取戳。
-- `zkz-code` 的宏表、折叠留在内存。`compile_commands` 先用内存，没有再读 `.zkz/run/compile-commands-cache.json`，都没有才解析工程并写回两处。
-- `zkz-keil` 不缓存编译、烧录和硬件状态。
+- 设置按文件状态做内存缓存，读出的是副本。只读写 `.yt/settings.jsonc`，`//` 用来切换顶层 `flavor`。状态栏「切换机型」只对调这两行。改一项只动该项，注释和已有键留在原文里，不读、不搬迁 `settings.json`。解析失败不改写。
+- `yt-native` 编码按 blob 留在进程内，文件是 `.yt/run/encoding-blob.json`。同一份内容判定过就直接用。换提交时，当前编码表文件写一次，给下一个过滤进程读。同分支新提交只改表里的提交号。换分支按目标提交的 blob 重算编码，不沿用另一支上改过的文件的旧编码；索引锁还在时先等检出写完。编烧树正文留在 `.yt/keil-native`。换提交不另存编烧树，切回来按差异重写。源文件和工作区一致时戳用 blob，改过的工作区仍用文件时间。同一提交上索引里的 blob 没变时，没被点名的已跟踪源文件不再逐个 stat；工作区改动只重写点名的路径。工作区没有改动、也没有要收录的未跟踪文件，并且戳都是 blob 时，不再 stat 已跟踪源文件；编烧副本仍逐个看时间戳。索引只刷新了时间也算 blob 没变。编码表在提交号和索引 blob 集合都没变时直接用已有表。本地配置名单目录列不全时不当成空目录去删，副本留在 `.yt/local`。已暂存且 blob 变了仍整批取戳。
+- `yt-code` 的宏表、折叠留在内存。`compile_commands` 先用内存，没有再读 `.yt/run/compile-commands-cache.json`，都没有才解析工程并写回两处。
+- `yt-keil` 不缓存编译、烧录和硬件状态。
 
 ## 注释和测试
 

@@ -1,12 +1,12 @@
 # 工作区模型
 
-## 只开真源（zkz-native）
+## 只开真源（yt-native）
 
-`zkz-native` 用 git clean/smudge 让真源**工作区恒 UTF-8**，仓库 blob 仍按文件保留 GBK/ASCII/UTF-8。
+`yt-native` 用 git clean/smudge 让真源**工作区恒 UTF-8**，仓库 blob 仍按文件保留 GBK/ASCII/UTF-8。
 
-1. 打开真源，命令面板 **zkz Native: Enable filter**（工作区须干净）。
+1. 打开真源，命令面板 **yt Native: Enable filter**（工作区须干净）。
 2. 用 UTF-8 改 `.c/.h`，自带 Git 暂存/提交即可；clean 会编回原编码。
-3. `zkz-keil` 先同步 `.zkz/keil-native/` 再编 Keil；调试 map 把编烧树 substitute 回真源。
+3. `yt-keil` 先同步 `.yt/keil-native/` 再编 Keil；调试 map 把编烧树 substitute 回真源。
 4. 重命名/切分支后若编码表过期，跑 **Refresh encoding table**。
 
 本地 filter 配置在 `.git/info` / `.git/config`，不进仓库。
@@ -24,7 +24,7 @@
 
 ## 编译与扩展边界
 
-- `zkz-code` 打开 `.c/.cpp` 时只应用已有宏表，不会每次重新解析。
-- `zkz-keil` 在真源+native 下编编烧树，并写 `substitute-path`。
-- 「调试」启动前把真源 axf 拷到 `.zkz/output.axf`，并写 `substitute-path`。
-- 打包脚本按白名单拷各包 `src/`；新增源码文件后必须同步更新对应 `package_zkz_*.py`。
+- `yt-code` 打开 `.c/.cpp` 时只应用已有宏表，不会每次重新解析。
+- `yt-keil` 在真源+native 下编编烧树，并写 `substitute-path`。
+- 「调试」启动前把真源 axf 拷到 `.yt/output.axf`，并写 `substitute-path`。
+- 打包脚本自动收集各包 `src/`，并按 `loadShared` 依赖复制共享模块；新增源码文件无需同步维护脚本清单。

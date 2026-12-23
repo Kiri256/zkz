@@ -15,7 +15,7 @@ import _package_extension as pack
 
 class PackageVersionTests(unittest.TestCase):
     def check_pack(self, exit_code, produce_vsix):
-        with tempfile.TemporaryDirectory(prefix="zkz-package-test-") as directory:
+        with tempfile.TemporaryDirectory(prefix="yt-package-test-") as directory:
             root = Path(directory)
             source = root / "test-extension"
             source.mkdir()
@@ -53,7 +53,7 @@ class PackageVersionTests(unittest.TestCase):
         root = Path(__file__).resolve().parent
         texts = [
             (root / name / "src" / "load_shared.js").read_bytes().replace(b"\r\n", b"\n")
-            for name in ("zkz-native", "zkz-code", "zkz-keil", "zkz-gitmodules")
+            for name in ("yt-native", "yt-code", "yt-keil", "yt-gitmodules")
         ]
         for text in texts[1:]:
             self.assertEqual(texts[0], text)
@@ -80,13 +80,13 @@ class PackageVersionTests(unittest.TestCase):
         self.assertEqual([item[1] for item in events[:2]], ["start", "end"])
 
     def test_stage_keeps_source_and_copies_shared_closure(self):
-        with tempfile.TemporaryDirectory(prefix="zkz-package-shared-") as directory:
+        with tempfile.TemporaryDirectory(prefix="yt-package-shared-") as directory:
             root = Path(directory)
-            source = root / "zkz-demo"
+            source = root / "yt-demo"
             (source / "src").mkdir(parents=True)
             (root / "shared").mkdir()
             (source / "package.json").write_text(
-                json.dumps({"name": "zkz-demo", "version": "0.0.1"}),
+                json.dumps({"name": "yt-demo", "version": "0.0.1"}),
                 encoding="utf-8",
             )
             (source / "README.md").write_text("demo\n", encoding="utf-8")
@@ -105,23 +105,23 @@ class PackageVersionTests(unittest.TestCase):
                 return SimpleNamespace(returncode=0)
 
             with patch.object(pack, "ROOT", str(root)), patch.object(pack.subprocess, "run", side_effect=invoke):
-                result = pack.main("zkz-demo", ("main.js", "load_shared.js"))
+                result = pack.main("yt-demo", ("main.js", "load_shared.js"))
             self.assertEqual(result, 0)
 
     def test_direct_shared_require_fails_before_pack(self):
-        with tempfile.TemporaryDirectory(prefix="zkz-package-forbid-") as directory:
+        with tempfile.TemporaryDirectory(prefix="yt-package-forbid-") as directory:
             root = Path(directory)
-            source = root / "zkz-demo"
+            source = root / "yt-demo"
             (source / "src").mkdir(parents=True)
             (source / "package.json").write_text(
-                json.dumps({"name": "zkz-demo", "version": "0.0.1"}),
+                json.dumps({"name": "yt-demo", "version": "0.0.1"}),
                 encoding="utf-8",
             )
             (source / "README.md").write_text("demo\n", encoding="utf-8")
             (source / "src" / "main.js").write_text("require('../../shared/alpha');\n", encoding="utf-8", newline="\n")
             with patch.object(pack, "ROOT", str(root)), patch.object(pack.subprocess, "run") as run:
                 with self.assertRaises(SystemExit):
-                    pack.main("zkz-demo", ("main.js",))
+                    pack.main("yt-demo", ("main.js",))
             run.assert_not_called()
 
 

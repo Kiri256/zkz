@@ -1,0 +1,93 @@
+{
+  "name": "yt-keil",
+  "displayName": "yt Keil",
+  "description": "执行 Keil 编译与烧录，准备 Cortex-Debug，并提供构建和调试 MCP 工具。",
+  "version": "0.2.31",
+  "publisher": "yt",
+  "icon": "media/yt-keil.png",
+  "engines": {
+    "vscode": "^1.80.0"
+  },
+  "categories": [
+    "Other"
+  ],
+  "activationEvents": [
+    "onStartupFinished",
+    "onTaskType:yt-keil"
+  ],
+  "main": "./src/extension.js",
+  "contributes": {
+    "commands": [
+      {
+        "command": "yt-keil.keilBuild",
+        "title": "yt: 编译",
+        "icon": "$(tools)",
+        "enablement": "ytKeil.paired"
+      },
+      {
+        "command": "yt-keil.keilRebuild",
+        "title": "yt: 重新编译",
+        "icon": "$(sync)",
+        "enablement": "ytKeil.paired"
+      },
+      {
+        "command": "yt-keil.keilFlash",
+        "title": "yt: 烧录",
+        "icon": "$(zap)",
+        "enablement": "ytKeil.paired"
+      },
+      {
+        "command": "yt-keil.prepareCortexDebug",
+        "title": "yt: 准备调试",
+        "icon": "$(debug-alt)",
+        "enablement": "ytKeil.paired"
+      },
+      {
+        "command": "yt-keil.configureLaunch",
+        "title": "yt: 配置调试",
+        "icon": "$(debug-configure)",
+        "enablement": "ytKeil.paired"
+      },
+      {
+        "command": "yt-keil.switchFlavor",
+        "title": "yt: 切换机型",
+        "enablement": "ytKeil.paired"
+      }
+    ],
+    "problemMatchers": [
+      {
+        "name": "yt-keil",
+        "owner": "yt-keil",
+        "source": "keil",
+        "fileLocation": "autoDetect",
+        "pattern": {
+          "regexp": "^(.+)\\((\\d+)\\):\\s*(error|warning|Error|Warning)\\s*:\\s*(.+)$",
+          "file": 1,
+          "line": 2,
+          "severity": 3,
+          "message": 4
+        }
+      }
+    ],
+    "taskDefinitions": [
+      {
+        "type": "yt-keil",
+        "required": [
+          "action"
+        ],
+        "properties": {
+          "action": {
+            "type": "string",
+            "description": "build, rebuild, flash, prepare, buildFlashPrepare"
+          }
+        }
+      }
+    ]
+  },
+  "scripts": {
+    "test": "node test/run.js"
+  },
+  "dependencies": {
+    "iconv-lite": "^0.6.3"
+  }
+}

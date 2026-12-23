@@ -4,6 +4,6 @@ __pycache__
 *.vsix
 extensions/dist/
 .vscode
-extensions/zkz-native/bin/
+extensions/yt-native/bin/
 *.hex
-.zkz
+.yt

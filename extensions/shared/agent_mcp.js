@@ -51,7 +51,7 @@ async function handleMcp(msg, tools, invoke, serverName, observe) {
       body: rpcResult(msg.id, {
         protocolVersion: ver,
         capabilities: { tools: { listChanged: false } },
-        serverInfo: { name: serverName || 'zkz', version: '0.0.41' }
+        serverInfo: { name: serverName || 'yt', version: '0.0.41' }
       })
     };
   }
@@ -71,7 +71,7 @@ async function handleMcp(msg, tools, invoke, serverName, observe) {
     const started = startTimer();
     try {
       const returned = await invoke(name, (msg.params && msg.params.arguments) || {});
-      const wrapped = !!(returned && returned.zkzMcpResult === true);
+      const wrapped = !!(returned && returned.ytMcpResult === true);
       const text = wrapped ? returned.text : returned;
       if (typeof observe === 'function') {
         try {
@@ -144,10 +144,10 @@ function sendJson(res, status, body, sessionId) {
 }
 
 const MCP_PORT = {
-  'zkz-native': 47100,
-  'zkz-keil': 47642,
-  'zkz-code': 48100,
-  'zkz-gitmodules': 49100
+  'yt-native': 47100,
+  'yt-keil': 47642,
+  'yt-code': 48100,
+  'yt-gitmodules': 49100
 };
 const MCP_SPAN = 32;
 
@@ -301,7 +301,7 @@ function readMcpConfig(file, key) {
   if (errors.length) throw new Error('mcp.json 无法解析');
   if (!obj || typeof obj !== 'object' || Array.isArray(obj)) {
     const err = new Error('mcp.json 无法解析');
-    err.code = 'ZKZ_MCP_JSON';
+    err.code = 'YT_MCP_JSON';
     throw err;
   }
   if (!obj[key] || typeof obj[key] !== 'object' || Array.isArray(obj[key])) obj[key] = {};
@@ -382,10 +382,10 @@ function readWorkspaceMcpExtra(root, name, target) {
   } catch (_) { return {}; }
 }
 
-const CODEX_MCP_BEGIN = '# >>> zkz mcp ';
-const CODEX_MCP_END = '# <<< zkz mcp ';
+const CODEX_MCP_BEGIN = '# >>> yt mcp ';
+const CODEX_MCP_END = '# <<< yt mcp ';
 
-// 删除指定服务的 zkz 托管块；标记不配对时返回 null，调用方不冒险改用户配置。扩展宿主调用。
+// 删除指定服务的 yt 托管块；标记不配对时返回 null，调用方不冒险改用户配置。扩展宿主调用。
 function stripCodexMcpBlock(text, name) {
   const begin = CODEX_MCP_BEGIN + name;
   const end = CODEX_MCP_END + name;
@@ -478,7 +478,7 @@ function startAgentBridge(vscode, context, spec) {
     const written = [];
     const codexWritten = [];
     for (let i = 0; i < roots.length; i++) {
-      const extraKey = 'zkz.mcpExtra.' + name + '.' + roots[i];
+      const extraKey = 'yt.mcpExtra.' + name + '.' + roots[i];
       const state = context && context.workspaceState;
       let extra = readWorkspaceMcpExtra(roots[i], name, target);
       if (!Object.keys(extra).length && state && typeof state.get === 'function') {
@@ -499,7 +499,7 @@ function startAgentBridge(vscode, context, spec) {
           if (state && typeof state.update === 'function') {
             const extra = readWorkspaceMcpExtra(written[i], name, target);
             if (Object.keys(extra).length) {
-              void state.update('zkz.mcpExtra.' + name + '.' + written[i], extra);
+              void state.update('yt.mcpExtra.' + name + '.' + written[i], extra);
             }
           }
           try { setWorkspaceMcp(written[i], name, '', target); } catch (_) { /* 文件已被拿走 */ }

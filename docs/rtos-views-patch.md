@@ -42,4 +42,4 @@ if (typeof this.value === "string" && (this.value === "<error>" || this.value.st
 | VS Code | `%USERPROFILE%\.vscode\extensions\mcu-debug.rtos-views-0.0.18\dist\extension.js` | 已应用 |
 | Cursor | `%USERPROFILE%\.cursor\extensions\mcu-debug.rtos-views-0.0.18-universal\dist\extension.js` | 已应用 |
 
-两份文件的 `tryInitOrUpdate()` 中，新增判断当前位于第 1448 行。这是对已安装扩展的本地补丁，不在 zkz 仓库的扩展源码中；扩展升级或重装后可能被覆盖，届时需要按新版文件重新确认。
+两份文件的 `tryInitOrUpdate()` 中，新增判断当前位于第 1448 行。这是对已安装扩展的本地补丁，不在 yt 仓库的扩展源码中；扩展升级或重装后可能被覆盖，届时需要按新版文件重新确认。

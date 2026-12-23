@@ -7,10 +7,10 @@ const { execFileSync } = require('child_process');
 const GIT_TIMEOUT_MS = 5000;
 const GIT_MAX_BUFFER = 64 * 1024 * 1024;
 
-/** 返回可用 Git 可执行文件；native 替身通过 ZKZ_REAL_GIT 指定真实 Git。 */
+/** 返回可用 Git 可执行文件；native 替身通过 YT_REAL_GIT 指定真实 Git。 */
 function gitBin() {
-  return (process.env.ZKZ_REAL_GIT && fs.existsSync(process.env.ZKZ_REAL_GIT))
-    ? process.env.ZKZ_REAL_GIT : 'git';
+  return (process.env.YT_REAL_GIT && fs.existsSync(process.env.YT_REAL_GIT))
+    ? process.env.YT_REAL_GIT : 'git';
 }
 
 /** 规范化比较路径，Windows 下不区分大小写和斜杠方向。 */
@@ -331,15 +331,15 @@ function validateComponentList(value) {
 
 /** 读取并校验产品清单，返回组件覆盖和产品组合。 */
 function readProductManifest(root) {
-  const file = path.join(path.resolve(root), '.zkz-gitmodules.json');
+  const file = path.join(path.resolve(root), '.yt-gitmodules.json');
   if (!fs.existsSync(file)) return { file: '', components: [], products: [] };
   let parsed;
   try { parsed = JSON.parse(fs.readFileSync(file, 'utf8')); }
-  catch (error) { throw new Error('无法解析 .zkz-gitmodules.json: ' + error.message); }
+  catch (error) { throw new Error('无法解析 .yt-gitmodules.json: ' + error.message); }
   const allowed = new Set(['components', 'products']);
   if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)
     || Object.keys(parsed).some((key) => !allowed.has(key))) {
-    throw new Error('.zkz-gitmodules.json 只能包含 components 或 products 字段');
+    throw new Error('.yt-gitmodules.json 只能包含 components 或 products 字段');
   }
   const components = parsed.components === undefined ? [] : validateComponentList(parsed.components);
   const products = [];

@@ -5,7 +5,7 @@ const fs = require('fs');
 const path = require('path');
 const baseline = process.memoryUsage();
 process.once('exit', () => {
-  const directory = process.env.ZKZ_BENCHMARK_MEMORY_DIR;
+  const directory = process.env.YT_BENCHMARK_MEMORY_DIR;
   if (!directory) return;
   const report = {
     pid: process.pid, argv: process.argv, baseline,

@@ -5,7 +5,7 @@ const path = require('path');
 
 function isKeilNativeTree(dir) {
   const norm = path.resolve(String(dir || '')).replace(/\\/g, '/').toLowerCase();
-  return norm.endsWith('/.zkz/keil-native') || norm.indexOf('/.zkz/keil-native/') >= 0;
+  return norm.endsWith('/.yt/keil-native') || norm.indexOf('/.yt/keil-native/') >= 0;
 }
 
 function existsDir(dir) {

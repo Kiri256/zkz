@@ -8,9 +8,9 @@ function normalizeFlavor(flavor) {
   return String(flavor || '').trim().toLowerCase() === 'f429' ? 'f429' : 'h750';
 }
 
-// 状态栏上的机型文字。返回 zkz-keil F429 或 zkz-keil H750。扩展宿主调用。
+// 状态栏上的机型文字。返回 yt-keil F429 或 yt-keil H750。扩展宿主调用。
 function flavorBarText(flavor) {
-  return 'zkz-keil ' + (normalizeFlavor(flavor) === 'h750' ? 'H750' : 'F429');
+  return 'yt-keil ' + (normalizeFlavor(flavor) === 'h750' ? 'H750' : 'F429');
 }
 
 // 从设置读取函数组装机型参数，返回 flavor 和 target。扩展宿主线程调用。

@@ -1,0 +1,135 @@
+{
+  "name": "yt-gitmodules",
+  "displayName": "yt Gitmodules",
+  "description": "yt 子模块流程入口：维护组件分支、固定产品 Gitlink，并把同一依赖模型提供给代码、编译和编码工具。",
+  "version": "0.2.8",
+  "publisher": "yt",
+  "engines": {
+    "vscode": "^1.80.0"
+  },
+  "categories": [
+    "SCM Providers",
+    "Other"
+  ],
+  "activationEvents": [
+    "onStartupFinished"
+  ],
+  "main": "./src/extension.js",
+  "contributes": {
+    "commands": [
+      {
+        "command": "yt-gitmodules.refresh",
+        "title": "子模块：刷新状态",
+        "icon": "$(refresh)"
+      },
+      {
+        "command": "yt-gitmodules.startDevelopment",
+        "title": "子模块：开始开发",
+        "icon": "$(git-branch)"
+      },
+      {
+        "command": "yt-gitmodules.resumeBranch",
+        "title": "子模块：恢复开发分支",
+        "icon": "$(debug-continue)"
+      },
+      {
+        "command": "yt-gitmodules.pinVersion",
+        "title": "子模块：固定版本",
+        "icon": "$(pin)"
+      },
+      {
+        "command": "yt-gitmodules.checkEnvironment",
+        "title": "子模块：检查环境",
+        "icon": "$(checklist)"
+      },
+      {
+        "command": "yt-gitmodules.openDirectory",
+        "title": "子模块：打开目录",
+        "icon": "$(folder-opened)"
+      },
+      {
+        "command": "yt-gitmodules.openChanges",
+        "title": "子模块：打开差异",
+        "icon": "$(diff)"
+      },
+      {
+        "command": "yt-gitmodules.openTerminal",
+        "title": "子模块：打开终端",
+        "icon": "$(terminal)"
+      }
+    ],
+    "configuration": {
+      "title": "yt Gitmodules",
+      "properties": {
+        "ytGitmodules.productRepository": {
+          "type": "string",
+          "default": "",
+          "scope": "window",
+          "description": "产品仓根目录。留空时从当前工作区识别。"
+        }
+      }
+    },
+    "views": {
+      "scm": [
+        {
+          "id": "ytGitmodules.status",
+          "name": "子模块"
+        }
+      ]
+    },
+    "menus": {
+      "view/title": [
+        {
+          "command": "yt-gitmodules.startDevelopment",
+          "when": "view == ytGitmodules.status",
+          "group": "navigation@1"
+        },
+        {
+          "command": "yt-gitmodules.pinVersion",
+          "when": "view == ytGitmodules.status",
+          "group": "navigation@3"
+        },
+        {
+          "command": "yt-gitmodules.resumeBranch",
+          "when": "view == ytGitmodules.status",
+          "group": "navigation@2"
+        },
+        {
+          "command": "yt-gitmodules.checkEnvironment",
+          "when": "view == ytGitmodules.status",
+          "group": "navigation@4"
+        },
+        {
+          "command": "yt-gitmodules.refresh",
+          "when": "view == ytGitmodules.status",
+          "group": "navigation@5"
+        }
+      ],
+      "view/item/context": [
+        {
+          "command": "yt-gitmodules.openDirectory",
+          "when": "view == ytGitmodules.status && viewItem == ytGitmodules.component",
+          "group": "inline"
+        },
+        {
+          "command": "yt-gitmodules.openChanges",
+          "when": "view == ytGitmodules.status && viewItem == ytGitmodules.component",
+          "group": "inline@2"
+        },
+        {
+          "command": "yt-gitmodules.openTerminal",
+          "when": "view == ytGitmodules.status && viewItem == ytGitmodules.component",
+          "group": "inline@3"
+        },
+        {
+          "command": "yt-gitmodules.resumeBranch",
+          "when": "view == ytGitmodules.status && viewItem == ytGitmodules.component",
+          "group": "inline@4"
+        }
+      ]
+    }
+  },
+  "scripts": {
+    "test": "node test/run.js"
+  }
+}

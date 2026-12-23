@@ -14,10 +14,10 @@ git diff --check
 
 `test_all.js` 会依次运行四个扩展的测试：
 
-- `zkz-gitmodules`
-- `zkz-native`
-- `zkz-code`
-- `zkz-keil`
+- `yt-gitmodules`
+- `yt-native`
+- `yt-code`
+- `yt-keil`
 
 ## 安装检查
 
@@ -26,12 +26,12 @@ git diff --check
 3. 确认四个扩展出现在扩展列表，命令和 MCP 服务名正确。
 4. 打开产品仓，确认 `.vscode/mcp.json` 或 `.cursor/mcp.json` 以及 `.codex/config.toml` 已生成四个服务。
 
-## zkz Gitmodules
+## yt Gitmodules
 
 - 在根目录 `.gitmodules` 添加 `process_<name>` 后，组件名、分支前缀和标签前缀都使用完整路径约定。
 - 组件在视图、命令行、MCP 和配置结果中始终使用完整相对路径，例如 `process_screw`。
-- `.zkz-gitmodules.json` 可覆盖默认规则或加入非约定路径；旧清单不再读取。
-- `.zkz-gitmodules.json` 的 `products` 声明各产品分支需要的组件，四个扩展和 CI 使用同一份模型。
+- `.yt-gitmodules.json` 可覆盖默认规则或加入非约定路径；旧清单不再读取。
+- `.yt-gitmodules.json` 的 `products` 声明各产品分支需要的组件，四个扩展和 CI 使用同一份模型。
 - 自动发现但当前产品版本未使用的子模块不报缺失 gitlink；产品清单中的必选组件仍严格检查。
 - 状态视图显示 gitlink、实际提交、分支、标签、上游和未提交修改。
 - 环境检查区分开发与交付模式，识别未初始化子模块、脏工作区、错误前缀和未推送提交；不访问远端。
@@ -41,7 +41,7 @@ git diff --check
 - 子模块不干净时写操作直接停止。
 - `delivery` 命令可作为 CI 入口，核对清洁状态、Gitlink、提交所属远端分支、产品必需组件并输出受影响产品矩阵；`--require-build` 同时核对 Keil 构建状态。
 
-## zkz Native
+## yt Native
 
 - 在干净真源启用过滤器后，GBK、UTF-8 和 ASCII 文件在工作区均为 UTF-8，提交后 blob 编码不变。
 - 停用过滤器后工作区恢复原编码，未提交修改保留。
@@ -50,27 +50,27 @@ git diff --check
 - 本地配置保护开启时，`native.paths` 文件不影响普通 Git 差异，且检出、拉取和 reset 后本地内容保留。
 - 编码不一致或含不可表示字符的文件在提交前被阻止或报告。
 
-## zkz Code
+## yt Code
 
-- `zkz_config_analysis action=component-boundary` 扫描产品与子模块源码，输出组件依赖边和分层违规。
+- `yt_config_analysis action=component-boundary` 扫描产品与子模块源码，输出组件依赖边和分层违规。
 - `platform` 依赖上层、工艺依赖其他工艺或产品、`product_common` 依赖具体产品时报告违规。
 
-## zkz Keil
+## yt Keil
 
-- 构建状态同时写入 `.zkz/run/keil-dependency-report.json`，记录产品提交、配置、工具版本和各组件完整版本。
-- `zkz_keil_status.dependencies` 返回当前依赖身份、变化组件和受影响产品矩阵。
+- 构建状态同时写入 `.yt/run/keil-dependency-report.json`，记录产品提交、配置、工具版本和各组件完整版本。
+- `yt_keil_status.dependencies` 返回当前依赖身份、变化组件和受影响产品矩阵。
 
-## zkz Code
+## yt Code
 
 - F429、H750 和不同 Target 均能生成正确的 `compile_commands.json`。
 - 缓存命中、缓存失效、重新生成和并发刷新后，数据库与当前配置一致。
 - `yt_version.h` 与 `.clangd` 修改后，宏、状态栏和条件编译折叠更新。
 - clangd 检查只在收到当前文本版本诊断时返回 `verified=true`。
 - ARMCC 校验使用真实编译器，不修改版本头、设置、编译数据库或固件产物。
-- `zkz_config_analysis` 的宏影响、分支矩阵、功能地图、配置沙盘和 RTOS 状态动作能返回预期差异与风险候选。
+- `yt_config_analysis` 的宏影响、分支矩阵、功能地图、配置沙盘和 RTOS 状态动作能返回预期差异与风险候选。
 - 大型报告可分页读取，后台任务可查询、取消并在结束后读取完整结果。
 
-## zkz Keil
+## yt Keil
 
 - 增量编译、全量重建、烧录、准备调试和配置调试均使用当前机型。
 - 输入快照和产物未变化时，普通构建与 MCP 构建直接复用成功结果；`force=true` 会实际运行 UV4。
@@ -81,7 +81,7 @@ git diff --check
 
 ## 通用检查
 
-- 四个扩展的每次 MCP 工具调用都会写入 `.zkz/run/mcp-metrics.json`，失败调用也计数；统计失败不影响工具返回。
+- 四个扩展的每次 MCP 工具调用都会写入 `.yt/run/mcp-metrics.json`，失败调用也计数；统计失败不影响工具返回。
 - 同一个工程上的编译、烧录、切机型和编烧树同步不会并发修改构建目录。
 - 任务、报告、缓存和性能日志不会无限增长。
 - 扩展升级后能干净处理旧 MCP 服务名和旧数据格式。

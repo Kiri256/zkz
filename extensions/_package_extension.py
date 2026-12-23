@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""Stage whitelist sources and write <name>-<version>.vsix next to this script."""
+"""Stage extension sources and write <name>-<version>.vsix next to this script."""
 import json
 import os
 import re
@@ -48,7 +48,7 @@ def _pid_alive(pid):
 
 @contextmanager
 def package_lock():
-    lock = os.path.join(tempfile.gettempdir(), "zkz-vsce-package.lock")
+    lock = os.path.join(tempfile.gettempdir(), "yt-vsce-package.lock")
     deadline = time.time() + 300
     while True:
         try:
@@ -157,6 +157,14 @@ def _package_main(name, files, prune_node_modules=None):
     src = os.path.join(ROOT, name)
     pkg_json = os.path.join(src, "package.json")
     readme = os.path.join(src, "README.md")
+    if files is None:
+        source_root = os.path.join(src, "src")
+        files = []
+        for dirpath, _dirnames, filenames in os.walk(source_root):
+            for filename in filenames:
+                rel = os.path.relpath(os.path.join(dirpath, filename), source_root)
+                files.append(rel.replace("\\", "/"))
+        files.sort()
     rels = ["package.json", "README.md"] + ["src/" + rel for rel in files]
     missing = [rel for rel in rels if not os.path.isfile(os.path.join(src, *rel.split("/")))]
     if missing:
@@ -170,7 +178,7 @@ def _package_main(name, files, prune_node_modules=None):
     os.makedirs(out_dir, exist_ok=True)
     out_vsix = os.path.join(out_dir, "%s-%s.vsix" % (name, version))
 
-    stage = tempfile.mkdtemp(prefix="zkz-vsix-")
+    stage = tempfile.mkdtemp(prefix="yt-vsix-")
     try:
         _copy(pkg_json, os.path.join(stage, "package.json"))
         write_version(os.path.join(stage, "package.json"), version)
@@ -236,6 +244,6 @@ def _package_main(name, files, prune_node_modules=None):
     return 0
 
 
-def main(name, files, prune_node_modules=None):
+def main(name, files=None, prune_node_modules=None):
     with package_lock():
         return _package_main(name, files, prune_node_modules)

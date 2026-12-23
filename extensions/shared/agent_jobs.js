@@ -21,7 +21,7 @@ function pruneMemoryJobs() {
 /** 返回工程后台任务目录。扩展宿主和测试线程调用。 */
 function jobDir(root) {
   if (!root) return '';
-  return path.join(path.resolve(String(root)), '.zkz', 'run', 'jobs');
+  return path.join(path.resolve(String(root)), '.yt', 'run', 'jobs');
 }
 
 /** 返回单个任务文件路径。扩展宿主和测试线程调用。 */
@@ -241,7 +241,7 @@ function startJob(kind, work, options) {
     throwIfCancelled() {
       if (checkCancelFile()) {
         const err = new Error('任务已取消');
-        err.code = 'ZKZ_JOB_CANCELLED';
+        err.code = 'YT_JOB_CANCELLED';
         throw err;
       }
     },
@@ -287,7 +287,7 @@ function startJob(kind, work, options) {
     finished = true;
     if (pollTimer) clearInterval(pollTimer);
     cancelHandlers.delete(id);
-    const cancelled = !!error && error.code === 'ZKZ_JOB_CANCELLED';
+    const cancelled = !!error && error.code === 'YT_JOB_CANCELLED';
     job.status = cancelled ? 'cancelled' : 'error';
     job.phase = job.status;
     job.updatedAt = new Date().toISOString();

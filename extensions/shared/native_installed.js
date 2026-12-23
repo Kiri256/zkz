@@ -17,14 +17,14 @@ function gitConfigGet(repoRoot, key) {
 function isNativeInstalled(repoRoot) {
   if (!repoRoot) return false;
   try {
-    if (!gitConfigGet(repoRoot, 'filter.zkznative.process')) return false;
+    if (!gitConfigGet(repoRoot, 'filter.ytnative.process')) return false;
     const r = spawnSync('git', ['rev-parse', '--git-path', 'info/attributes'], {
       cwd: repoRoot, windowsHide: true, encoding: 'utf8'
     });
     if (!r || r.status !== 0) return false;
     const attr = path.resolve(repoRoot, String(r.stdout || '').trim());
     if (!fs.existsSync(attr)) return false;
-    return fs.readFileSync(attr, 'utf8').indexOf('filter=zkznative') >= 0;
+    return fs.readFileSync(attr, 'utf8').indexOf('filter=ytnative') >= 0;
   } catch (_) {
     return false;
   }

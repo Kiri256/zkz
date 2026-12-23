@@ -28,7 +28,7 @@ function elapsedMs(start) {
 function record(root, phase, fields) {
   if (!root || !phase) return;
   try {
-    const dir = path.join(root, '.zkz', 'run');
+    const dir = path.join(root, '.yt', 'run');
     fs.mkdirSync(dir, { recursive: true });
     const row = Object.assign({
       at: formatTimestamp(new Date()),

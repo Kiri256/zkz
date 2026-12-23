@@ -9,8 +9,8 @@ const { spawnSync } = require('child_process');
 
 const positional = process.argv.slice(2).filter((arg) => !arg.startsWith('--'));
 const root = path.resolve(positional[0] || '');
-const nativeSrc = path.resolve(positional[1] || path.join(__dirname, '..', 'zkz-native', 'src'));
-const codeSrc = path.resolve(positional[2] || path.join(__dirname, '..', 'zkz-code', 'src'));
+const nativeSrc = path.resolve(positional[1] || path.join(__dirname, '..', 'yt-native', 'src'));
+const codeSrc = path.resolve(positional[2] || path.join(__dirname, '..', 'yt-code', 'src'));
 const count = 5;
 const configIndex = Number(process.env.GIT_CONFIG_COUNT || 0);
 process.env.GIT_CONFIG_COUNT = String(configIndex + 1);
@@ -29,7 +29,7 @@ const hash = (data) => crypto.createHash('sha256').update(data).digest('hex');
 function git(args, options = {}) {
   if (process.argv.includes('--current-filter')) {
     const command = '"' + process.execPath.replace(/\\/g, '/') + '" "' + path.join(nativeSrc, 'filter_process.js').replace(/\\/g, '/') + '"';
-    args = ['-c', 'filter.zkznative.process=' + command].concat(args);
+    args = ['-c', 'filter.ytnative.process=' + command].concat(args);
   }
   const result = spawnSync('git', args, {
     cwd: root, windowsHide: true, maxBuffer: 64 * 1024 * 1024,
@@ -91,15 +91,15 @@ async function main() {
     code: JSON.parse(fs.readFileSync(path.join(codeSrc, '..', 'package.json'))).version,
     sourceFiles: rels.length, sourceBytes: rels.reduce((sum, rel) => sum + fs.statSync(path.join(root, rel)).size, 0),
     incrementalTableChanges: git(['diff', '--name-status', parent, head, '--', '*.c', '*.h']).toString().trim(),
-    filter: git(['config', '--get', 'filter.zkznative.process']).toString().trim()
+    filter: git(['config', '--get', 'filter.ytnative.process']).toString().trim()
   };
-  const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'zkz-benchmark-'));
+  const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'yt-benchmark-'));
   const memoryDir = path.join(temp, 'memory');
   fs.mkdirSync(memoryDir);
   const memoryEnv = {
     ...process.env,
     NODE_OPTIONS: (process.env.NODE_OPTIONS || '') + ' --require "' + path.join(__dirname, 'benchmark_memory_probe.js').replace(/\\/g, '/') + '"',
-    ZKZ_BENCHMARK_MEMORY_DIR: memoryDir
+    YT_BENCHMARK_MEMORY_DIR: memoryDir
   };
   function collectMemory(phase, iteration) {
     for (const name of fs.readdirSync(memoryDir)) {
@@ -110,7 +110,7 @@ async function main() {
     }
   }
   report.memory = [];
-  const probeRel = 'driver/bsp/zkz_performance_' + process.pid + '.txt';
+  const probeRel = 'driver/bsp/yt_performance_' + process.pid + '.txt';
   const probe = path.join(root, probeRel);
   let probeOwned = false;
   try {
@@ -119,7 +119,7 @@ async function main() {
     await measure('git.diff.clean', () => { git(['diff', '--no-ext-diff']); return {}; });
 
     for (const enabled of [true, false]) {
-      const prefix = enabled ? [] : ['-c', 'filter.zkznative.process=', '-c', 'filter.zkznative.clean=', '-c', 'filter.zkznative.smudge=', '-c', 'filter.zkznative.required=false'];
+      const prefix = enabled ? [] : ['-c', 'filter.ytnative.process=', '-c', 'filter.ytnative.clean=', '-c', 'filter.ytnative.smudge=', '-c', 'filter.ytnative.required=false'];
       const mode = enabled ? 'filter' : 'raw';
       for (let i = 0; i < count; i++) {
         const roundDir = path.join(temp, mode + '-add-' + i);

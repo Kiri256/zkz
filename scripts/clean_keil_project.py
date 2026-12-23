@@ -5,7 +5,7 @@
 保留：uvproj/uvopt、sct、YTSwarm、compile_commands、output.hex/axf、J-Link 脚本。
 删除：uvgui、编译中间文件、List、日志、.cache。
 
-不清理 .zkz/keil-native（那边是正在编的中间文件）。
+不清理 .yt/keil-native（那边是正在编的中间文件）。
 """
 
 from __future__ import annotations
@@ -14,9 +14,9 @@ import argparse
 import sys
 from pathlib import Path
 
-ZKZ_ROOT = Path(__file__).resolve().parents[1]
-if str(ZKZ_ROOT) not in sys.path:
-    sys.path.insert(0, str(ZKZ_ROOT))
+YT_ROOT = Path(__file__).resolve().parents[1]
+if str(YT_ROOT) not in sys.path:
+    sys.path.insert(0, str(YT_ROOT))
 
 from project_paths import resolve_project_root  # noqa: E402
 
@@ -111,7 +111,7 @@ def main() -> int:
     if args.project:
         root = Path(args.project).expanduser().resolve()
     else:
-        # parents=2：<project>/zkz/scripts/xxx.py；桌面共享 zkz 时走 argv/环境/cwd
+        # parents=2：<project>/yt/scripts/xxx.py；桌面共享 yt 时走 argv/环境/cwd
         root = resolve_project_root(__file__, 2)
 
     mdks = iter_mdk_roots(root)
