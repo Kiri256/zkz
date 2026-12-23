@@ -15,6 +15,7 @@ const { currentBranch } = require('./git_exec');
 const { acquireProjectOperation } = loadShared('project_operation');
 const agentJobs = loadShared('agent_jobs');
 const gitWorkspace = loadShared('git_workspace');
+const workspaceModel = loadShared('workspace_model');
 
 function tryRepo(filePath) {
   try { return commands.resolveRepo(filePath); } catch (_) { return ''; }
@@ -216,8 +217,17 @@ function activate(context) {
       },
       {
         name: 'yt_preflight',
-        description: '一次只读汇总 Git 改动文件、native 编辑安全、代码上下文和 Keil 构建状态，并给出下一步动作。',
-        inputSchema: { type: 'object', properties: {} },
+        description: '统一只读任务入口。按 stage 返回修改前安全结论与影响候选、修改后刷新和构建建议、交付前子模块与产物一致性、出错时的组件归属证据；每条建议带工具、参数、证据和工作区修订。',
+        inputSchema: {
+          type: 'object',
+          properties: {
+            stage: { type: 'string', enum: ['before-edit', 'after-edit', 'pre-delivery', 'diagnose'], description: '任务阶段，默认 before-edit' },
+            file: { type: 'string', description: '本次准备修改的仓库内文件' },
+            component: { type: 'string', description: '问题所属子模块完整路径' },
+            error: { type: 'string', description: 'diagnose 阶段的错误文本' },
+            detail: { type: 'string', enum: ['summary', 'full'], description: 'summary 保留结论，full 增加四类子修订' }
+          }
+        },
         annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true }
       },
       {
@@ -266,25 +276,95 @@ function commandObject(value) {
 }
 
 /** 汇总三扩展状态，返回改动前预检 JSON。扩展宿主调用。 */
-async function preflightTool() {
+async function preflightTool(args) {
+  const input = args && typeof args === 'object' ? args : {};
   const audit = require('./agent_audit');
-  const root = commands.resolveRepo();
-  const changed = audit.changedFiles(root);
-  const sourceFiles = (changed.sourceFiles || []).slice(0, 50);
-  const nativeCheck = sourceFiles.length
-    ? audit.checkFiles(root, sourceFiles, { detail: 'summary' })
-    : { ok: true, summary: { files: 0, blocking: 0, warnings: 0, lossless: 0, safeToEdit: 0,
-      localOnly: 0, needsRestage: 0 }, blockingFiles: [], warnings: [], files: [], omittedFiles: 0 };
-  let code = null;
-  try { code = commandObject(await vscode.commands.executeCommand('yt-code.agentContext', {})); }
-  catch (e) { code = { available: false, error: String(e && e.message ? e.message : e) }; }
-  let keil = null;
-  try { keil = commandObject(await vscode.commands.executeCommand('yt-keil.agentStatus', { includeFlash: false })); }
-  catch (e) { keil = { available: false, error: String(e && e.message ? e.message : e) }; }
-  return audit.preflightView(root, changed, nativeCheck, code, keil);
+  const root = auditRepo(input);
+  const stages = ['before-edit', 'after-edit', 'pre-delivery', 'diagnose'];
+  const stage = String(input.stage || 'before-edit');
+  if (stages.indexOf(stage) < 0) {
+    throw Object.assign(new Error('stage 只能是 before-edit、after-edit、pre-delivery 或 diagnose'), { code: 'YT_INVALID_ARGUMENT' });
+  }
+  const normalized = Object.assign({}, input, { stage: stage });
+  return workspaceModel.cachedWorkspaceResult(root, 'yt_preflight', normalized, async (snapshot) => {
+    const changed = audit.changedFiles(root);
+    const requested = input.file
+      ? path.resolve(root, String(input.file)).replace(/\\/g, '/') : '';
+    const sourceFiles = (changed.sourceFiles || []).slice(0, 50);
+    const checkFiles = sourceFiles.slice();
+    if (requested && /\.(?:c|h|cc|cpp|cxx|hpp|hh|hxx)$/i.test(requested)) {
+      const rel = path.relative(root, requested).replace(/\\/g, '/');
+      if (checkFiles.indexOf(rel) < 0) checkFiles.push(rel);
+    }
+    const nativeCheck = checkFiles.length
+      ? audit.checkFiles(root, checkFiles, { detail: 'summary' })
+      : { ok: true, summary: { files: 0, blocking: 0, warnings: 0, lossless: 0, safeToEdit: 0,
+        localOnly: 0, needsRestage: 0 }, blockingFiles: [], warnings: [], files: [], omittedFiles: 0 };
+    let code = null;
+    try { code = commandObject(await vscode.commands.executeCommand('yt-code.agentContext', { detail: 'summary' })); }
+    catch (e) { code = { available: false, error: String(e && e.message ? e.message : e) }; }
+    let keil = null;
+    try { keil = commandObject(await vscode.commands.executeCommand('yt-keil.agentStatus', { includeFlash: false, detail: 'summary' })); }
+    catch (e) { keil = { available: false, error: String(e && e.message ? e.message : e) }; }
+    let model = { components: [], products: [] };
+    try { model = gitWorkspace.componentModel(root); } catch (_) { /* 清单错误保留在交付问题中 */ }
+    const affectedProducts = [];
+    for (const product of model.products || []) {
+      const productComponents = product.components || [];
+      const changedInProduct = (changed.files || []).some((file) => productComponents.some((part) => file === part || file.indexOf(part + '/') === 0));
+      if (changedInProduct || snapshot.git.branch && snapshot.git.branch === product.branch) affectedProducts.push(product.name);
+    }
+    let affectedUnits = [];
+    const impactFile = requested ? path.relative(root, requested).replace(/\\/g, '/') : sourceFiles[0];
+    if (impactFile) {
+      try {
+        const impact = commandObject(await vscode.commands.executeCommand('yt-code.agentImpact', {
+          action: 'file', file: impactFile, checkDiagnostics: false, detail: 'summary', maxTranslationUnits: 64
+        }));
+        if (impact) {
+          affectedUnits = impact.coverage && impact.coverage.discovery && impact.coverage.discovery.translationUnits
+            || impact.units && impact.units.map((item) => item.file) || [];
+        }
+      } catch (_) { /* 影响检查不可用时保留文件证据 */ }
+    }
+    let delivery = null;
+    if (stage === 'pre-delivery') {
+      const issues = [];
+      for (const item of snapshot.submodules.submodules || []) {
+        if (!item.initialized) issues.push({ severity: 'error', path: item.path, code: 'missing-submodule' });
+        else if (item.gitlink && item.head && item.gitlink !== item.head) issues.push({ severity: 'error', path: item.path, code: 'pin-mismatch' });
+        if (item.dirty) issues.push({ severity: 'warning', path: item.path, code: 'dirty' });
+      }
+      for (const product of model.products || []) {
+        for (const part of product.components || []) {
+          const item = (snapshot.submodules.submodules || []).find((entry) => entry.path === part);
+          if (!item || !item.initialized) issues.push({ severity: 'error', path: part, product: product.name, code: 'missing-product-component' });
+        }
+      }
+      delivery = {
+        ok: issues.length === 0,
+        branch: snapshot.git.branch,
+        head: snapshot.git.head,
+        products: affectedProducts,
+        submodules: (snapshot.submodules.submodules || []).map((item) => ({
+          path: item.path, gitlink: item.gitlink, head: item.head, branch: item.branch,
+          declaredBranch: item.declaredBranch, remote: item.remote || '', initialized: item.initialized, dirty: item.dirty
+        })),
+        issues: issues
+      };
+    }
+    const component = input.component || (changed.files || []).map((file) => (snapshot.submodules.submodules || [])
+      .find((item) => file === item.path || file.indexOf(item.path + '/') === 0)).find(Boolean)?.path || null;
+    const result = audit.preflightView(root, changed, nativeCheck, code, keil, {
+      stage: stage, file: requested ? path.relative(root, requested) : '', component: component,
+      error: input.error || '', delivery: delivery, affectedProducts: affectedProducts, affectedUnits: affectedUnits,
+      workspaceRevision: snapshot.workspaceRevision
+    });
+    result.generatedAt = new Date().toISOString();
+    return result;
+  }, { full: String(input.detail || '').toLowerCase() === 'full' });
 }
 
-/** 把完整 native 状态压缩为摘要，完整问题清单仅在 detail=full 时返回；扩展宿主调用。 */
 function nativeStatusView(state, args) {
   if (String(args && args.detail || '').toLowerCase() === 'full') return state;
   const count = (value) => Array.isArray(value) ? value.length : 0;
@@ -338,8 +418,14 @@ function fileStatusView(status, args) {
 async function invokeAgentTool(name, args) {
   const repo = auditRepo(args);
   const audit = require('./agent_audit');
-  if (name === 'yt_native_status') return JSON.stringify(nativeStatusView(await audit.nativeStatus(repo), args));
-  if (name === 'yt_preflight') return JSON.stringify(await preflightTool());
+  if (name === 'yt_native_status') {
+    const detail = String(args && args.detail || 'summary').toLowerCase();
+    const value = await workspaceModel.cachedWorkspaceResult(repo, 'yt_native_status', args, async (snapshot) => {
+      return nativeStatusView(await audit.nativeStatus(repo, snapshot), args);
+    }, { full: detail === 'full' });
+    return JSON.stringify(value);
+  }
+  if (name === 'yt_preflight') return JSON.stringify(await preflightTool(args));
   if (name === 'yt_native_file_status') return JSON.stringify(fileStatusView(audit.fileStatus(repo, args && args.file), args));
   if (name === 'yt_native_check_files') return JSON.stringify(audit.checkFiles(repo, args && args.files, { detail: args && args.detail || 'summary' }));
   throw new Error('未知工具 ' + name);
@@ -406,4 +492,4 @@ async function syncGitShim(extensionRoot) {
   catch (e) { warnActivate('终端 PATH', e); }
 }
 
-module.exports = { activate, deactivate, preflightTool };
+module.exports = { activate, deactivate, preflightTool, invokeAgentTool };

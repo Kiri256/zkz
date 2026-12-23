@@ -8,6 +8,8 @@ const { findProjectRoot } = require('./project_root');
 const jsonc = require('./jsonc');
 const { record: recordPerf, startTimer, elapsedMs } = require('./perf');
 const mcpMetrics = require('./mcp_metrics');
+const workspaceModel = require('./workspace_model');
+const workspaceEvents = require('./workspace_events');
 
 function rpcResult(id, result) {
   return { jsonrpc: '2.0', id: id, result: result };
@@ -23,6 +25,22 @@ function knownTool(tools, name) {
     if (list[i] && list[i].name === name) return true;
   }
   return false;
+}
+
+/** 给返回对象中的失败结果补稳定错误码，已有业务错误码时保持不变。扩展宿主调用。 */
+function stableErrorText(value) {
+  const text = String(value == null ? '' : value);
+  let parsed;
+  try { parsed = JSON.parse(text); } catch (_) { return text; }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return text;
+  const nested = parsed.error && typeof parsed.error === 'object' ? parsed.error.code : '';
+  let code = parsed.errorCode || nested;
+  if (!code && (parsed.error || parsed.success === false)) {
+    code = workspaceModel.errorCode(parsed.error instanceof Error ? parsed.error : new Error(String(parsed.error || '操作失败')));
+  }
+  if (!code || parsed.errorCode === code) return text;
+  parsed.errorCode = code;
+  return JSON.stringify(parsed);
 }
 
 // 收窄 MCP 参数，写入性能日志时保留能区分调用路径的字段。
@@ -72,7 +90,7 @@ async function handleMcp(msg, tools, invoke, serverName, observe) {
     try {
       const returned = await invoke(name, (msg.params && msg.params.arguments) || {});
       const wrapped = !!(returned && returned.ytMcpResult === true);
-      const text = wrapped ? returned.text : returned;
+      const text = stableErrorText(wrapped ? returned.text : returned);
       if (typeof observe === 'function') {
         try {
           observe(Object.assign({
@@ -103,6 +121,12 @@ async function handleMcp(msg, tools, invoke, serverName, observe) {
         status: 200,
         body: rpcResult(msg.id, {
           content: [{ type: 'text', text: String(e && e.message ? e.message : e) }],
+          structuredContent: {
+            error: {
+              code: workspaceModel.errorCode(e),
+              message: String(e && e.message ? e.message : e)
+            }
+          },
           isError: true
         })
       };
@@ -459,10 +483,35 @@ function setCodexMcp(root, name, url) {
 function startAgentBridge(vscode, context, spec) {
   const name = spec && spec.name;
   const tools = (spec && spec.tools) || [];
-  const invoke = spec && spec.invoke;
+  const invokeSource = spec && spec.invoke;
   const roots = spec && Array.isArray(spec.roots)
     ? spec.roots.map((root) => String(root || '').trim()).filter(Boolean).map((root) => path.resolve(root))
     : workspaceProjectRoots(vscode);
+  const invoke = typeof invokeSource === 'function' && roots.length ? async (name, args) => {
+    const returned = await invokeSource(name, args);
+    const definition = (tools || []).find((item) => item && item.name === name);
+    if (definition && definition.annotations && definition.annotations.readOnlyHint === false) {
+      for (const root of roots) workspaceModel.invalidateWorkspace(root, 'write:' + name);
+    }
+    const wrapped = !!(returned && returned.ytMcpResult === true);
+    const raw = wrapped ? returned.text : returned;
+    let parsed = null;
+    try { parsed = JSON.parse(String(raw)); } catch (_) { /* 非 JSON 工具结果原样返回 */ }
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return returned;
+    try {
+      const snapshot = await workspaceModel.getWorkspaceSnapshot(roots[0]);
+      const decorated = workspaceModel.attachMetadata(parsed, snapshot, {
+        generatedAt: parsed.generatedAt,
+        cached: wrapped ? !!returned.cached : parsed.cached === true,
+        partial: parsed.partial === true,
+        full: String(args && args.detail || '').toLowerCase() === 'full'
+      });
+      const value = Object.assign({ ytMcpResult: true, text: JSON.stringify(decorated), cached: decorated.cached }, wrapped ? returned : {});
+      return value;
+    } catch (_) {
+      return returned;
+    }
+  } : invokeSource;
   const target = mcpTarget(vscode);
   const ports = portCandidates(name, workspaceSeed(vscode));
   if (!name || typeof invoke !== 'function' || !ports.length) return Promise.resolve();
@@ -513,6 +562,7 @@ function startAgentBridge(vscode, context, spec) {
         }
       });
     }
+    disposers.push(workspaceEvents.startWorkspaceEvents(vscode, roots[0]));
     if (!disposers.length) {
       try { session.server.close(); } catch (_) { /* ignore */ }
       return session;

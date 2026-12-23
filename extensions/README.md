@@ -40,6 +40,14 @@
 在仓库根目录执行：
 
 ```powershell
+推荐执行统一打包命令。它一次增加四个包的 patch 版本并更新 `extensions/dist/`；任一包失败时回滚版本和本次产物：
+
+```powershell
+python .\extensions\package_all.py
+```
+
+逐包打包命令：
+
 python .\extensions\package_yt_gitmodules.py
 python .\extensions\package_yt_native.py
 python .\extensions\package_yt_code.py

@@ -3,6 +3,8 @@
 const { buildStatus } = require('./status');
 const { checkEnvironment } = require('./environment');
 const { prepareDevelopment, startDevelopment, resumeDevelopment, pinVersion } = require('./actions');
+const loadShared = require('./load_shared');
+const workspaceModel = loadShared('workspace_model');
 
 /** 生成默认状态摘要，隐藏分支全集和逐文件改动；detail=full 保留原完整状态。 */
 function statusView(status, detail) {
@@ -11,6 +13,9 @@ function statusView(status, detail) {
     schema: status.schema,
     readOnly: true,
     generatedAt: status.generatedAt,
+    workspaceRevision: status.workspaceRevision,
+    cached: !!status.cached,
+    partial: !!status.partial,
     productRoot: status.productRoot,
     remoteChecked: status.remoteChecked,
     mappingSource: status.mappingSource,
@@ -125,11 +130,17 @@ async function invokeMcpTool(name, args, repoRoot) {
   const input = args && typeof args === 'object' ? args : {};
   if (!repoRoot) throw new Error('未找到产品仓');
   if (name === 'yt_gitmodules_status') {
-    const status = await buildStatus(repoRoot);
-    return textResult(statusView({ schema: 1, readOnly: true, ...status }, input.detail));
+    const status = await workspaceModel.cachedWorkspaceResult(repoRoot, 'yt_gitmodules_status', input, async (snapshot) => {
+      const full = await buildStatus(repoRoot, snapshot);
+      return statusView({ schema: 1, readOnly: true, ...full }, input.detail);
+    }, { full: String(input.detail || '') === 'full' });
+    return textResult(status);
   }
   if (name === 'yt_gitmodules_check') {
-    const report = await checkEnvironment(repoRoot, null, { mode: String(input.mode || 'delivery') });
+    const report = await workspaceModel.cachedWorkspaceResult(repoRoot, 'yt_gitmodules_check', input, async (snapshot) => {
+      const status = await buildStatus(repoRoot, snapshot);
+      return checkEnvironment(repoRoot, status, { mode: String(input.mode || 'delivery') });
+    }, { full: false });
     return textResult({ schema: 1, readOnly: true, ...report });
   }
   if (name === 'yt_gitmodules_start_development') {

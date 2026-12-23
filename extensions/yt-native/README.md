@@ -53,7 +53,7 @@
 | 工具 | 用途 |
 | --- | --- |
 | `yt_native_status` | 返回过滤器、编码表、异常文件和编烧树状态 |
-| `yt_preflight` | 汇总 Git 改动、编辑安全性、代码上下文和构建状态 |
+| `yt_preflight` | 统一任务入口；`stage=before-edit/after-edit/pre-delivery/diagnose` 分别返回安全编辑与影响候选、刷新构建建议、交付一致性和错误归属证据；每条建议带工具、参数、证据和工作区修订 |
 | `yt_native_file_status` | 判断单个文件能否安全编辑和提交 |
 | `yt_native_check_files` | 模拟编码往返并报告会丢失的字符 |
 
@@ -75,3 +75,7 @@
 - 库目录不经过过滤器，不能像普通真源一样直接用 UTF-8 写入。
 - 没有在当前编辑器启用过滤器时，真源可能是原始 GBK；此时不要按 UTF-8 批量改写。
 - 切换分支或修改编码规则后，应刷新编码表再继续编辑。
+
+## 共享状态字段
+
+`yt_native_status` 等只读状态结果统一携带 `workspaceRevision`、`generatedAt`、`cached` 和 `partial`。传 `detail=full` 时增加 `gitRevision`、`encodingRevision`、`codeRevision` 和 `buildRevision`。缓存命中保持首次生成时间；构建、读取或快照不完整时保留原结果并标记 `partial=true`。

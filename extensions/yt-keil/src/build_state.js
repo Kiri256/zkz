@@ -398,7 +398,8 @@ function inputSnapshot(root, context, preloaded) {
 /** 异步生成构建输入快照；返回与同步版本相同的文件摘要和 Git 状态。 */
 async function inputSnapshotAsync(root, context) {
   const resolved = path.resolve(root);
-  const workspace = await gitWorkspace.submoduleSnapshotAsync(resolved);
+  const workspace = context && context.workspaceSnapshot
+    ? context.workspaceSnapshot.submodules : await gitWorkspace.submoduleSnapshotAsync(resolved);
   const roots = [resolved].concat(workspace.submodules.filter((item) => item.initialized).map((item) => item.absolutePath));
   const statesReady = mapLimited(roots, 5, (repoRoot) => gitInputStateAsync(repoRoot));
   const headReady = gitHeadAsync(resolved);
@@ -572,10 +573,11 @@ function buildPreflightResult(state, currentInput, artifacts) {
 }
 
 /** 异步生成构建预检；返回与同步版本相同的结果。 */
-async function buildPreflightAsync(root, layout, nativeOn) {
+async function buildPreflightAsync(root, layout, nativeOn, workspaceSnapshot) {
   const state = readBuildState(root);
   const currentInput = await inputSnapshotAsync(root, {
-    layout: layout, flavor: layout.flavor, target: layout.defaultTarget, nativeOn: nativeOn
+    layout: layout, flavor: layout.flavor, target: layout.defaultTarget, nativeOn: nativeOn,
+    workspaceSnapshot: workspaceSnapshot
   });
   const artifacts = artifactSnapshot(root, layout);
   return buildPreflightResult(state, currentInput, artifacts);

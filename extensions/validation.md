@@ -12,6 +12,17 @@ python .\extensions\test_package_extension.py
 git diff --check
 ```
 
+## 统一状态与交付
+
+共享快照使用内容修订 `workspaceRevision`，完整模式增加 `gitRevision`、`encodingRevision`、`codeRevision` 和 `buildRevision`。缓存命中保留原 `generatedAt`；失败回退标记 `partial=true`。`yt_preflight` 支持 `before-edit`、`after-edit`、`pre-delivery` 和 `diagnose`。
+
+```powershell
+python .\extensions\tools\verify_delivery.py E:\work\b_01_4
+node .\extensions\tools\benchmark_snapshot.js --workspace E:\work\b_01_4 --baseline .\extensions\dist\benchmark-results\snapshot-old.json
+```
+
+交付探针把四个实际 VSIX 安装到临时扩展目录，检查元数据、命令、工具名、共享闭包、MCP 初始化、代表性只读调用和稳定错误码，并确认工作区 Git 状态不变。性能工具按冷启动、预热、摘要和完整结果统计 P50、P95、失败数与返回体积，用相对倍率判断回归。
+
 `test_all.js` 会依次运行四个扩展的测试：
 
 - `yt-gitmodules`

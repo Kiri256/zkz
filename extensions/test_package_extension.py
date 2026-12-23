@@ -7,13 +7,45 @@ import threading
 import time
 from types import SimpleNamespace
 import unittest
-from contextlib import redirect_stderr
+from contextlib import redirect_stderr, redirect_stdout
 from unittest.mock import patch
 
 import _package_extension as pack
+import package_all
 
 
 class PackageVersionTests(unittest.TestCase):
+    def test_unified_packaging_rolls_back_all_versions_and_outputs(self):
+        with tempfile.TemporaryDirectory(prefix="yt-package-all-") as directory:
+            root = Path(directory)
+            packages = (( "alpha", None), ("beta", None))
+            originals = {}
+            for name, _ in packages:
+                source = root / name
+                source.mkdir()
+                manifest = source / "package.json"
+                manifest.write_text(json.dumps({"name": name, "version": "1.0.0"}), encoding="utf-8")
+                originals[name] = manifest.read_bytes()
+
+            calls = []
+
+            def fake_main(name, files, prune, version):
+                calls.append((name, version))
+                pack.write_version(str(root / name / "package.json"), version)
+                target = root / "dist" / (name + "-" + version + ".vsix")
+                target.parent.mkdir(exist_ok=True)
+                target.write_bytes(b"artifact")
+                return 1 if name == "beta" else 0
+
+            with patch.object(pack, "ROOT", str(root)), patch.object(package_all, "PACKAGES", packages), \
+                    patch.object(pack, "_package_main", side_effect=fake_main), redirect_stderr(io.StringIO()), redirect_stdout(io.StringIO()):
+                with self.assertRaises(SystemExit):
+                    package_all.run("1.0.1")
+            self.assertEqual(calls, [("alpha", "1.0.1"), ("beta", "1.0.1")])
+            for name, _ in packages:
+                self.assertEqual((root / name / "package.json").read_bytes(), originals[name])
+                self.assertFalse((root / "dist" / (name + "-1.0.1.vsix")).exists())
+
     def check_pack(self, exit_code, produce_vsix):
         with tempfile.TemporaryDirectory(prefix="yt-package-test-") as directory:
             root = Path(directory)

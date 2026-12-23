@@ -149,8 +149,8 @@ function getCodeContextTool(args) {
 }
 
 /** 异步返回代码上下文摘要；返回结构与同步入口一致。 */
-async function getCodeContextToolAsync(args) {
-  return codeContextView(await buildCodeContextAsync(activeRoot()), args, {
+async function getCodeContextToolAsync(args, sharedWorkspace) {
+  return codeContextView(await buildCodeContextAsync(activeRoot(), sharedWorkspace), args, {
     defaultMacroNames: require('./lists').loadWorkspaceLists().macroKeys
   });
 }
@@ -164,9 +164,9 @@ function codeContextTool(args) {
 }
 
 /** 异步执行只读上下文查询；返回配置分析或代码上下文。 */
-async function codeContextToolAsync(args) {
+async function codeContextToolAsync(args, sharedWorkspace) {
   const action = String(args && args.action || 'context').trim();
-  if (action === 'context') return getCodeContextToolAsync(args);
+  if (action === 'context') return getCodeContextToolAsync(args, sharedWorkspace);
   if (action === 'configurations') return listConfigurationsTool(args);
   throw new Error('action 必须是 context 或 configurations');
 }

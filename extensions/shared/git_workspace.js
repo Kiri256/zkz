@@ -472,6 +472,9 @@ function componentModel(root) {
 }
 
 module.exports = {
+  gitBin,
+  gitText,
+  gitTextAsync,
   findGitRoot,
   fileRepository,
   parseGitmodules,

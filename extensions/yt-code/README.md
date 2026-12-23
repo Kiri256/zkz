@@ -65,3 +65,7 @@
 - clangd 和 ARMCC 校验只保证检查期间配置未变化，不代表程序运行行为正确。
 - RTOS 状态地图根据源码调用和条件分支做静态分析，不解析所有函数指针、间接调用和汇编。
 - 风险结果是人工复核候选，不替代运行时验证。
+
+## 共享状态字段
+
+`yt_code_context` 等只读状态结果统一携带 `workspaceRevision`、`generatedAt`、`cached` 和 `partial`。传 `detail=full` 时增加 `gitRevision`、`encodingRevision`、`codeRevision` 和 `buildRevision`。缓存命中保持首次生成时间；构建、读取或快照不完整时保留原结果并标记 `partial=true`。

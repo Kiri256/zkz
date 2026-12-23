@@ -237,14 +237,15 @@ function buildCodeContext(root) {
 }
 
 /** 异步生成代码上下文；并发读取子模块后返回与同步版本相同的结构。 */
-async function buildCodeContextAsync(root) {
+async function buildCodeContextAsync(root, sharedWorkspace) {
   const resolvedRoot = path.resolve(String(root || ''));
   const branch = readHeadName(resolvedRoot);
   let layout = null;
   let layoutError = '';
   try { layout = resolveKeilLayout(resolvedRoot); }
   catch (e) { layoutError = String(e && e.message ? e.message : e); }
-  const submoduleState = await gitWorkspace.submoduleSnapshotAsync(resolvedRoot);
+  const submoduleState = sharedWorkspace && sharedWorkspace.submodules
+    ? sharedWorkspace.submodules : await gitWorkspace.submoduleSnapshotAsync(resolvedRoot);
   return codeContextFrom(resolvedRoot, layout, layoutError, branch, submoduleState);
 }
 

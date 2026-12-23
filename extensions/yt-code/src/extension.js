@@ -6,6 +6,7 @@ const status = require('./status');
 const cacheAdmin = require('./cache_admin');
 const resultCompactor = require('./result_compactor');
 const loadShared = require('./load_shared');
+const workspaceModel = loadShared('workspace_model');
 const { resolvePair } = loadShared('pair');
 const { restoreCmsis } = require('./cmsis');
 
@@ -370,7 +371,13 @@ function activate(context) {
 async function invokeAgentTool(name, args) {
   const tools = require('./agent_tools');
   let value;
-  if (name === 'yt_code_context') value = await tools.codeContextToolAsync(args);
+  if (name === 'yt_code_context') {
+    const input = args && typeof args === 'object' ? args : {};
+    const root = resolvePair().root;
+    value = await workspaceModel.cachedWorkspaceResult(root, 'yt_code_context', input, async (snapshot) => tools.codeContextToolAsync(input, snapshot), {
+      full: String(input.detail || '').toLowerCase() === 'full'
+    });
+  }
   else if (name === 'yt_file_context') value = tools.fileContextTool(args);
   else if (name === 'yt_explain_preprocessor') value = tools.explainPreprocessorTool(args);
   else if (name === 'yt_refresh_compile_commands') value = await tools.refreshCompileCommandsTool(args);
@@ -401,4 +408,4 @@ function deactivate() {
   void vscode.commands.executeCommand('setContext', 'ytCode.enabled', false);
 }
 
-module.exports = { activate, deactivate };
+module.exports = { activate, deactivate, invokeAgentTool };

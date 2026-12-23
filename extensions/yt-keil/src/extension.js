@@ -4,6 +4,7 @@ const vscode = require('vscode');
 const path = require('path');
 const loadShared = require('./load_shared');
 const jobs = loadShared('agent_jobs');
+const workspaceModel = loadShared('workspace_model');
 const { resolvePair } = loadShared('pair');
 const statusBar = require('./status_bar');
 const { DEBUG_TOOLS, createDebugController } = require('./debug_mcp');
@@ -136,7 +137,7 @@ function operationBusy(root) {
 }
 
 // 返回当前工程、操作锁、上次构建、产物和烧录预检状态。扩展宿主调用。
-async function keilStatusText(args) {
+async function keilStatusText(args, sharedWorkspace) {
   const includeFlash = !!(args && args.includeFlash);
   const pair = loadShared('pair').resolvePair();
   const flavor = require('./keil_layout').resolveKeilLayout(pair.root).flavor;
@@ -147,7 +148,7 @@ async function keilStatusText(args) {
   const buildState = require('./build_state');
   const lock = loadShared('project_operation').readOperation(pair.root);
   const busy = operationBusy(pair.root);
-  const pre = await buildState.buildPreflightAsync(pair.root, layout, nativeOn);
+  const pre = await buildState.buildPreflightAsync(pair.root, layout, nativeOn, sharedWorkspace);
   const removalScope = pre.inputChanges.some((item) => item && item.change === 'removed')
     ? await targetInputScope(layout) : null;
   const classified = buildState.classifyBuildChanges(pre, removalScope);
@@ -588,7 +589,18 @@ async function invokeAgentTool(name, args) {
   if ((name === 'yt_build' || name === 'yt_rebuild' || name === 'yt_flash') && debugController && debugController.hasActiveSession()) {
     return JSON.stringify({ schema: 1, success: false, status: 'debug-active', error: '调试会话正在运行；请先通过 yt_debug_control action=stop 停止或由用户结束调试' });
   }
-  if (name === 'yt_keil_status') return keilStatusText(args);
+  if (name === 'yt_keil_status') {
+    const input = args && typeof args === 'object' ? args : {};
+    const root = resolvePair().root;
+    if (input.includeFlash) {
+      const snapshot = await workspaceModel.getWorkspaceSnapshot(root);
+      return keilStatusText(input, snapshot);
+    }
+    const value = await workspaceModel.cachedWorkspaceResult(root, 'yt_keil_status', input, async (snapshot) => {
+      return JSON.parse(await keilStatusText(input, snapshot));
+    }, { full: String(input.detail || '').toLowerCase() === 'full' });
+    return JSON.stringify(value);
+  }
   if (name === 'yt_build' || name === 'yt_rebuild') {
     const action = name === 'yt_build' ? 'build' : 'rebuild';
     const result = args && args.background ? startBuildJob(action, args) : await runAgentBuildResult(action, args);

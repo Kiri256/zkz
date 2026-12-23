@@ -27,6 +27,7 @@ const { pendingLocalState } = require('./local_filter');
 const { keilTreeStatus } = require('./keil_tree');
 const { filterOperationBusy, encodingMismatchAsync } = require('./bootstrap');
 const loadShared = require('./load_shared');
+const workspaceModel = loadShared('workspace_model');
 const { readOperation } = loadShared('project_operation');
 const gitWorkspace = loadShared('git_workspace');
 const nativeInstalled = loadShared('native_installed');
@@ -100,14 +101,13 @@ function tableDriftReadOnly(repoRoot, currentRef) {
 }
 
 /** 生成给 Agent 的结构化 native 状态和稳定 revision。 */
-async function nativeStatus(repoRoot) {
+async function nativeStatus(repoRoot, sharedWorkspace) {
   const root = path.resolve(repoRoot);
+  const model = sharedWorkspace || await workspaceModel.getWorkspaceSnapshot(root);
   const installedReady = nativeInstalled.isNativeInstalledAsync(root);
-  const workspaceReady = gitWorkspace.submoduleSnapshotAsync(root);
-  const repositoryReady = gitWorkspace.repositoryStateAsync(root);
   const installed = await installedReady;
-  const workspace = await workspaceReady;
-  const repository = await repositoryReady;
+  const workspace = model.submodules;
+  const repository = model.git;
   const localOn = isLocalInstalled(root);
   const table = loadTable(root);
   const meta = loadMeta(root) || null;
@@ -506,30 +506,65 @@ function changedFiles(repoRoot) {
 }
 
 /** 合并 Git、native 安全、code 上下文和 Keil 状态，生成一次改动前预检结果。扩展宿主和测试线程调用。 */
-function preflightView(repoRoot, changed, nativeCheck, code, keil) {
+function preflightView(repoRoot, changed, nativeCheck, code, keil, options) {
   const root = path.resolve(repoRoot);
+  const opts = options && typeof options === 'object' ? options : {};
+  const stage = String(opts.stage || 'before-edit');
+  const workspaceRevision = opts.workspaceRevision || '';
   const gitInfo = changed || { available: false, files: [], sourceFiles: [], error: '未取得 Git 状态' };
   const codeInfo = code && typeof code === 'object' ? code : null;
   const keilInfo = keil && typeof keil === 'object' ? keil : null;
   const nextActions = [];
-  if (!gitInfo.available) nextActions.push({ tool: 'git', action: '检查 Git 工作区状态' });
-  if (!codeInfo || codeInfo.available === false) nextActions.push({ tool: 'yt_code_context', action: '确认代码扩展和工程配置可用' });
+  const addAction = (tool, args, action, evidence) => nextActions.push({
+    tool: tool, args: args || {}, action: action, evidence: evidence || '', workspaceRevision: workspaceRevision
+  });
+  if (!gitInfo.available) addAction('yt_native_status', { detail: 'full' }, '确认 Git 工作区状态', gitInfo.error || 'Git 状态不可用');
+  if (!codeInfo || codeInfo.available === false) addAction('yt_code_context', { detail: 'full' }, '确认代码扩展和工程配置可用', '代码上下文不可用');
   else if (codeInfo.compileCommands && codeInfo.compileCommands.current === false) {
-    nextActions.push({ tool: 'yt_refresh_compile_commands', action: '刷新落后的编译数据库' });
+    addAction('yt_refresh_compile_commands', {}, '刷新落后的编译数据库', codeInfo.compileCommands.reasons || []);
   }
   if (nativeCheck && ((nativeCheck.blockingFiles && nativeCheck.blockingFiles.length)
     || (nativeCheck.summary && nativeCheck.summary.blocking > 0))) {
-    nextActions.push({ tool: 'yt_native_check_files', action: '处理编码或库目录阻断' });
+    const files = (nativeCheck.blockingFiles || []).map((item) => item.path || item.file || item).filter((value) => typeof value === 'string');
+    addAction('yt_native_check_files', { files: files, detail: 'full' }, '处理编码或库目录阻断', files);
   }
-  if (keilInfo && keilInfo.needsBuild === true) nextActions.push({ tool: 'yt_build', action: '构建当前源码' });
+  if (keilInfo && keilInfo.needsBuild === true) {
+    addAction('yt_build', { includeLog: false }, '构建当前源码', keilInfo.input && keilInfo.input.digest || 'Keil 输入已变化');
+  }
   if (gitInfo.files && gitInfo.files.length) {
-    nextActions.push({ tool: 'yt_check_impact', action: '按改动文件检查受影响翻译单元' });
+    addAction('yt_check_impact', { action: 'symbols', detail: 'summary' }, '按改动文件检查受影响翻译单元', gitInfo.files.slice(0, 20));
+  }
+  const inputFile = opts.file ? String(opts.file).replace(/\\/g, '/') : '';
+  if (inputFile && (!gitInfo.sourceFiles || gitInfo.sourceFiles.indexOf(inputFile) < 0)) {
+    addAction('yt_check_impact', { action: 'file', file: inputFile, checkDiagnostics: false, detail: 'summary' },
+      '查找该文件影响的构建单元', inputFile);
+  }
+  if (stage === 'pre-delivery' && keilInfo && keilInfo.needsBuild !== false) {
+    addAction('yt_build', { includeLog: false }, '交付前确认源码对应当前产物', keilInfo.lastBuild ? keilInfo.lastBuild.status : '尚无构建结果');
+  }
+  const delivery = opts.delivery || null;
+  if (stage === 'pre-delivery' && delivery && delivery.ok === false) {
+    addAction('yt_gitmodules_check', { mode: 'delivery' }, '核对子模块固定值和交付状态', delivery.issues || []);
+  }
+  if (stage === 'diagnose' && opts.error) {
+    addAction('yt_code_context', { detail: 'full' }, '按错误所属配置重新取证', String(opts.error).slice(0, 300));
   }
   const result = {
     schema: 1,
     readOnly: true,
     root: root,
+    stage: stage,
+    workspaceRevision: workspaceRevision,
     generatedAt: new Date().toISOString(),
+    cached: false,
+    partial: !!(gitInfo.available === false || !codeInfo || !keilInfo || gitInfo.truncated),
+    scope: {
+      file: inputFile || null,
+      component: opts.component || null,
+      files: (gitInfo.files || []).slice(0, 100),
+      products: opts.affectedProducts || [],
+      units: opts.affectedUnits || []
+    },
     git: {
       available: !!gitInfo.available,
       clean: !!(gitInfo.available && gitInfo.files && gitInfo.files.length === 0),
@@ -572,6 +607,7 @@ function preflightView(repoRoot, changed, nativeCheck, code, keil) {
       nativeIssue: keilInfo.native && keilInfo.native.issue || null,
       error: keilInfo.error || null
     } : { available: false, error: 'keil 扩展未响应' },
+    delivery: delivery,
     nextActions: nextActions
   };
   result.revision = digest(stable({

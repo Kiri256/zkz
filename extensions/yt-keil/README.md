@@ -87,3 +87,7 @@ MCP 状态默认返回摘要，`detail=full` 才返回完整变化文件、诊�
 - 烧录始终执行地址范围检查，旧产物需要显式允许才能烧录。
 - 调试 MCP 只控制由它启动的会话；不会抢占用户手动启动的调试。
 - 依赖调试适配器支持的操作以 Cortex-Debug 和目标设备返回结果为准。
+
+## 共享状态字段
+
+`yt_keil_status` 等只读状态结果统一携带 `workspaceRevision`、`generatedAt`、`cached` 和 `partial`。传 `detail=full` 时增加 `gitRevision`、`encodingRevision`、`codeRevision` 和 `buildRevision`。缓存命中保持首次生成时间；构建、读取或快照不完整时保留原结果并标记 `partial=true`。

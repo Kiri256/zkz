@@ -8,6 +8,7 @@ const { readChanges, readRepositoryState } = require('./component_git');
 const loadShared = require('./load_shared');
 const { record: recordPerf, startTimer, elapsedMs } = loadShared('perf');
 const gitWorkspace = loadShared('git_workspace');
+const workspaceModel = loadShared('workspace_model');
 
 /** 按固定并发上限执行异步任务并按输入顺序返回结果；扩展宿主线程异步调用。 */
 async function mapLimited(items, limit, worker) {
@@ -69,13 +70,14 @@ async function readComponentStatus(productRoot, component, sharedItem) {
 }
 
 /** 读取产品仓及全部子模块状态，只访问本地 Git 引用且不获取远程。 */
-async function buildStatus(repoRoot) {
+async function buildStatus(repoRoot, sharedWorkspace) {
   const started = startTimer();
   const productRoot = await findGitRoot(repoRoot);
   if (!productRoot) throw new Error('不是 Git 产品仓: ' + repoRoot);
   const loaded = resolveComponents(productRoot);
   const gitlinkStart = startTimer();
-  const snapshot = await gitWorkspace.submoduleSnapshotAsync(productRoot);
+  const workspace = sharedWorkspace || await workspaceModel.getWorkspaceSnapshot(productRoot);
+  const snapshot = workspace.submodules;
   const sharedByPath = new Map(snapshot.submodules.map((item) => [item.path, item]));
   const missingFacts = loaded.components.filter((item) => !sharedByPath.has(item.path));
   if (missingFacts.length) {

@@ -17,6 +17,7 @@ function run(label, script, args, cwd) {
 }
 
 let ok = true;
+ok = run('shared workspace model', path.join(base, 'shared', 'test_workspace_model.js'), [], path.join(base, 'shared')) && ok;
 for (const pkg of ['yt-gitmodules', 'yt-code', 'yt-keil', 'yt-native']) {
   ok = run(pkg + ' unit', 'test/run.js', [], path.join(base, pkg)) && ok;
 }

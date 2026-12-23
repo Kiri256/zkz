@@ -153,7 +153,7 @@ def write_version(pkg_json, new_version):
         f.write(new_text)
 
 
-def _package_main(name, files, prune_node_modules=None):
+def _package_main(name, files, prune_node_modules=None, release_version=None):
     src = os.path.join(ROOT, name)
     pkg_json = os.path.join(src, "package.json")
     readme = os.path.join(src, "README.md")
@@ -173,7 +173,7 @@ def _package_main(name, files, prune_node_modules=None):
 
     with open(pkg_json, "r", encoding="utf-8") as f:
         meta = json.load(f)
-    version = bump_patch(meta.get("version") or "0.0.0")
+    version = str(release_version or bump_patch(meta.get("version") or "0.0.0"))
     out_dir = os.path.join(ROOT, "dist")
     os.makedirs(out_dir, exist_ok=True)
     out_vsix = os.path.join(out_dir, "%s-%s.vsix" % (name, version))

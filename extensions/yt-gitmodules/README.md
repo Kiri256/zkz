@@ -84,3 +84,7 @@ node .\extensions\yt-gitmodules\src\cli.js delivery --repo E:\work\b_01 --base o
 ## 设置
 
 - `ytGitmodules.productRepository`：多根工作区使用的产品仓根目录。
+
+## 共享状态字段
+
+`yt_gitmodules_status` 等只读状态结果统一携带 `workspaceRevision`、`generatedAt`、`cached` 和 `partial`。传 `detail=full` 时增加 `gitRevision`、`encodingRevision`、`codeRevision` 和 `buildRevision`。缓存命中保持首次生成时间；构建、读取或快照不完整时保留原结果并标记 `partial=true`。

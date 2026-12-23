@@ -1,5 +1,11 @@
 # 工作区模型
 
+## 共享快照与修订
+
+四个扩展统一通过 `extensions/shared/workspace_model.js` 读取工作区事实。快照包含产品仓分支、HEAD 与脏文件，子模块 Gitlink、实际 HEAD、分支、远端和脏状态，以及 native 编码与恢复状态、代码编译数据库与宏来源、Keil Target、构建输入和产物。修订号由这些事实和子模块内容计算，不使用生成时间。
+
+默认结果带 `workspaceRevision`、`generatedAt`、`cached` 和 `partial`；`detail=full` 另外返回 `gitRevision`、`encodingRevision`、`codeRevision` 和 `buildRevision`。一次调用中的入口复用同一份快照，结果缓存按工作区修订命中。命中保留原 `generatedAt`；读取失败或快照不完整时返回原结果并标记 `partial=true`。写操作完成和文件事件会立即失效进程内缓存。当前不启动后台守护进程。
+
 ## 只开真源（yt-native）
 
 `yt-native` 用 git clean/smudge 让真源**工作区恒 UTF-8**，仓库 blob 仍按文件保留 GBK/ASCII/UTF-8。

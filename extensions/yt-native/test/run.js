@@ -3523,6 +3523,11 @@ test('preflight combines git changes, native safety, code context and build need
     assert.ok(tools.includes('yt_native_check_files'));
     assert.ok(tools.includes('yt_build'));
     assert.ok(tools.includes('yt_check_impact'));
+    for (const action of result.nextActions) {
+      assert.ok(action.args && typeof action.args === 'object');
+      assert.ok(Object.prototype.hasOwnProperty.call(action, 'evidence'));
+      assert.ok(Object.prototype.hasOwnProperty.call(action, 'workspaceRevision'));
+    }
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }
