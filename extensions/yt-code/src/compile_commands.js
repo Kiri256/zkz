@@ -4,7 +4,7 @@ const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
 const { XMLParser, XMLValidator } = require('fast-xml-parser');
-const { readHeadName, writeCompileCommandsStamp } = require('./cc_stamp');
+const { writeCompileCommandsStamp } = require('./cc_stamp');
 const loadShared = require('./load_shared');
 const { resolveKeilLayout: resolveShared, layoutOptionsFromGet, normalizeFlavor } = loadShared('keil_layout');
 const { get } = loadShared('yt_settings');
@@ -738,7 +738,6 @@ async function generateOnRoot(root, log) {
     root: root,
     file: dst,
     files: files,
-    branch: readHeadName(root),
     flavor: flavor,
     target: cached.target || targetName,
     entries: cached.entries.length,
@@ -760,7 +759,6 @@ async function refreshCompileCommands(root, opts) {
     root: root,
     file: cc,
     files: [],
-    branch: readHeadName(root),
     flavor: layout.flavor || '',
     target: layout.defaultTarget || '',
     entries: null,

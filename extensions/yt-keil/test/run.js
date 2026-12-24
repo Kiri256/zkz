@@ -941,19 +941,15 @@ test('removed files affect build reuse only when they are inside the current Tar
   assert.strictEqual(relevantHeader.required, true);
 });
 
-test('build input snapshot ignores clean-file timestamp touches and detects dirty edits', () => {
+test('build input snapshot uses content hashes and ignores timestamp-only touches', () => {
   const fs = require('fs');
   const os = require('os');
   const path = require('path');
-  const { spawnSync } = require('child_process');
   const state = require('../src/build_state');
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'yt-build-git-snapshot-'));
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'yt-build-content-snapshot-'));
   try {
-    const git = (args) => spawnSync('git', args, { cwd: root, windowsHide: true, encoding: 'utf8' });
-    git(['init']);
     const source = path.join(root, 'main.c');
     fs.writeFileSync(source, 'int main(void) { return 0; }\n', 'utf8');
-    git(['add', 'main.c']);
     const layout = { relHex: 'out.hex', relAxf: 'out.axf', projectFile: path.join(root, 'b_01.uvproj') };
     const first = state.inputSnapshot(root, { layout, flavor: 'f429', target: 'Flash', nativeOn: false });
     const caseVariant = Object.assign({}, layout, {
@@ -965,7 +961,7 @@ test('build input snapshot ignores clean-file timestamp touches and detects dirt
     });
     assert.strictEqual(caseVariantInput.digest, first.digest);
     assert.deepStrictEqual(state.compareSnapshots(first, caseVariantInput).reasons, []);
-    assert.ok(/^b:/.test(first.files['main.c']));
+    assert.ok(/^c:[0-9a-f]{64}$/.test(first.files['main.c']));
     const future = new Date(Date.now() + 5000);
     fs.utimesSync(source, future, future);
     const touched = state.inputSnapshot(root, { layout, flavor: 'f429', target: 'Flash', nativeOn: false });
@@ -1275,12 +1271,22 @@ test('each extension registers its own mcp name', () => {
   const native = read('yt-native/src/extension.js');
   const keil = read('yt-keil/src/extension.js');
   const code = read('yt-code/src/extension.js');
+  assert.ok(read('shared/agent_mcp.js').indexOf('!workspaceMetadata || !parsed') >= 0);
+  const { KEIL_TOOLS } = require('../src/extension');
+  assert.ok(KEIL_TOOLS.some((tool) => tool.name === 'yt_keil_job'));
   assert.ok(native.indexOf("name: 'yt-native'") >= 0);
   assert.ok(keil.indexOf("name: 'yt-keil'") >= 0);
+  assert.ok(keil.indexOf('workspaceMetadata: false') >= 0);
   assert.ok(keil.indexOf("name: 'yt_flash'") >= 0);
   assert.ok(keil.indexOf("name: 'yt_build_plan'") >= 0);
   assert.ok(keil.indexOf("name: 'yt_build'") >= 0);
   assert.ok(keil.indexOf("name: 'yt_rebuild'") >= 0);
+  assert.ok(keil.indexOf("agentJobTools.toolDefinition('yt_keil_job'") >= 0);
+  assert.ok(keil.indexOf('用 yt_keil_job action=status') >= 0);
+  const buildState = read('yt-keil/src/build_state.js');
+  assert.ok(buildState.indexOf('git_workspace') < 0);
+  assert.ok(buildState.indexOf("require('child_process')") < 0);
+  assert.ok(buildState.indexOf("'c:' + contentDigest") >= 0);
   assert.ok(keil.indexOf("name: 'yt_switch_flavor'") < 0);
   assert.ok(keil.indexOf("name: 'yt_job_status'") < 0);
   assert.ok(keil.indexOf("name: 'yt_job_cancel'") < 0);
@@ -1295,6 +1301,7 @@ test('each extension registers its own mcp name', () => {
   assert.ok(native.indexOf("name: 'yt_sync_keil_tree'") < 0);
   assert.ok(native.indexOf("name: 'yt_job_status'") < 0);
   assert.ok(code.indexOf("name: 'yt-code'") >= 0);
+  assert.ok(code.indexOf('workspaceMetadata: false') >= 0);
   assert.ok(code.indexOf("name: 'yt_job'") >= 0);
   assert.ok(code.indexOf("name: 'yt_job_status'") < 0);
   assert.ok(code.indexOf("name: 'yt_job_cancel'") < 0);
@@ -1611,10 +1618,10 @@ function finish() {
 Promise.resolve(pending.length ? Promise.all(pending) : null)
   .then(() => require('./submodule_support')())
   .then(() => {
-    console.log('ok  build inputs track Git submodule blobs, pin state and dirty changes');
+    console.log('ok  build inputs use content hashes without Git metadata');
   }, (e) => {
     failed += 1;
-    console.log('FAIL build inputs track Git submodule blobs, pin state and dirty changes');
+    console.log('FAIL build inputs use content hashes without Git metadata');
     console.log('  ' + (e && e.stack ? e.stack : e));
   })
   .then(finish, finish);

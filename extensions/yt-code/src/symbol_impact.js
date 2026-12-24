@@ -1,6 +1,6 @@
 'use strict';
 
-/** 解析 git diff -U0 的新文件改动行，返回一基行号集合。扩展宿主和测试线程调用。 */
+/** 解析统一 diff 的新文件改动行，返回一基行号集合。扩展宿主和测试线程调用。 */
 function parseDiffChangedLines(diffText, lineCount) {
   const lines = new Set();
   for (const line of String(diffText || '').split(/\r?\n/)) {

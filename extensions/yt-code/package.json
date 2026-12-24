@@ -2,7 +2,7 @@
   "name": "yt-code",
   "displayName": "yt Code",
   "description": "提供宏表、条件编译折叠、编译数据库、C/C++ 校验和工程配置分析。",
-  "version": "0.2.25",
+  "version": "0.2.27",
   "publisher": "yt",
   "icon": "media/yt-code.png",
   "engines": {

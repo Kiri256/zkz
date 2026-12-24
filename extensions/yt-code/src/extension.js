@@ -6,7 +6,6 @@ const status = require('./status');
 const cacheAdmin = require('./cache_admin');
 const resultCompactor = require('./result_compactor');
 const loadShared = require('./load_shared');
-const workspaceModel = loadShared('workspace_model');
 const { resolvePair } = loadShared('pair');
 const { restoreCmsis } = require('./cmsis');
 
@@ -68,10 +67,11 @@ function activate(context) {
   void vscode.commands.executeCommand('setContext', 'ytCode.enabled', true);
   loadShared('agent_mcp').startAgentBridge(vscode, context, {
     name: 'yt-code',
+    workspaceMetadata: false,
     tools: [
       {
         name: 'yt_code_context',
-        description: '只读查询当前工程上下文或全部配置。action=context 返回分支、机型、Target、编译数据库和宏摘要；action=configurations 列出 F429、H750 的工程与 Target。默认摘要包含 lists.macroKeys 常用宏，detail=full 返回完整内容。不改文件。',
+        description: '只读查询当前工程上下文或全部配置。action=context 返回机型、Target、编译数据库和宏摘要；action=configurations 列出 F429、H750 的工程与 Target。默认摘要包含 lists.macroKeys 常用宏，detail=full 返回完整内容。不改文件。',
         inputSchema: {
           type: 'object',
           properties: {
@@ -116,7 +116,7 @@ function activate(context) {
       },
       {
         name: 'yt_refresh_compile_commands',
-        description: '按当前分支、机型和工程重新生成 compile_commands.json，并返回实际结果和 revision。多个刷新会串行合并。会写工作区文件；不编译，不烧录。',
+        description: '按当前机型和工程重新生成 compile_commands.json，并返回实际结果和 revision。多个刷新会串行合并。会写工作区文件；不编译，不烧录。',
         inputSchema: { type: 'object', properties: {} },
         annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true }
       },
@@ -146,7 +146,6 @@ function activate(context) {
             minSeverity: { type: 'string', enum: ['error', 'warning', 'information', 'hint', 'all'], description: '最低返回级别；summary 默认 warning，full 默认 all' },
             maxDiagnostics: { type: 'integer', minimum: 1, maximum: 500, description: '最多返回的诊断条数；summary 默认 20，full 默认不限' },
             showAll: { type: 'boolean', description: '默认摘要只返回相对上次基线新增的诊断；true 时返回当前全部诊断' },
-            seedBaseline: { type: 'boolean', description: '默认 true；没有基线且文件与 Git HEAD 不同时，用 HEAD 旧文本生成首次基线' },
             compiler: { type: 'string', enum: ['auto', 'clangd', 'armcc'], description: 'auto 默认为 clangd；有 overrides 时自动使用真实 ARMCC' },
             overrides: {
               type: 'object', description: '真实 ARMCC 本次编译的 yt_version 宏覆盖，只作用于临时预包含头',
@@ -160,11 +159,11 @@ function activate(context) {
       },
       {
         name: 'yt_check_impact',
-        description: '只读检查代码影响。action=file 查找文件或头文件影响的翻译单元并批量校验；action=symbols 根据 Git 改动行定位函数并查询引用、调用者和受影响文件。默认 file，不切配置、不写工作区。',
+        description: '只读检查代码影响。action=file 查找文件或头文件影响的翻译单元并批量校验；action=symbols 根据调用方提供的 changes 或 diff 定位函数并查询引用、调用者和受影响文件。默认 file，不切配置、不写工作区。',
         inputSchema: {
           type: 'object',
           properties: {
-            action: { type: 'string', enum: ['file', 'symbols'], description: '默认 file；symbols 分析 Git 改动函数的影响' },
+            action: { type: 'string', enum: ['file', 'symbols'], description: '默认 file；symbols 分析显式改动函数的影响' },
             file: { type: 'string', description: '源文件或头文件' },
             flavor: { type: 'string', enum: ['F429', 'H750'] },
             target: { type: 'string' },
@@ -178,6 +177,16 @@ function activate(context) {
             background: { type: 'boolean', description: 'true 时立即返回 jobId，用 yt_job action=status 查询进度和结果' },
             maxFiles: { type: 'integer', minimum: 1, maximum: 20, description: 'action=symbols 时最多分析多少个改动文件' },
             maxFunctions: { type: 'integer', minimum: 1, maximum: 32, description: 'action=symbols 时最多查询多少个函数' },
+            changes: {
+              type: 'array', description: 'action=symbols 的显式改动文件和行号；与 diff 至少提供一个',
+              items: { type: 'object', properties: {
+                file: { type: 'string' }, lines: { type: 'array', items: { type: 'integer', minimum: 1 } },
+                ranges: { type: 'array', items: { type: 'object', properties: {
+                  startLine: { type: 'integer', minimum: 1 }, endLine: { type: 'integer', minimum: 1 }
+                } } }
+              }, required: ['file'] }
+            },
+            diff: { type: 'string', description: '统一 diff 文本；由调用方从编辑器或 Git 取得，yt-code 不执行 Git' },
             saveReport: { type: 'boolean', description: 'true 时强制保存完整报告并返回压缩摘要；超过阈值时也会自动落盘' }
           },
           description: 'action=file 时 file 必填；action=symbols 时 file 不需要。'
@@ -186,7 +195,7 @@ function activate(context) {
       },
       {
         name: 'yt_job',
-        description: '统一管理当前工程后台任务。action=status 查询进度并默认只返回结果摘要；detail=full 才返回完整结果。action=cancel 请求取消，action=list 列出最近的 code、Keil 等任务。',
+        description: '管理 yt-code 自己的后台任务。action=status 查询进度并默认只返回结果摘要；detail=full 才返回完整结果。action=cancel 请求取消，action=list 只列出最近的 yt-code 任务。',
         inputSchema: {
           type: 'object',
           properties: {
@@ -216,12 +225,14 @@ function activate(context) {
       },
       {
         name: 'yt_context_brief',
-        description: '生成紧凑的会话交接摘要并写入 .yt/run/reports。汇总当前分支、机型、Target、编译数据库、Git 改动、场景预设和最近报告；notes 用于传入本次任务的关键决定和下一步，可在新会话中直接继续工作。',
+        description: '生成紧凑的会话交接摘要并写入 .yt/run/reports。汇总机型、Target、编译数据库、调用方提供的改动集、场景预设和最近报告；notes 用于传入本次任务的关键决定和下一步。',
         inputSchema: {
           type: 'object',
           properties: {
             notes: { type: 'array', items: { type: 'string' }, description: '需要带入新会话的关键结论或待办，每项最多 500 字' },
             reportIds: { type: 'array', items: { type: 'string' }, description: '需要在摘要中引用的报告号；省略时引用最近报告' },
+            changes: { type: 'array', items: { type: 'object' }, description: '调用方提供的改动文件；yt-code 不读取 Git 工作区' },
+            diff: { type: 'string', description: '调用方提供的统一 diff 文本' },
             includeMarkdown: { type: 'boolean', description: '默认 true；false 时只返回摘要文件路径和状态' }
           }
         },
@@ -247,7 +258,7 @@ function activate(context) {
       },
       {
         name: 'yt_config_analysis',
-        description: '只读配置分析统一入口。action=macro-impact 模拟版本宏变化；action=branch-matrix 计算改动行覆盖；action=feature-atlas 生成功能地图；action=sandbox 比较两套配置；action=rtos-state-map 分析任务、中断和共享状态风险；action=component-boundary 检查跨组件 include 和分层违规。',
+        description: '只读配置分析统一入口。action=macro-impact 模拟版本宏变化；action=branch-matrix 根据调用方 changes/diff 计算改动行覆盖；action=feature-atlas 生成功能地图；action=sandbox 比较两套配置；action=rtos-state-map 分析任务、中断和共享状态风险；action=component-boundary 按工程目录检查跨组件 include 和分层违规。',
         inputSchema: {
           type: 'object',
           properties: {
@@ -284,7 +295,7 @@ function activate(context) {
             maxViolations: { type: 'integer', minimum: 1, maximum: 2000 },
             changes: {
               type: 'array',
-              description: 'branch-matrix 显式指定文件和行范围；省略时读取 Git 改动行',
+              description: 'branch-matrix 显式指定文件和行范围；与 diff 至少提供一个',
               items: {
                 type: 'object',
                 required: ['file'],
@@ -305,6 +316,7 @@ function activate(context) {
                 }
               }
             },
+            diff: { type: 'string', description: 'branch-matrix 使用的统一 diff 文本；由调用方提供，yt-code 不执行 Git' },
             maxFiles: { type: 'integer', minimum: 1, maximum: 500 },
             maxLines: { type: 'integer', minimum: 1, maximum: 2000 },
             maxBranchesPerFile: { type: 'integer', minimum: 1, maximum: 200 },
@@ -373,10 +385,7 @@ async function invokeAgentTool(name, args) {
   let value;
   if (name === 'yt_code_context') {
     const input = args && typeof args === 'object' ? args : {};
-    const root = resolvePair().root;
-    value = await workspaceModel.cachedWorkspaceResult(root, 'yt_code_context', input, async (snapshot) => tools.codeContextToolAsync(input, snapshot), {
-      full: String(input.detail || '').toLowerCase() === 'full'
-    });
+    value = await tools.codeContextToolAsync(input);
   }
   else if (name === 'yt_file_context') value = tools.fileContextTool(args);
   else if (name === 'yt_explain_preprocessor') value = tools.explainPreprocessorTool(args);

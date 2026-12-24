@@ -4,11 +4,9 @@ const fs = require('fs');
 const path = require('path');
 const os = require('os');
 const crypto = require('crypto');
-const { spawnSync } = require('child_process');
 const vscode = require('vscode');
 const loadShared = require('./load_shared');
 const { record: recordPerf, startTimer, elapsedMs } = loadShared('perf');
-const gitWorkspace = loadShared('git_workspace');
 const { resolveMacroRoot, parseFullMacroTable, getYtVersionText } = require('./macros');
 const { buildCodeContext, buildCodeContextAsync, readSource, compileCommandCovers } = require('./code_context');
 const { explainPreprocessor } = require('./preprocessor');
@@ -33,7 +31,7 @@ const {
 const { loadRootMap, saveRootMap } = require('./agent_store');
 const { selectImpactUnits } = require('./impact_plan');
 const jobs = require('./agent_jobs');
-const { bufferToText } = require('./encoding');
+const agentJobTools = loadShared('agent_job_tools');
 const { scanMacroImpact } = require('./macro_condition_scan');
 const { buildBranchMatrix } = require('./branch_matrix');
 const { resolveBranchScenarios, resolveScenarioTarget, rewriteAllDefinitions } = require('./scenario_context');
@@ -131,10 +129,9 @@ function lineArg(value, name) {
   return n;
 }
 
-/** 取上下文中的分支、机型、目标和工程，写入工具结果。 */
+/** 取上下文中的机型、目标和工程，写入工具结果。 */
 function briefConfig(context) {
   return {
-    branch: context.workspace.branch,
     flavor: context.configuration.flavor,
     target: context.configuration.target,
     project: context.configuration.project
@@ -149,8 +146,8 @@ function getCodeContextTool(args) {
 }
 
 /** 异步返回代码上下文摘要；返回结构与同步入口一致。 */
-async function getCodeContextToolAsync(args, sharedWorkspace) {
-  return codeContextView(await buildCodeContextAsync(activeRoot(), sharedWorkspace), args, {
+async function getCodeContextToolAsync(args) {
+  return codeContextView(await buildCodeContextAsync(activeRoot()), args, {
     defaultMacroNames: require('./lists').loadWorkspaceLists().macroKeys
   });
 }
@@ -164,9 +161,9 @@ function codeContextTool(args) {
 }
 
 /** 异步执行只读上下文查询；返回配置分析或代码上下文。 */
-async function codeContextToolAsync(args, sharedWorkspace) {
+async function codeContextToolAsync(args) {
   const action = String(args && args.action || 'context').trim();
-  if (action === 'context') return getCodeContextToolAsync(args, sharedWorkspace);
+  if (action === 'context') return getCodeContextToolAsync(args);
   if (action === 'configurations') return listConfigurationsTool(args);
   throw new Error('action 必须是 context 或 configurations');
 }
@@ -229,7 +226,6 @@ function fileContextTool(args) {
     readOnly: true,
     revision: context.revision,
     file: file,
-    repository: gitWorkspace.fileRepository(root, file),
     configuration: {
       flavor: variant.flavor,
       target: variant.target,
@@ -606,10 +602,7 @@ async function verifyCppTool(args) {
       checked, source.digest, afterSource.digest,
       checkedSignature, afterSignature, common
     );
-    const baselineInfo = settled.verified
-      ? await seedCppHeadBaseline(settled, args, root, file, settings, [entry])
-      : null;
-    return finishCppResult(settled, args, root, file, settings, { baselineInfo: baselineInfo });
+    return finishCppResult(settled, args, root, file, settings);
   }
 
   let context = buildCodeContext(root);
@@ -717,10 +710,7 @@ async function verifyCppTool(args) {
     checked, source.digest, afterSource.digest,
     checkedRevision, afterContext.revision, common
   );
-  const baselineInfo = settled.verified
-    ? await seedCppHeadBaseline(settled, args, root, file, settings, null)
-    : null;
-  return finishCppResult(settled, args, root, file, settings, { baselineInfo: baselineInfo });
+  return finishCppResult(settled, args, root, file, settings);
 }
 
 /** 汇总多组诊断数量。 */
@@ -877,55 +867,8 @@ function checkCppBaselineKey(file, revision, settings) {
   })).digest('hex');
 }
 
-/** 从 VS Code 的 git.path 设置取 Git 命令，未配置时返回 git。扩展宿主调用。 */
-function configuredGit() {
-  try {
-    const value = vscode.workspace.getConfiguration('git').get('path', '');
-    return String(value || 'git').trim() || 'git';
-  } catch (_) { return 'git'; }
-}
-
-/** 读取文件在 Git HEAD 中的解码文本，失败或文件未跟踪时返回 null。扩展宿主调用。 */
-function headFileText(root, file) {
-  const rel = path.relative(path.resolve(root), path.resolve(file)).replace(/\\/g, '/');
-  if (!rel || rel.startsWith('../')) return null;
-  const run = spawnSync(configuredGit(), ['show', 'HEAD:' + rel], {
-    cwd: root, windowsHide: true, encoding: null, maxBuffer: 8 * 1024 * 1024
-  });
-  if (!run || run.status !== 0 || !run.stdout || !run.stdout.length) return null;
-  return bufferToText(run.stdout).replace(/^\uFEFF/, '');
-}
-
-/** 首次检查没有基线时用 Git HEAD 旧文本生成基线，返回来源和耗时或 null。扩展宿主调用。 */
-async function seedCppHeadBaseline(result, args, root, file, settings, compileCommands) {
-  ensureImpactStores(root);
-  const revision = result && (result.checkedRevision || result.revision) || '';
-  const key = checkCppBaselineKey(file, revision, settings);
-  const baseline = rootMap(checkCppBaselineByRoot, root);
-  if (!result || !result.verified || baseline.has(key) || (args && args.seedBaseline === false)) return null;
-  const started = Date.now();
-  const oldText = headFileText(root, file);
-  const current = readSource(file);
-  if (oldText == null || !current.exists || oldText === current.text) return null;
-  let checked;
-  try {
-    checked = await runClangdCheck({
-      root: root, file: file, text: oldText,
-      command: settings.command, clangdArgs: settings.args, fallbackFlags: settings.fallbackFlags,
-      compileCommands: compileCommands || null, timeoutMs: args && args.timeoutMs
-    });
-  } catch (_) { return null; }
-  if (!checked || !checked.confirmed) return null;
-  const cleaned = dedupeDiagnosticNotes(checked.diagnostics || []);
-  const entries = diagnosticEntriesFromList(cleaned, file, 'file');
-  baseline.set(key, entries);
-  trimMap(baseline, CHECK_CPP_BASELINE_LIMIT);
-  try { saveRootMap(root, 'check-cpp-baseline.json', baseline); } catch (_) { /* 基线写失败忽略 */ }
-  return { source: 'git-head', seedMs: Date.now() - started, diagnostics: entries.length };
-}
-
 /** 给 check_cpp 结果补充持久化基线增量，并按需只显示新增诊断。扩展宿主调用。 */
-function finishCppResult(result, args, root, file, settings, options) {
+function finishCppResult(result, args, root, file, settings) {
   ensureImpactStores(root);
   const baseline = rootMap(checkCppBaselineByRoot, root);
   const revision = result && (result.checkedRevision || result.revision) || '';
@@ -947,9 +890,7 @@ function finishCppResult(result, args, root, file, settings, options) {
     trimMap(baseline, CHECK_CPP_BASELINE_LIMIT);
     try { saveRootMap(root, 'check-cpp-baseline.json', baseline); } catch (_) { /* 基线写失败不影响本次结果 */ }
   }
-  const seed = options && options.baselineInfo;
-  viewed.baselineSource = seed ? seed.source : (previous ? 'saved' : 'none');
-  if (seed) viewed.baselineSeed = { source: seed.source, seedMs: seed.seedMs, diagnostics: seed.diagnostics };
+  viewed.baselineSource = previous ? 'saved' : 'none';
   return viewed;
 }
 
@@ -1309,57 +1250,10 @@ function startImpactJob(args) {
   }, { root: root, extension: 'yt-code' });
 }
 
-/** 压缩后台任务结果，只保留类型、大小、顶层字段和少量摘要，完整结果需显式请求。 */
-function compactJobResult(value) {
-  return jobs.compactJobResult(value);
-}
-
-/** 统一执行后台任务 status、cancel、list，并默认压缩完整结果返回体积。扩展宿主调用。 */
+/** 执行 yt-code 自己的后台任务 status、cancel、list，并默认压缩完整结果。扩展宿主调用。 */
 function jobActionTool(args, rootOverride) {
-  const action = String(args && args.action || '').trim();
-  const detail = String(args && args.detail || 'summary');
   const root = rootOverride || activeRoot();
-  let value;
-  if (action === 'status') {
-    const id = args && args.jobId != null ? String(args.jobId) : '';
-    if (!id) throw new Error('status 需要 jobId');
-    const raw = jobs.jobStatus(root, id);
-    if (!raw) return { schema: 1, action, jobId: id, status: 'missing' };
-    if (detail === 'full') return raw;
-    const out = Object.assign({}, raw);
-    if (Object.prototype.hasOwnProperty.call(out, 'result')) {
-      out.resultSummary = compactJobResult(raw.result);
-      out.resultOmitted = true;
-      delete out.result;
-      out.next = { tool: 'yt_job', args: { action: 'status', jobId: id, detail: 'full' } };
-    }
-    if (out.error) out.error = String(out.error).slice(0, 500);
-    return out;
-  }
-  if (action === 'cancel') {
-    const id = args && args.jobId != null ? String(args.jobId) : '';
-    if (!id) throw new Error('cancel 需要 jobId');
-    const raw = jobs.cancelJob(root, id);
-    if (!raw) return { schema: 1, action, jobId: id, status: 'missing' };
-    const out = Object.assign({}, raw);
-    if (Object.prototype.hasOwnProperty.call(out, 'result')) {
-      out.resultSummary = compactJobResult(raw.result);
-      out.resultOmitted = true;
-      delete out.result;
-    }
-    if (out.error) out.error = String(out.error).slice(0, 500);
-    return out;
-  }
-  if (action === 'list') {
-    const raw = jobs.listJobs(root, args && args.limit);
-    value = raw.map((job) => ({
-      jobId: job.jobId, kind: job.kind, extension: job.extension, status: job.status,
-      phase: job.phase, cancelRequested: job.cancelRequested, updatedAt: job.updatedAt,
-      elapsedMs: job.elapsedMs, progress: job.progress && typeof job.progress === 'object' ? job.progress : null
-    }));
-    return { schema: 1, action, jobs: value };
-  }
-  throw new Error('未知 job action: ' + action);
+  return agentJobTools.jobAction(args, root, { extension: 'yt-code', toolName: 'yt_job' });
 }
 
 /** 用 clangd 查询定义、引用、头文件链接和调用层次，返回结构化位置。扩展宿主调用。 */
@@ -1419,49 +1313,51 @@ async function symbolContextTool(args) {
   }
 }
 
-/** 运行只读 Git 命令并返回解码文本，失败返回空串。扩展宿主和测试线程调用。 */
-function runGitText(root, args) {
-  const run = spawnSync(configuredGit(), args, {
-    cwd: root, windowsHide: true, encoding: null, maxBuffer: 16 * 1024 * 1024
-  });
-  if (!run || run.status !== 0 || !run.stdout) return '';
-  return bufferToText(run.stdout);
+/** 解码 Git quotePath 使用的双引号和八进制路径，返回普通文件路径。 */
+function unquoteGitPath(raw) {
+  if (!(raw.startsWith('"') && raw.endsWith('"'))) return raw;
+  const text = raw.slice(1, -1);
+  const bytes = [];
+  const escapes = { n: 10, t: 9, r: 13, b: 8, f: 12, v: 11, a: 7, '\\': 92, '"': 34 };
+  for (let i = 0; i < text.length;) {
+    if (text[i] !== '\\') {
+      const char = String.fromCodePoint(text.codePointAt(i));
+      bytes.push.apply(bytes, Buffer.from(char, 'utf8'));
+      i += char.length;
+      continue;
+    }
+    const next = text[i + 1] || '';
+    const octal = next >= '0' && next <= '7' ? text.slice(i + 1).match(/^[0-7]{1,3}/)[0] : '';
+    if (octal) {
+      bytes.push(parseInt(octal, 8));
+      i += 1 + octal.length;
+    } else {
+      bytes.push(Object.prototype.hasOwnProperty.call(escapes, next) ? escapes[next] : next.charCodeAt(0));
+      i += next ? 2 : 1;
+    }
+  }
+  return Buffer.from(bytes).toString('utf8');
 }
 
-/** 读取 Git 改动源文件及其当前文件改动行，返回文件列表和行号。扩展宿主调用。 */
-function gitChangedSourceLines(root, options) {
-  const opts = options || {};
-  const maxFiles = Math.max(1, Math.min(100, Number(opts.maxFiles) || 6));
-  const selected = Array.isArray(opts.files) && opts.files.length ?
-    new Set(opts.files.map((file) => {
-      const rel = path.relative(root, path.resolve(root, String(file))).replace(/\\/g, '/');
-      return process.platform === 'win32' ? rel.toLowerCase() : rel;
-    })) : null;
-  const tracked = runGitText(root, ['diff', '--name-only', '--diff-filter=ACMRT', 'HEAD', '--'])
-    .split(/\r?\n/).map((item) => item.trim()).filter(Boolean);
-  const untrackedSet = new Set(runGitText(root, ['ls-files', '--others', '--exclude-standard'])
-    .split(/\r?\n/).map((item) => item.trim()).filter(Boolean));
-  const files = Array.from(new Set(tracked.concat(Array.from(untrackedSet))))
-    .filter((item) => {
-      if (!C_LIKE_RE.test(item)) return false;
-      if (!selected) return true;
-      const key = process.platform === 'win32' ? item.toLowerCase() : item;
-      return selected.has(key);
-    }).slice(0, maxFiles);
+/** 从调用方提供的统一 diff 提取改动文件和新文件行号，不执行 Git。 */
+function unifiedDiffChanges(root, diffText, maxFiles) {
   const out = [];
-  for (const rel of files) {
-    const abs = path.resolve(root, rel);
+  const blocks = String(diffText || '').split(/(?=^diff --git )/m).filter((item) => item.trim());
+  for (const block of blocks) {
+    const plus = block.match(/^\+\+\+\s+(.+)$/m);
+    if (!plus) continue;
+    let raw = plus[1].trim().split('\t')[0];
+    raw = unquoteGitPath(raw);
+    if (raw === '/dev/null') continue;
+    raw = raw.replace(/^b\//, '').replace(/\\/g, '/');
+    const abs = path.resolve(root, raw);
+    const rel = path.relative(path.resolve(root), abs).replace(/\\/g, '/');
+    if (!rel || rel.startsWith('../') || path.isAbsolute(rel) || !C_LIKE_RE.test(rel)) continue;
     const source = readSource(abs);
     if (!source.exists) continue;
-    const lineCount = source.text.split(/\r?\n/).length;
-    let lines = [];
-    if (untrackedSet.has(rel)) {
-      lines = Array.from({ length: Math.min(lineCount, 10000) }, (_, index) => index + 1);
-    } else {
-      const diff = runGitText(root, ['diff', '--unified=0', 'HEAD', '--', rel]);
-      lines = parseDiffChangedLines(diff, lineCount);
-    }
-    if (lines.length) out.push({ file: abs, relative: rel.replace(/\\/g, '/'), lines: lines });
+    const lines = parseDiffChangedLines(block, source.text.split(/\r?\n/).length);
+    if (lines.length) out.push({ file: abs, relative: rel, lines: lines });
+    if (out.length >= maxFiles) break;
   }
   return out;
 }
@@ -1501,13 +1397,26 @@ function explicitBranchChanges(root, changes) {
   return out;
 }
 
-/** 根据 Git 改动行定位变化函数，并用 clangd 查询引用、调用者和受影响文件。扩展宿主调用。 */
+/** 取得调用方提供的改动集，优先 changes，其次统一 diff；不读取 Git 工作区。 */
+function explicitImpactChanges(root, args, limit) {
+  const input = args || {};
+  const maxFiles = Math.max(1, Math.min(100, Number(limit) || 6));
+  if (Array.isArray(input.changes) && input.changes.length) {
+    return explicitBranchChanges(root, input.changes).slice(0, maxFiles);
+  }
+  if (typeof input.diff === 'string' && input.diff.trim()) {
+    return unifiedDiffChanges(root, input.diff, maxFiles);
+  }
+  throw new Error('changes 或 diff 不能为空；yt-code 不读取 Git 工作区');
+}
+
+/** 根据显式改动行定位变化函数，并用 clangd 查询引用、调用者和受影响文件。扩展宿主调用。 */
 async function symbolImpactTool(args) {
   const root = activeRoot();
   const opts = { flavor: args && args.flavor, target: args && args.target };
   const maxFiles = Math.max(1, Math.min(20, Number(args && args.maxFiles) || 6));
   const maxFunctions = Math.max(1, Math.min(32, Number(args && args.maxFunctions) || 8));
-  const changed = gitChangedSourceLines(root, { maxFiles: maxFiles });
+  const changed = explicitImpactChanges(root, args, maxFiles);
   const settings = clangdSettings(root);
   const functions = [];
   const errors = [];
@@ -1647,12 +1556,11 @@ function branchMatrixTool(args) {
   const input = args || {};
   const root = activeRoot();
   const maxFiles = Math.max(1, Math.min(100, Number(input.maxFiles) || 20));
-  const changes = Array.isArray(input.changes) ?
-    explicitBranchChanges(root, input.changes) :
-    gitChangedSourceLines(root, {
-      maxFiles: maxFiles,
-      files: input.files
-    });
+  let changes = explicitImpactChanges(root, input, maxFiles);
+  if (Array.isArray(input.files) && input.files.length) {
+    const selected = new Set(input.files.map((file) => String(file).replace(/\\/g, '/')));
+    changes = changes.filter((item) => selected.has(item.relative));
+  }
   const lists = require('./lists').loadWorkspaceLists();
   let settings = {};
   try { settings = loadShared('yt_settings').load(root) || {}; } catch (_) { settings = {}; }
@@ -1758,8 +1666,9 @@ function contextBriefTool(args) {
   const input = args || {};
   const root = activeRoot();
   const context = buildCodeContext(root);
-  const changed = gitChangedSourceLines(root, { maxFiles: 20 })
-    .map((item) => ({ relative: item.relative, lines: item.lines }));
+  const changed = Array.isArray(input.changes) || typeof input.diff === 'string'
+    ? explicitImpactChanges(root, input, 20).map((item) => ({ relative: item.relative, lines: item.lines }))
+    : [];
   let settings = {};
   try { settings = loadShared('yt_settings').load(root) || {}; } catch (_) { settings = {}; }
   const scenarios = settings.code && settings.code.branchMatrix &&
@@ -1784,13 +1693,12 @@ function contextBriefTool(args) {
     root: root,
     generatedAt: generatedAt,
     project: {
-      branch: context.workspace && context.workspace.branch || '',
       flavor: context.configuration.flavor,
       target: context.configuration.target,
       compileCurrent: context.compileCommands.current,
       entries: context.compileCommands.entries
     },
-    gitChanges: changed,
+    changes: changed,
     scenarios: scenarios,
     notes: Array.isArray(input.notes) ? input.notes : [],
     reports: reports
@@ -1805,7 +1713,7 @@ function contextBriefTool(args) {
     generatedAt: generatedAt,
     summary: {
       notes: Array.isArray(input.notes) ? input.notes.length : 0,
-      gitFiles: changed.length,
+      changes: changed.length,
       scenarios: scenarios.length,
       reports: reports.length
     }
@@ -1918,6 +1826,8 @@ module.exports = {
   checkImpactTool,
   startImpactJob,
   jobActionTool,
+  unifiedDiffChanges,
+  explicitImpactChanges,
   symbolContextTool,
   symbolImpactTool,
   macroImpactTool,

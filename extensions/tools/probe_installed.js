@@ -62,7 +62,7 @@ function toolNames(dir) {
   const names = [];
   for (const file of installedSources(dir)) {
     const text = fs.readFileSync(file, 'utf8');
-    const re = /\b(?:name:\s*|tool\(\s*)['"](yt_[a-z0-9_]+)['"]/g;
+    const re = /\b(?:name:\s*|tool\(\s*|toolDefinition\(\s*)['"](yt_[a-z0-9_]+)['"]/g;
     let match;
     while ((match = re.exec(text))) if (names.indexOf(match[1]) < 0) names.push(match[1]);
   }
@@ -112,7 +112,10 @@ async function representativeInvoker() {
 }
 
 async function main() {
-  const mcp = require(path.join(packageRoot, 'src', 'shared', 'agent_mcp'));
+  const packagedMcp = path.join(packageRoot, 'src', 'shared', 'agent_mcp.js');
+  const mcp = fs.existsSync(packagedMcp)
+    ? require(packagedMcp)
+    : require(path.join(packageRoot, 'src', 'load_shared'))('agent_mcp');
   const entry = await representativeInvoker();
   const names = toolNames(packageRoot);
   const tools = names.map((name) => ({
@@ -135,8 +138,13 @@ async function main() {
     const result = called.json && called.json.result;
     if (called.status !== 200 || !result || result.isError) throw new Error('代表性只读调用失败: ' + called.raw);
     const payload = JSON.parse(result.content[0].text);
-    if (!payload.workspaceRevision || !payload.generatedAt || typeof payload.cached !== 'boolean' || typeof payload.partial !== 'boolean') {
-      throw new Error('代表性结果缺少统一状态字段');
+    const withWorkspaceMetadata = packageName === 'yt-native' || packageName === 'yt-gitmodules';
+    if (withWorkspaceMetadata) {
+      if (!payload.workspaceRevision || !payload.generatedAt || typeof payload.cached !== 'boolean' || typeof payload.partial !== 'boolean') {
+        throw new Error('代表性结果缺少统一状态字段');
+      }
+    } else if (payload.workspaceRevision || payload.generatedAt || Object.prototype.hasOwnProperty.call(payload, 'partial')) {
+      throw new Error(packageName + ' 的代表性结果不应附加 Git 工作区元数据');
     }
     const bad = await mcp.handleMcp({
       jsonrpc: '2.0', id: 4, method: 'tools/call', params: { name: entry.tool, arguments: {} }
@@ -144,8 +152,10 @@ async function main() {
     if (!bad.body || !bad.body.result || bad.body.result.structuredContent.error.code !== 'YT_DELIVERY_PROBE') {
       throw new Error('MCP 错误响应缺少稳定错误码');
     }
-    return { tool: entry.tool, tools: listedNames, workspaceRevision: payload.workspaceRevision,
-      cached: payload.cached, partial: payload.partial, errorCode: bad.body.result.structuredContent.error.code };
+    return { tool: entry.tool, tools: listedNames, workspaceMetadata: withWorkspaceMetadata,
+      workspaceRevision: payload.workspaceRevision || null,
+      cached: payload.cached === true, partial: payload.partial === true,
+      errorCode: bad.body.result.structuredContent.error.code };
   } finally {
     try { session.server.close(); } catch (_) { /* 已关闭 */ }
   }

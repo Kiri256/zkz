@@ -5,15 +5,12 @@ const path = require('path');
 const crypto = require('crypto');
 const { loadMacroTable } = require('./macros');
 const {
-  readHeadName,
   readCompileCommandsStamp,
-  isCompileCommandsBranchStale,
   isCompileCommandsLayoutStale
 } = require('./cc_stamp');
 const { resolveKeilLayout } = require('./compile_commands');
 const { lastCompileRefresh } = require('./refresh_controller');
 const { bufferToText } = require('./encoding');
-const gitWorkspace = require('./load_shared')('git_workspace');
 
 /** 计算 UTF-8 文本的 SHA-1 摘要。 */
 function sha1(text) {
@@ -90,7 +87,7 @@ function readSource(file) {
 }
 
 /** 汇总编译数据库的内容、标记和当前可用原因。 */
-function compileCommandsInfo(root, layout, branch, branchStale, layoutStale, projectDigest) {
+function compileCommandsInfo(root, layout, layoutStale, projectDigest) {
   const file = path.join(root, 'compile_commands.json');
   const info = fileInfo(file);
   const stamp = readCompileCommandsStamp(root);
@@ -98,7 +95,6 @@ function compileCommandsInfo(root, layout, branch, branchStale, layoutStale, pro
   if (!info.exists) reasons.push('missing');
   if (info.exists && !stamp) reasons.push('missing-stamp');
   if (info.exists && stamp && stamp.version !== 2) reasons.push('stamp-outdated');
-  if (info.exists && branchStale) reasons.push('branch-mismatch');
   if (info.exists && layoutStale) reasons.push('configuration-mismatch');
   if (info.exists && stamp && !stamp.flavor) reasons.push('stamp-missing-layout');
   if (info.exists && stamp && !stamp.projectDigest) reasons.push('stamp-missing-project');
@@ -131,7 +127,6 @@ function compileCommandsInfo(root, layout, branch, branchStale, layoutStale, pro
     entries: entries,
     parseError: parseError || null,
     stamp: stamp ? {
-      branch: stamp.branch || '',
       flavor: stamp.flavor || '',
       target: stamp.target || '',
       project: stamp.project || '',
@@ -139,7 +134,6 @@ function compileCommandsInfo(root, layout, branch, branchStale, layoutStale, pro
       outputDigest: stamp.outputDigest || ''
     } : null,
     expected: layout ? {
-      branch: branch,
       flavor: layout.flavor || '',
       target: layout.defaultTarget || ''
     } : null,
@@ -172,14 +166,13 @@ function macroContext(root) {
 }
 
 /** 生成供 agent 查询的一份只读代码上下文；revision 随配置、宏和编译数据库内容变化。 */
-function codeContextFrom(resolvedRoot, layout, layoutError, branch, submoduleState) {
+function codeContextFrom(resolvedRoot, layout, layoutError) {
   const revisionRoot = process.platform === 'win32' ? resolvedRoot.toLowerCase() : resolvedRoot;
-  const branchStale = isCompileCommandsBranchStale(resolvedRoot);
   const layoutStale = isCompileCommandsLayoutStale(resolvedRoot);
   const projectFile = layout && layout.projectFile ? layout.projectFile : '';
   const projectExists = !!projectFile && fs.existsSync(projectFile);
   const digest = projectExists ? projectDigest(projectFile) : '';
-  const cc = compileCommandsInfo(resolvedRoot, layout, branch, branchStale, layoutStale, digest);
+  const cc = compileCommandsInfo(resolvedRoot, layout, layoutStale, digest);
   const macros = macroContext(resolvedRoot);
   if (!projectExists && cc.current) {
     cc.current = false;
@@ -187,30 +180,19 @@ function codeContextFrom(resolvedRoot, layout, layoutError, branch, submoduleSta
   }
   const revision = sha1(stableStringify({
     root: revisionRoot,
-    branch: branch,
     flavor: layout && layout.flavor || '',
     target: layout && layout.defaultTarget || '',
     project: projectFile,
     projectDigest: digest,
     macros: { key: macros.key, values: macros.values },
-    compileCommands: { digest: cc.digest, stamp: cc.stamp },
-    submodules: submoduleState.submodules.map((item) => ({
-      path: item.path, gitlink: item.gitlink, head: item.head,
-      initialized: item.initialized, dirty: item.dirty, state: item.state
-    }))
+    compileCommands: { digest: cc.digest, stamp: cc.stamp }
   }));
   return {
     schema: 1,
     readOnly: true,
     revision: revision,
     workspace: {
-      root: resolvedRoot,
-      branch: branch,
-      submodules: submoduleState.submodules.map((item) => ({
-        path: item.path, absolutePath: item.absolutePath, declaredBranch: item.declaredBranch,
-        gitlink: item.gitlink, head: item.head, branch: item.branch, initialized: item.initialized,
-        dirty: item.dirty, changed: item.changed, matchesPin: item.matchesPin, state: item.state
-      }))
+      root: resolvedRoot
     },
     configuration: {
       flavor: layout && layout.flavor || '',
@@ -227,26 +209,16 @@ function codeContextFrom(resolvedRoot, layout, layoutError, branch, submoduleSta
 /** 同步生成代码上下文；保留给同步调用方，返回完整上下文对象。 */
 function buildCodeContext(root) {
   const resolvedRoot = path.resolve(String(root || ''));
-  const branch = readHeadName(resolvedRoot);
   let layout = null;
   let layoutError = '';
   try { layout = resolveKeilLayout(resolvedRoot); }
   catch (e) { layoutError = String(e && e.message ? e.message : e); }
-  const submoduleState = gitWorkspace.submoduleSnapshot(resolvedRoot);
-  return codeContextFrom(resolvedRoot, layout, layoutError, branch, submoduleState);
+  return codeContextFrom(resolvedRoot, layout, layoutError);
 }
 
-/** 异步生成代码上下文；并发读取子模块后返回与同步版本相同的结构。 */
-async function buildCodeContextAsync(root, sharedWorkspace) {
-  const resolvedRoot = path.resolve(String(root || ''));
-  const branch = readHeadName(resolvedRoot);
-  let layout = null;
-  let layoutError = '';
-  try { layout = resolveKeilLayout(resolvedRoot); }
-  catch (e) { layoutError = String(e && e.message ? e.message : e); }
-  const submoduleState = sharedWorkspace && sharedWorkspace.submodules
-    ? sharedWorkspace.submodules : await gitWorkspace.submoduleSnapshotAsync(resolvedRoot);
-  return codeContextFrom(resolvedRoot, layout, layoutError, branch, submoduleState);
+/** 异步生成代码上下文；保留异步入口，结果与同步版本一致。 */
+async function buildCodeContextAsync(root) {
+  return buildCodeContext(root);
 }
 
 /** 某个绝对文件是否直接出现在 compile_commands 中；头文件允许由 clangd 推导线。 */

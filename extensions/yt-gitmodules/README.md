@@ -1,6 +1,6 @@
 # yt Gitmodules
 
-yt 工具族的子模块流程入口，管理产品仓 Gitlink、组件开发分支和版本固定，并与其他 yt 扩展共用同一份仓库与组件依赖模型。
+yt 工具族的子模块流程入口，管理产品仓 Gitlink、组件开发分支和版本固定，并与 `yt-native` 共用仓库与组件依赖模型。
 
 命令前缀为 `yt-gitmodules.*`，MCP 服务名为 `yt-gitmodules`，工具名使用 `yt_gitmodules_*` 前缀。
 
@@ -51,7 +51,7 @@ yt 工具族的子模块流程入口，管理产品仓 Gitlink、组件开发分
 
 组件映射只允许 `path`、`branchPrefix`、`tagPrefix`、`branchPattern`、`tagPattern` 和 `required`，不能记录提交、标签或版本；实际版本始终由产品仓提交中的 Gitlink 决定。
 
-`git_workspace.js` 是四个 yt 扩展共用的只读事实模型，提供仓库根、组件路径、已提交和暂存 Gitlink、实际提交、分支与脏状态。Gitmodules 扩展负责分支和固定策略，另外三个扩展消费同一事实模型，但不依赖本扩展常驻运行。
+`git_workspace.js` 供 `yt-native` 和 `yt-gitmodules` 使用的只读事实模型，提供仓库根、组件路径、已提交和暂存 Gitlink、实际提交、分支与脏状态。`yt-code`、`yt-keil` 的核心 MCP 不以该模型为前提。
 
 ## 命令行
 

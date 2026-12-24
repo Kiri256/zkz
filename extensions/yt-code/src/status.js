@@ -10,8 +10,7 @@ const { resolveKeilLayout } = require('./compile_commands');
 const { requestCompileCommands } = require('./refresh_controller');
 const { switchFlavor, normalizeFlavor } = require('./flavor_switch');
 const { buildCodeContext } = require('./code_context');
-const { readHeadName, isCompileCommandsBranchStale, isCompileCommandsLayoutStale } = require('./cc_stamp');
-const { startHeadWatch } = require('./head_watch');
+const { isCompileCommandsLayoutStale } = require('./cc_stamp');
 const {
   findYtVersion,
   isYtVersionPath,
@@ -42,11 +41,7 @@ let gRefreshInFlight = false;
 let gRefreshQueued = false;
 let gYtWatchSuppressUntil = 0;
 let gYtWatchSuppressPath = '';
-let gHeadSync = false;
 let bar = null;
-let gLastHeadHandled = '';
-let gLastHeadAt = 0;
-let gCcPromptedBranch = '';
 let gFlavorWatch = null;
 let gFlavorRoot = '';
 let gLayoutKey = '';
@@ -100,11 +95,8 @@ function shouldTrackCc(root) {
 function ccStaleTip(root) {
   const cc = path.join(root, 'compile_commands.json');
   if (!fs.existsSync(cc)) return '还没有 compile_commands';
-  const branch = isCompileCommandsBranchStale(root);
   const layout = isCompileCommandsLayoutStale(root);
-  if (branch && layout) return 'compile_commands 未跟上当前分支和机型';
   if (layout) return 'compile_commands 未跟上当前机型';
-  if (branch) return 'compile_commands 未跟上当前分支';
   return 'compile_commands 可用';
 }
 
@@ -115,9 +107,8 @@ function refreshCcBadge() {
     bar.setCc(false, false, '');
     return;
   }
-  const branch = isCompileCommandsBranchStale(root);
   const layout = isCompileCommandsLayoutStale(root);
-  bar.setCc(true, branch || layout, ccStaleTip(root));
+  bar.setCc(true, layout, ccStaleTip(root));
 }
 
 /** 让用户选择 F429 或 H750，返回选中的内部机型名或空串。 */
@@ -152,9 +143,7 @@ async function switchFlavorCommand(arg) {
   return result;
 }
 
-function maybePromptCcFail(branch, err) {
-  if (branch && gCcPromptedBranch === branch) return;
-  if (branch) gCcPromptedBranch = branch;
+function maybePromptCcFail(err) {
   const msg = String(err && err.message ? err.message : err);
   void vscode.window.showWarningMessage(
     'compile_commands 自动刷新失败: ' + msg,
@@ -164,12 +153,11 @@ function maybePromptCcFail(branch, err) {
   });
 }
 
-async function autoRefreshCc(root, branch, opts) {
+async function autoRefreshCc(root, opts) {
   if (!shouldTrackCc(root)) return;
   const missing = !fs.existsSync(path.join(root, 'compile_commands.json'));
-  const onBranch = !!(opts && opts.branch);
   const onLayout = !!(opts && opts.layout);
-  if (!missing && !onBranch && !onLayout) {
+  if (!missing && !onLayout) {
     refreshCcBadge();
     return;
   }
@@ -177,45 +165,20 @@ async function autoRefreshCc(root, branch, opts) {
   try {
     const run = () => requestCompileCommands(root, { log: log });
     if (opts && opts.notify) {
-      const title = onBranch
-        ? 'yt-code：检测到分支切换，正在刷新 compile_commands'
-        : 'yt-code：机型已切换，正在刷新 compile_commands';
       await vscode.window.withProgress({
         location: vscode.ProgressLocation.Notification,
-        title: title,
+        title: 'yt-code：机型已切换，正在刷新 compile_commands',
         cancellable: false
       }, run);
     } else {
       await run();
     }
-    gCcPromptedBranch = '';
   } catch (e) {
     log('compile_commands auto refresh failed: ' + String(e && e.message ? e.message : e));
-    maybePromptCcFail(branch, e);
+    maybePromptCcFail(e);
   } finally {
     refreshCcBadge();
   }
-}
-
-async function onHeadChanged(payload) {
-  const root = (payload && payload.root) || projectRoot();
-  const to = (payload && payload.to) ? String(payload.to) : readHeadName(root);
-  if (!to) return;
-  const now = Date.now();
-  if (to === gLastHeadHandled && (now - gLastHeadAt) < 2000) return;
-  gLastHeadHandled = to;
-  gLastHeadAt = now;
-
-  gHeadSync = true;
-  suppressYtVersionWatch('', 5000);
-  try {
-    await syncYtMacros({ reason: 'checkout', prompt: true });
-  } finally {
-    gHeadSync = false;
-    suppressYtVersionWatch('', 2000);
-    refreshStatus();
-  }
-  void autoRefreshCc(root, to, { notify: true, branch: true });
 }
 
 function adoptSeenMacros(macros) {
@@ -223,7 +186,6 @@ function adoptSeenMacros(macros) {
 }
 
 function alignYtMacroBaseline(macros) {
-  if (gHeadSync) return false;
   if (!macros || typeof macros !== 'object') return false;
   const changed = Object.keys(gLastMacros).length
     ? diffMacroValues(gLastMacros, macros)
@@ -242,7 +204,6 @@ async function refreshCompileCommands() {
     await withProgress('Refresh compile_commands', () =>
       requestCompileCommands(root, { log: log })
     );
-    gCcPromptedBranch = '';
   } catch (e) {
     refreshCcBadge();
     throw e;
@@ -274,9 +235,6 @@ async function syncYtMacros(opts) {
   const changedAll = Object.keys(gLastMacros).length ? diffMacroValues(gLastMacros, macros) : [];
   // 折叠用全量。索引只在 yt_version.h 的宏变了之后询问，同意才整份清空。
   const changed = changedAll.filter((k) => isTrackedMacro(k));
-  if (gHeadSync && reason !== 'checkout' && reason !== 'save' && reason !== 'disk') {
-    return { changed: changed, updated: false };
-  }
   adoptSeenMacros(macros);
 
   if (changedAll.length) {
@@ -502,34 +460,21 @@ function activate(context) {
   };
   const clangdWatcher = vscode.workspace.createFileSystemWatcher('**/.clangd');
 
-  let headSub = null;
-  let headRepo = '';
-  const stopHead = () => {
-    if (!headSub) return;
-    try { headSub.dispose(); } catch (_) { /* ignore */ }
-    headSub = null;
-  };
-  const bindHead = (filePath) => {
+  let projectWatchRoot = '';
+  const bindProjectWatch = (filePath) => {
     const next = projectRoot(filePath);
-    if (next === headRepo && headSub) return;
-    stopHead();
-    headRepo = next || '';
-    if (!headRepo) {
+    if (next === projectWatchRoot) return;
+    projectWatchRoot = next || '';
+    if (!projectWatchRoot) {
       bindFlavorWatch('');
       return;
     }
-    const branchStale = isCompileCommandsBranchStale(headRepo);
-    const layoutStale = isCompileCommandsLayoutStale(headRepo);
-    if (branchStale || layoutStale) {
-      const hasFile = fs.existsSync(path.join(headRepo, 'compile_commands.json'));
-      void autoRefreshCc(
-        headRepo,
-        readHeadName(headRepo),
-        hasFile ? { branch: branchStale, layout: layoutStale, notify: true } : undefined
-      );
+    const layoutStale = isCompileCommandsLayoutStale(projectWatchRoot);
+    if (layoutStale) {
+      const hasFile = fs.existsSync(path.join(projectWatchRoot, 'compile_commands.json'));
+      void autoRefreshCc(projectWatchRoot, hasFile ? { layout: true, notify: true } : undefined);
     }
-    bindFlavorWatch(headRepo);
-    headSub = startHeadWatch(null, headRepo, (payload) => onHeadChanged(payload));
+    bindFlavorWatch(projectWatchRoot);
   };
 
   const layoutKey = (root) => {
@@ -567,7 +512,7 @@ function activate(context) {
             return;
           }
         } catch (_) { /* 无法确认时按原路径自动刷新 */ }
-        void autoRefreshCc(current, readHeadName(current), { layout: true, notify: true });
+        void autoRefreshCc(current, { layout: true, notify: true });
       }, 400);
     };
     gFlavorWatch = vscode.Disposable.from(
@@ -579,15 +524,15 @@ function activate(context) {
 
   context.subscriptions.push(
     vscode.workspace.onDidChangeWorkspaceFolders(() => {
-      bindHead();
+      bindProjectWatch();
       refreshStatus();
     }),
     vscode.window.onDidChangeActiveTextEditor((ed) => {
       const uri = ed && ed.document && ed.document.uri;
       if (!uri || uri.scheme !== 'file') return;
       const next = projectRoot(uri.fsPath);
-      if (next === headRepo) return;
-      bindHead(uri.fsPath);
+      if (next === projectWatchRoot) return;
+      bindProjectWatch(uri.fsPath);
       refreshStatus();
     }),
     vscode.workspace.onDidSaveTextDocument((doc) => {
@@ -616,8 +561,6 @@ function activate(context) {
           gFlavorWatch = null;
         }
         if (gRefreshTimer) clearTimeout(gRefreshTimer);
-        gHeadSync = false;
-        stopHead();
         if (bar) bar.dispose();
         bar = null;
       }
@@ -626,7 +569,7 @@ function activate(context) {
 
   refreshStatus();
   refreshCcBadge();
-  bindHead();
+  bindProjectWatch();
 }
 
 function deactivate() {

@@ -6,9 +6,11 @@ alwaysApply: false
 
 # 扩展
 
-现有扩展各自独立：`yt-native`（编码与编烧树）、`yt-code`（宏表、折叠、clangd）、`yt-keil`（UV4、J-Link、Cortex-Debug）、`yt-gitmodules`（子模块流程与产品组合策略）。扩展之间只走公开命令。工程根、Keil 布局、工程根解析、设置、Git 子模块事实模型和代理 MCP 协议在 `extensions/shared/`；四个扩展统一消费 `shared/git_workspace.js`，子模块策略留在 `yt-gitmodules`。四个扩展各自注册自己的 MCP：`yt-native`、`yt-keil`、`yt-code`、`yt-gitmodules`。Cursor 写在该工程的 `.cursor/mcp.json`，VS Code 写在 `.vscode/mcp.json`，每个工作区一份；同一地址同时写项目 `.codex/config.toml` 的 `# >>> yt mcp <名>` 托管块。端口变化替换托管块，其他配置和同名手写表不覆盖，停用去块。每个窗口按工作区听自己的端口，端口被占就顺延。四个扩展源码用同目录的 `load_shared.js`：`loadShared('模块名')`。这个函数从本文件所在目录向上找 `shared/<名>.js`。源码树命中 `extensions/shared/`，装进扩展后命中 `src/shared/`。四份 `src/load_shared.js` 内容相同。
+现有扩展各自独立：`yt-native`（编码与编烧树）、`yt-code`（宏表、折叠、clangd）、`yt-keil`（UV4、J-Link、Cortex-Debug）、`yt-gitmodules`（子模块流程与产品组合策略）。扩展之间只走公开命令。工程根、Keil 布局、工程根解析、设置、Git 子模块事实模型和代理 MCP 协议在 `extensions/shared/`；`yt-native` 和 `yt-gitmodules` 消费 `shared/git_workspace.js`，子模块策略留在 `yt-gitmodules`；`yt-code`、`yt-keil` 的核心 MCP 不消费该 Git 模型。四个扩展各自注册自己的 MCP：`yt-native`、`yt-keil`、`yt-code`、`yt-gitmodules`。后台任务由启动它的扩展注册查询、取消和列表工具，其他扩展不代理；公共任务存储和工具实现留在 `shared/agent_jobs.js`、`shared/agent_job_tools.js`，每次查询按扩展名隔离。Cursor 写在该工程的 `.cursor/mcp.json`，VS Code 写在 `.vscode/mcp.json`，每个工作区一份；同一地址同时写项目 `.codex/config.toml` 的 `# >>> yt mcp <名>` 托管块。端口变化替换托管块，其他配置和同名手写表不覆盖，停用去块。每个窗口按工作区听自己的端口，端口被占就顺延。四个扩展源码用同目录的 `load_shared.js`：`loadShared('模块名')`。这个函数从本文件所在目录向上找 `shared/<名>.js`。源码树命中 `extensions/shared/`，装进扩展后命中 `src/shared/`。四份 `src/load_shared.js` 内容相同。
 
 打包不再改写 require。`src/` 里直接 `require('../../shared/...')` 或 `require('./shared/...')` 时打包失败。`extensions/package_*.py` 自动收集 `src/` 文件，并按 `loadShared('名')` 把共享文件拷进 vsix 的 `src/shared/`；共享文件里 `require('./别的')` 的依赖一并拷走。不要向 `src/` 放临时或测试文件。测试只在仓库里跑，仍可 `require('../../shared/<名>')`。
+
+`yt-code`、`yt-keil` 的核心 MCP 功能不得调用 Git，也不得依赖 `yt-gitmodules` MCP 常驻：代码影响分析改动行由调用方通过 `changes` 或 `diff` 传入，构建有效性按工程、配置和源码内容摘要判断。`yt-native` 的编码过滤器和 `yt-gitmodules` 的分支、子模块、版本固定可以继续直接使用 Git；共享 Git 模型不得重新成为代码分析和构建判断的前置条件。
 
 ## 缓存
 

@@ -484,6 +484,7 @@ function startAgentBridge(vscode, context, spec) {
   const name = spec && spec.name;
   const tools = (spec && spec.tools) || [];
   const invokeSource = spec && spec.invoke;
+  const workspaceMetadata = !spec || spec.workspaceMetadata !== false;
   const roots = spec && Array.isArray(spec.roots)
     ? spec.roots.map((root) => String(root || '').trim()).filter(Boolean).map((root) => path.resolve(root))
     : workspaceProjectRoots(vscode);
@@ -497,7 +498,7 @@ function startAgentBridge(vscode, context, spec) {
     const raw = wrapped ? returned.text : returned;
     let parsed = null;
     try { parsed = JSON.parse(String(raw)); } catch (_) { /* 非 JSON 工具结果原样返回 */ }
-    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return returned;
+    if (!workspaceMetadata || !parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return returned;
     try {
       const snapshot = await workspaceModel.getWorkspaceSnapshot(roots[0]);
       const decorated = workspaceModel.attachMetadata(parsed, snapshot, {

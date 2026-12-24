@@ -92,31 +92,6 @@ test('unsupported syntax is false not a partial value', () => {
   assert.strictEqual(evalPpExpr("FLAGS == 'x'", { FLAGS: '1' }), false);
 });
 
-test('readHeadName ignores same-branch commit and undo', () => {
-  const os = require('os');
-  const path = require('path');
-  const fs = require('fs');
-  const { readHeadName } = require('../src/cc_stamp');
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'yt-headname-'));
-  const git = path.join(root, '.git');
-  const oid = '0123456789abcdef0123456789abcdef01234567';
-  const next = 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
-  try {
-    fs.mkdirSync(path.join(git, 'refs', 'heads'), { recursive: true });
-    fs.writeFileSync(path.join(git, 'refs', 'heads', 'main'), oid + '\n', 'utf8');
-    fs.writeFileSync(path.join(git, 'HEAD'), 'ref: refs/heads/main\n', 'utf8');
-    assert.strictEqual(readHeadName(root), 'refs/heads/main');
-    fs.writeFileSync(path.join(git, 'refs', 'heads', 'main'), next + '\n', 'utf8');
-    assert.strictEqual(readHeadName(root), 'refs/heads/main');
-    fs.writeFileSync(path.join(git, 'HEAD'), 'ref: refs/heads/dev\n', 'utf8');
-    assert.strictEqual(readHeadName(root), 'refs/heads/dev');
-    fs.writeFileSync(path.join(git, 'HEAD'), next + '\n', 'utf8');
-    assert.strictEqual(readHeadName(root), 'detached');
-  } finally {
-    fs.rmSync(root, { recursive: true, force: true });
-  }
-});
-
 test('loadMacroTable reuses disk cache until mtime changes', () => {
   const os = require('os');
   const path = require('path');
@@ -619,55 +594,28 @@ test('keil layout defaults to h750 when both projects exist', () => {
   }
 });
 
-test('compile_commands stamp follows the branch, not the commit', () => {
+test('compile_commands stamp follows layout without reading Git branches', () => {
   const os = require('os');
   const path = require('path');
   const fs = require('fs');
-  const {
-    isCompileCommandsBranchStale, writeCompileCommandsStamp
-  } = require('../src/cc_stamp');
+  const { writeCompileCommandsStamp, isCompileCommandsLayoutStale } = require('../src/cc_stamp');
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'yt-cc-'));
-  const git = path.join(dir, '.git');
-  const main = path.join(git, 'refs', 'heads', 'main');
-  const oid = '0123456789abcdef0123456789abcdef01234567';
-  const next = 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
   try {
-    assert.ok(isCompileCommandsBranchStale(dir));
-    fs.mkdirSync(path.dirname(main), { recursive: true });
-    fs.writeFileSync(main, oid + '\n', 'utf8');
-    fs.writeFileSync(path.join(git, 'HEAD'), 'ref: refs/heads/main\n', 'utf8');
+    fs.mkdirSync(path.join(dir, 'Project', 'MDK-ARM(uV4)'), { recursive: true });
+    fs.mkdirSync(path.join(dir, 'H750', 'Projects', 'MDK-ARM'), { recursive: true });
+    fs.writeFileSync(path.join(dir, 'Project', 'MDK-ARM(uV4)', 'b_01.uvproj'), '<Project/>', 'utf8');
+    fs.writeFileSync(path.join(dir, 'H750', 'Projects', 'MDK-ARM', 'H750_N.uvprojx'), '<Project/>', 'utf8');
     fs.writeFileSync(path.join(dir, 'compile_commands.json'), '[]\n', 'utf8');
-    assert.ok(isCompileCommandsBranchStale(dir));
-    writeCompileCommandsStamp(dir);
-    const stamp = JSON.parse(fs.readFileSync(path.join(dir, '.yt', 'run', 'compile-commands-stamp.json'), 'utf8'));
-    assert.strictEqual(stamp.branch, 'refs/heads/main');
-    assert.ok(!Object.prototype.hasOwnProperty.call(stamp, 'head'));
-    assert.ok(!isCompileCommandsBranchStale(dir));
-    fs.writeFileSync(main, next + '\n', 'utf8');
-    assert.ok(!isCompileCommandsBranchStale(dir));
-    fs.writeFileSync(path.join(git, 'HEAD'), 'ref: refs/heads/other\n', 'utf8');
-    assert.ok(isCompileCommandsBranchStale(dir));
-    fs.writeFileSync(path.join(dir, '.yt', 'run', 'compile-commands-stamp.json'), JSON.stringify({
-      version: 1,
-      head: oid
-    }) + '\n', 'utf8');
-    fs.writeFileSync(path.join(git, 'HEAD'), 'ref: refs/heads/main\n', 'utf8');
-    assert.ok(isCompileCommandsBranchStale(dir));
     const { set } = require('../../shared/yt_settings');
-    const { isCompileCommandsLayoutStale } = require('../src/cc_stamp');
     set(dir, '', 'flavor', 'f429');
     writeCompileCommandsStamp(dir, { flavor: 'f429', target: 'Flash' });
+    const stamp = JSON.parse(fs.readFileSync(path.join(dir, '.yt', 'run', 'compile-commands-stamp.json'), 'utf8'));
+    assert.ok(!Object.prototype.hasOwnProperty.call(stamp, 'branch'));
+    assert.ok(!Object.prototype.hasOwnProperty.call(stamp, 'head'));
     assert.ok(!isCompileCommandsLayoutStale(dir));
-    set(dir, '', 'flavor', 'h750');
-    assert.ok(isCompileCommandsLayoutStale(dir));
     writeCompileCommandsStamp(dir, { flavor: 'h750', target: 'H750_N' });
-    assert.ok(!isCompileCommandsLayoutStale(dir));
-    set(dir, 'keil', 'h750.target', 'Other');
     assert.ok(isCompileCommandsLayoutStale(dir));
-    fs.writeFileSync(path.join(dir, '.yt', 'run', 'compile-commands-stamp.json'), JSON.stringify({
-      version: 1,
-      branch: 'refs/heads/main'
-    }) + '\n', 'utf8');
+    writeCompileCommandsStamp(dir, { flavor: 'f429', target: 'Flash' });
     assert.ok(!isCompileCommandsLayoutStale(dir));
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
@@ -1066,7 +1014,7 @@ test('agent store persists maps atomically and agent jobs expose progress and re
       progress({ phase: 'working', done: 1, total: 2 });
       await new Promise((resolve) => setImmediate(resolve));
       return { ok: true };
-    });
+    }, { extension: 'yt-code' });
     assert.strictEqual(started.status, 'running');
     await new Promise((resolve) => setImmediate(resolve));
     await new Promise((resolve) => setImmediate(resolve));
@@ -1074,7 +1022,7 @@ test('agent store persists maps atomically and agent jobs expose progress and re
     assert.strictEqual(done.status, 'complete');
     assert.deepStrictEqual(done.result, { ok: true });
     const layered = jobs.startJob('layered', async () => ({ ok: true, payload: 'x'.repeat(10000), summary: { errors: 0 } }), {
-      root: root, extension: 'test'
+      root: root, extension: 'yt-code'
     });
     await new Promise((resolve) => setImmediate(resolve));
     await new Promise((resolve) => setImmediate(resolve));
@@ -1092,7 +1040,7 @@ test('agent store persists maps atomically and agent jobs expose progress and re
     const jobCache = require('../src/cache_admin').cacheStatus(root);
     assert.strictEqual(jobCache.jobs.resultFiles, 1);
     assert.strictEqual(jobCache.jobs.resultBytes > 10000, true);
-    const empty = jobs.startJob('empty', async () => undefined, { root: root, extension: 'test' });
+    const empty = jobs.startJob('empty', async () => undefined, { root: root, extension: 'yt-keil' });
     await new Promise((resolve) => setImmediate(resolve));
     await new Promise((resolve) => setImmediate(resolve));
     assert.strictEqual(jobs.jobStatus(root, empty.jobId).status, 'complete');
@@ -1105,6 +1053,21 @@ test('agent store persists maps atomically and agent jobs expose progress and re
     assert.strictEqual(summary.resultOmitted, true);
     assert.strictEqual(summary.next.tool, 'yt_job');
     assert.deepStrictEqual(tools.jobActionTool({ action: 'status', jobId: started.jobId, detail: 'full' }, root).result, { ok: true });
+    assert.strictEqual(jobs.jobStatus(root, layered.jobId, 'yt-keil'), null);
+    assert.strictEqual(jobs.jobStatus(root, layered.jobId, 'yt-code').status, 'complete');
+    const codeList = tools.jobActionTool({ action: 'list' }, root).jobs;
+    assert.strictEqual(codeList.some((job) => job.jobId === layered.jobId), true);
+    assert.strictEqual(codeList.some((job) => job.jobId === empty.jobId), false);
+    const keilTools = require('../../shared/agent_job_tools');
+    const keilJob = keilTools.jobAction({ action: 'status', jobId: empty.jobId }, root, { extension: 'yt-keil', toolName: 'yt_keil_job' });
+    assert.strictEqual(keilJob.status, 'complete');
+    assert.strictEqual(tools.jobActionTool({ action: 'status', jobId: empty.jobId }, root).status, 'missing');
+    const keilResultJob = jobs.startJob('keil-result', async () => ({ ok: true }), { root: root, extension: 'yt-keil' });
+    await new Promise((resolve) => setImmediate(resolve));
+    await new Promise((resolve) => setImmediate(resolve));
+    const keilSummary = keilTools.jobAction({ action: 'status', jobId: keilResultJob.jobId }, root, { extension: 'yt-keil', toolName: 'yt_keil_job' });
+    assert.strictEqual(keilSummary.resultOmitted, true);
+    assert.strictEqual(keilSummary.next.tool, 'yt_keil_job');
     assert.strictEqual(jobs.jobStatus('missing'), null);
     const waiting = jobs.startJob('cancel-test', (progress, control) => {
       progress({ phase: 'waiting' });
@@ -1115,8 +1078,9 @@ test('agent store persists maps atomically and agent jobs expose progress and re
           reject(error);
         });
       });
-    }, { root: root, extension: 'test' });
+    }, { root: root, extension: 'yt-code' });
     assert.strictEqual(jobs.jobStatus(root, waiting.jobId).status, 'running');
+    assert.strictEqual(jobs.cancelJob(root, waiting.jobId, 'yt-keil'), null);
     assert.strictEqual(jobs.cancelJob(root, waiting.jobId).cancelRequested, true);
     await new Promise((resolve) => setImmediate(resolve));
     await new Promise((resolve) => setImmediate(resolve));
@@ -1230,6 +1194,62 @@ test('symbol impact maps diff lines to containing functions and affected files',
   assert.deepStrictEqual(impact.affectedFiles(
     [{ file: 'a.c' }, { file: 'b.c' }], [{ file: 'a.c' }], [{ file: 'c.c' }]
   ), ['a.c', 'b.c', 'c.c']);
+});
+
+test('impact analysis uses explicit changes or unified diff without Git', () => {
+  const fs = require('fs');
+  const os = require('os');
+  const path = require('path');
+  const tools = require('../src/agent_tools');
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'yt-impact-input-'));
+  try {
+    fs.writeFileSync(path.join(root, 'a.c'), 'int a;\nint b;\nint c;\n', 'utf8');
+    const explicit = tools.explicitImpactChanges(root, {
+      changes: [{ file: 'a.c', ranges: [{ startLine: 2, endLine: 3 }] }]
+    }, 6);
+    assert.deepStrictEqual(explicit[0].lines, [2, 3]);
+    const diff = 'diff --git a/a.c b/a.c\n--- a/a.c\n+++ b/a.c\n@@ -1 +1,2 @@\n+int x;\n';
+    const parsed = tools.explicitImpactChanges(root, { diff: diff }, 6);
+    assert.deepStrictEqual(parsed[0].lines, [1, 2]);
+    fs.writeFileSync(path.join(root, '中文.c'), 'int text;\n', 'utf8');
+    const quoted = 'diff --git "a/\\344\\270\\255\\346\\226\\207.c" "b/\\344\\270\\255\\346\\226\\207.c"\n' +
+      '--- "a/\\344\\270\\255\\346\\226\\207.c"\n+++ "b/\\344\\270\\255\\346\\226\\207.c"\n@@ -0,0 +1 @@\n+int text;\n';
+    assert.strictEqual(tools.explicitImpactChanges(root, { diff: quoted }, 6)[0].relative, '中文.c');
+    assert.throws(() => tools.explicitImpactChanges(root, {}, 6), /changes 或 diff 不能为空/);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('code MCP core modules do not invoke Git', () => {
+  const fs = require('fs');
+  const path = require('path');
+  const root = path.join(__dirname, '..', 'src');
+  const files = ['agent_tools.js', 'code_context.js', 'component_boundary.js', 'cc_stamp.js'];
+  for (const name of files) {
+    const text = fs.readFileSync(path.join(root, name), 'utf8');
+    assert.ok(text.indexOf('git_workspace') < 0, name + ' 不应加载 git_workspace');
+    assert.ok(text.indexOf("require('child_process')") < 0, name + ' 不应启动 Git 子进程');
+  }
+});
+
+test('yt-code keeps the CMSIS worktree restore command', () => {
+  const fs = require('fs');
+  const os = require('os');
+  const path = require('path');
+  const pkg = JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'package.json'), 'utf8'));
+  assert.ok(pkg.contributes.commands.some((item) => item.command === 'yt-code.restoreCmsisInclude'));
+  const cmsis = require('../src/cmsis');
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'yt-cmsis-'));
+  try {
+    assert.strictEqual(cmsis.hasFiles(root, cmsis.CMSIS_PATH), false);
+    const dir = path.join(root, cmsis.CMSIS_PATH.replace(/\//g, path.sep));
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(path.join(dir, 'core_cm4.h'), '#pragma once\n', 'utf8');
+    assert.strictEqual(cmsis.hasFiles(root, cmsis.CMSIS_PATH), true);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
 });
 
 test('switching flavor refreshes compile_commands and rolls back a failed target', async () => {
@@ -2011,8 +2031,8 @@ test('context brief creates a compact handoff and saves it under reports', () =>
     const markdown = buildContextMarkdown({
       root: root,
       generatedAt: '2026-12-19T00:00:00.000Z',
-      project: { branch: 'main', flavor: 'f429', target: 'Flash', compileCurrent: true, entries: 369 },
-      gitChanges: [{ relative: 'core/a.c', lines: [1, 2] }],
+      project: { flavor: 'f429', target: 'Flash', compileCurrent: true, entries: 369 },
+      changes: [{ relative: 'core/a.c', lines: [1, 2] }],
       scenarios: [{ name: 'double', flavor: 'F429', target: 'Flash', overrides: { MALL_DOUBLE: 1 } }],
       notes: ['已完成配置沙盘', '下一步做风险增量'],
       reports: [{ id: 'rpt-1', tool: 'yt_feature_atlas', bytes: 1234, path: '.yt/run/reports/rpt-1.json' }]
@@ -2181,10 +2201,10 @@ test('RTOS state map classifies handlers and downgrades timer counter pattern', 
 });
 
 Promise.all(asyncTests).then(() => require('./submodule_support')().then(() => {
-  console.log('ok  code context revision includes Git submodule commits');
+    console.log('ok  code context and component boundary work without Git metadata');
 }, (e) => {
   failed += 1;
-  console.log('FAIL code context revision includes Git submodule commits');
+    console.log('FAIL code context and component boundary work without Git metadata');
   console.log('  ' + (e && e.stack ? e.stack : e));
 })).then(() => {
   if (failed) {

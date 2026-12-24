@@ -4,7 +4,7 @@ const vscode = require('vscode');
 const path = require('path');
 const loadShared = require('./load_shared');
 const jobs = loadShared('agent_jobs');
-const workspaceModel = loadShared('workspace_model');
+const agentJobTools = loadShared('agent_job_tools');
 const { resolvePair } = loadShared('pair');
 const statusBar = require('./status_bar');
 const { DEBUG_TOOLS, createDebugController } = require('./debug_mcp');
@@ -47,7 +47,7 @@ const KEIL_TOOLS = [
         additionalProperties: { oneOf: [{ type: 'string' }, { type: 'number' }, { type: 'boolean' }] }
       },
       allowPreincludeRisk: { type: 'boolean', description: '版本头内部条件依赖提前预包含时尚不可知的普通宏时，明确允许继续；默认拒绝并返回 preinclude-risk' },
-      background: { type: 'boolean', description: 'true 时立即返回 jobId，用 yt_job action=status 查询进度和结果' },
+      background: { type: 'boolean', description: 'true 时立即返回 jobId，用 yt_keil_job action=status 查询进度和结果' },
       includeLog: { type: 'boolean', description: '默认 false，不返回编译日志；true 时附带 logTail' }
     } }
   },
@@ -56,7 +56,7 @@ const KEIL_TOOLS = [
     description: '按当前机型重新编译，返回与增量构建相同的结构化结果。background=true 时立即返回 jobId。构建超时会终止并返回结果。不烧录。',
     inputSchema: { type: 'object', properties: {
       timeoutMs: { type: 'integer', minimum: 1000, maximum: 3600000 },
-      background: { type: 'boolean', description: 'true 时立即返回 jobId，用 yt_job action=status 查询进度和结果' },
+      background: { type: 'boolean', description: 'true 时立即返回 jobId，用 yt_keil_job action=status 查询进度和结果' },
       includeLog: { type: 'boolean', description: '默认 false，不返回编译日志；true 时附带 logTail' }
     } }
   },
@@ -74,7 +74,8 @@ const KEIL_TOOLS = [
     inputSchema: { type: 'object', properties: {
       allowStale: { type: 'boolean', description: '明确允许来源或时效检查不通过时继续烧录' }
     } }
-  }
+  },
+  agentJobTools.toolDefinition('yt_keil_job', '管理 yt-keil 自己的后台构建任务。action=status 查询进度并默认只返回结果摘要；detail=full 才返回完整结果。action=cancel 请求取消，action=list 只列出最近的 yt-keil 任务。')
 ].concat(DEBUG_TOOLS);
 
 // 把内部机型写成 F429 或 H750。返回显示名。扩展宿主调用。
@@ -90,13 +91,11 @@ function keilStatusView(full, args) {
     schema: full.dependencies.schema, capturedAt: full.dependencies.capturedAt,
     tool: full.dependencies.tool, product: full.dependencies.product,
     configuration: full.dependencies.configuration, inputDigest: full.dependencies.inputDigest,
-    fileCount: full.dependencies.fileCount,
-    submodules: (full.dependencies.submodules || []).map((item) => ({
-      path: item.path, gitlink: item.gitlink, head: item.head, branch: item.branch,
-      initialized: item.initialized, dirty: item.dirty, state: item.state
-    })),
-    changedComponents: full.dependencies.changedComponents || [],
-    products: full.dependencies.products || [], build: full.dependencies.build
+    fileCount: full.dependencies.fileCount, source: full.dependencies.source || '',
+    changedCount: full.dependencies.changedCount || 0,
+    changedFiles: (full.dependencies.changedFiles || []).slice(0, 20),
+    changedFilesTruncated: !!full.dependencies.changedFilesTruncated,
+    build: full.dependencies.build
   } : null;
   return {
     schema: full.schema, flavor: full.flavor, label: full.label, target: full.target,
@@ -137,7 +136,7 @@ function operationBusy(root) {
 }
 
 // 返回当前工程、操作锁、上次构建、产物和烧录预检状态。扩展宿主调用。
-async function keilStatusText(args, sharedWorkspace) {
+async function keilStatusText(args) {
   const includeFlash = !!(args && args.includeFlash);
   const pair = loadShared('pair').resolvePair();
   const flavor = require('./keil_layout').resolveKeilLayout(pair.root).flavor;
@@ -148,7 +147,7 @@ async function keilStatusText(args, sharedWorkspace) {
   const buildState = require('./build_state');
   const lock = loadShared('project_operation').readOperation(pair.root);
   const busy = operationBusy(pair.root);
-  const pre = await buildState.buildPreflightAsync(pair.root, layout, nativeOn, sharedWorkspace);
+  const pre = await buildState.buildPreflightAsync(pair.root, layout, nativeOn);
   const removalScope = pre.inputChanges.some((item) => item && item.change === 'removed')
     ? await targetInputScope(layout) : null;
   const classified = buildState.classifyBuildChanges(pre, removalScope);
@@ -591,15 +590,7 @@ async function invokeAgentTool(name, args) {
   }
   if (name === 'yt_keil_status') {
     const input = args && typeof args === 'object' ? args : {};
-    const root = resolvePair().root;
-    if (input.includeFlash) {
-      const snapshot = await workspaceModel.getWorkspaceSnapshot(root);
-      return keilStatusText(input, snapshot);
-    }
-    const value = await workspaceModel.cachedWorkspaceResult(root, 'yt_keil_status', input, async (snapshot) => {
-      return JSON.parse(await keilStatusText(input, snapshot));
-    }, { full: String(input.detail || '').toLowerCase() === 'full' });
-    return JSON.stringify(value);
+    return keilStatusText(input);
   }
   if (name === 'yt_build' || name === 'yt_rebuild') {
     const action = name === 'yt_build' ? 'build' : 'rebuild';
@@ -612,6 +603,9 @@ async function invokeAgentTool(name, args) {
   }
   if (name === 'yt_build_plan') return JSON.stringify(await buildPlanTool(args));
   if (name === 'yt_flash') return JSON.stringify(await runAgentFlash(args));
+  if (name === 'yt_keil_job') {
+    return JSON.stringify(agentJobTools.jobAction(args, resolvePair().root, { extension: 'yt-keil', toolName: 'yt_keil_job' }));
+  }
   throw new Error('未知工具 ' + name);
 }
 
@@ -634,6 +628,7 @@ function activate(context) {
   debugController.install(context);
   loadShared('agent_mcp').startAgentBridge(vscode, context, {
     name: 'yt-keil',
+    workspaceMetadata: false,
     tools: KEIL_TOOLS,
     invoke: invokeAgentTool
   });

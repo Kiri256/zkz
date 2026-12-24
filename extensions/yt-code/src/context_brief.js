@@ -6,7 +6,7 @@ const { stateFile } = require('./agent_store');
 
 const MAX_NOTES = 20;
 const MAX_NOTE_CHARS = 500;
-const MAX_GIT_FILES = 20;
+const MAX_CHANGES = 20;
 const MAX_SCENARIOS = 12;
 const MAX_REPORTS = 8;
 const MAX_BRIEF_FILES = 10;
@@ -20,7 +20,7 @@ function cleanNote(value) {
 function buildContextMarkdown(input) {
   const data = input || {};
   const project = data.project || {};
-  const gitFiles = Array.isArray(data.gitChanges) ? data.gitChanges : [];
+  const changes = Array.isArray(data.changes) ? data.changes : [];
   const scenarios = Array.isArray(data.scenarios) ? data.scenarios : [];
   const notes = (Array.isArray(data.notes) ? data.notes : [])
     .map(cleanNote).filter(Boolean).slice(0, MAX_NOTES);
@@ -33,20 +33,19 @@ function buildContextMarkdown(input) {
   lines.push('');
   lines.push('## 工程状态');
   lines.push('');
-  lines.push('- 分支：' + (project.branch || 'unknown'));
   lines.push('- 机型 / Target：' + (project.flavor || 'unknown') + ' / ' + (project.target || 'unknown'));
   lines.push('- compile_commands：' + (project.compileCurrent ? 'current' : 'stale') +
     '，' + (Number(project.entries) || 0) + ' 项');
   lines.push('');
-  lines.push('## Git 改动');
+  lines.push('## 改动集');
   lines.push('');
-  if (!gitFiles.length) lines.push('- Git 工作区无 C/C++ 改动。');
+  if (!changes.length) lines.push('- 未提供显式改动集。');
   else {
-    for (const item of gitFiles.slice(0, MAX_GIT_FILES)) {
+    for (const item of changes.slice(0, MAX_CHANGES)) {
       const count = Array.isArray(item.lines) ? item.lines.length : (Number(item.changedLines) || 0);
       lines.push('- ' + item.relative + '：' + count + ' 行');
     }
-    if (gitFiles.length > MAX_GIT_FILES) lines.push('- 其余 ' + (gitFiles.length - MAX_GIT_FILES) + ' 个文件省略。');
+    if (changes.length > MAX_CHANGES) lines.push('- 其余 ' + (changes.length - MAX_CHANGES) + ' 个文件省略。');
   }
   lines.push('');
   lines.push('## 配置场景');

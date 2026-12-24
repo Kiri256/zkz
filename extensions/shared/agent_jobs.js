@@ -100,13 +100,14 @@ function ownerAlive(pid) {
 }
 
 /** 从内存或任务文件读取任务，并把失去拥有者的 running 任务标记为 interrupted。扩展宿主和测试线程调用。 */
-function readJob(root, jobId) {
+function readJob(root, jobId, extension) {
   const id = String(jobId || '');
   let job = memoryJobs.get(id) || null;
   if (!job && root) {
     try { job = JSON.parse(fs.readFileSync(jobFile(root, id), 'utf8')); } catch (_) { job = null; }
   }
   if (!job || typeof job !== 'object') return null;
+  if (extension && job.extension !== extension) return null;
   if (job.status === 'running' && job.ownerPid && !ownerAlive(job.ownerPid)) {
     job.status = 'interrupted';
     job.phase = 'interrupted';
@@ -302,16 +303,16 @@ function startJob(kind, work, options) {
 }
 
 /** 查询后台任务状态，完成时返回结果；支持 (jobId) 或 (root, jobId)。扩展宿主和测试线程调用。 */
-function jobStatus(rootOrId, maybeId) {
+function jobStatus(rootOrId, maybeId, extension) {
   const root = maybeId !== undefined ? rootOrId : '';
   const id = String(maybeId !== undefined ? maybeId : rootOrId || '');
-  const job = readJob(root, id);
+  const job = readJob(root, id, extension);
   return job ? jobView(job, true, root) : null;
 }
 
 /** 请求取消后台任务，返回最新任务状态；未知任务返回 null。扩展宿主和测试线程调用。 */
-function cancelJob(root, jobId) {
-  const job = readJob(root, jobId);
+function cancelJob(root, jobId, extension) {
+  const job = readJob(root, jobId, extension);
   if (!job) return null;
   if (job.status === 'running') {
     job.cancelRequested = true;
@@ -328,7 +329,7 @@ function cancelJob(root, jobId) {
 }
 
 /** 列出工程中的后台任务，按更新时间倒序。扩展宿主和测试线程调用。 */
-function listJobs(root, limit) {
+function listJobs(root, limit, extension) {
   const dir = jobDir(root);
   const max = Math.max(1, Math.min(JOB_FILE_LIMIT, Number(limit) || 20));
   if (!dir) return [];
@@ -336,7 +337,7 @@ function listJobs(root, limit) {
   try { names = fs.readdirSync(dir).filter((name) => name.endsWith('.json')); } catch (_) { return []; }
   const out = [];
   for (const name of names) {
-    const job = readJob(root, name.slice(0, -5));
+    const job = readJob(root, name.slice(0, -5), extension);
     if (job) out.push(jobView(job, false, root));
   }
   out.sort((a, b) => String(b.updatedAt || '').localeCompare(String(a.updatedAt || '')));

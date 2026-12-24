@@ -7,6 +7,7 @@ const { spawnSync } = require('child_process');
 const CMSIS_BASE = '5d0542f12037168001fc469258019a95357dbd14';
 const CMSIS_PATH = 'Libraries/CMSIS/Device/ST/STM32F4xx/Include';
 
+/** 执行一条 Git 恢复命令并返回子进程结果。扩展宿主调用。 */
 function runGit(root, args) {
   return spawnSync('git', args, {
     cwd: root,
@@ -15,12 +16,14 @@ function runGit(root, args) {
   });
 }
 
+/** 判断目录里是否已有非空 CMSIS Include。 */
 function hasFiles(root, rel) {
   const dir = path.join(root, rel.replace(/\//g, path.sep));
   try { return fs.statSync(dir).isDirectory() && fs.readdirSync(dir).length > 0; }
   catch (_) { return false; }
 }
 
+/** 从固定基线恢复 CMSIS Include 到工作区，不暂存、不提交。扩展宿主调用。 */
 function restoreCmsis(root) {
   if (hasFiles(root, CMSIS_PATH)) {
     return { restored: false, skipped: true, path: CMSIS_PATH };

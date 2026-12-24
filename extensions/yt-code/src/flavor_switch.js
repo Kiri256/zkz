@@ -49,7 +49,6 @@ function resultOf(root, changed, refresh, context) {
     label: flavorLabel(context.configuration.flavor),
     revision: context.revision,
     configuration: {
-      branch: context.workspace.branch,
       flavor: context.configuration.flavor,
       target: context.configuration.target,
       project: context.configuration.project

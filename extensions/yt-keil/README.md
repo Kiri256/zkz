@@ -11,13 +11,13 @@
 
 启用 `yt-native` 时，编译前先同步 `.yt/keil-native/`，编译后把 HEX/AXF 复制回真源。未启用时直接编译真源。
 
-输入快照和产物摘要没有变化时，增量构建直接复用上次成功结果，不启动 UV4。烧录前会检查构建产物是否属于当前源码和配置；旧产物默认拒绝，调试会话存在时会先确认是否断开。
+输入快照和产物摘要没有变化时，增量构建直接复用上次成功结果，不启动 UV4。输入快照由工程文件、配置和目标源码的 SHA-256 内容摘要组成，不读取 Git 状态。烧录前会检查构建产物是否属于当前源码和配置；旧产物默认拒绝，调试会话存在时会先确认是否断开。
 
-## Git 子模块
+## 内容快照与依赖报告
 
-产品仓存在 `.gitmodules` 时，构建输入快照会记录各子模块的 Gitlink、实际提交、初始化和脏状态。子模块中的源文件使用子模块仓库索引里的 blob 标识，干净文件只改时间戳不会触发重建；子模块提交、工作区修改或产品固定的 Gitlink 变化会改变快照并阻止复用旧构建结果。
+构建输入遍历工程目录中的源码、头文件、库、链接脚本和工程文件，并为每个文件记录内容摘要。文件只改时间戳、内容不变时不会触发重建；内容变化、文件增删或配置变化会阻止复用旧构建结果。子模块目录按普通目录处理，分支、提交、Gitlink 和脏状态不参与构建判断。
 
-每次写入构建状态时还会生成 `.yt/run/keil-dependency-report.json`，记录产品提交、机型、Target、工程摘要、编码树开关、Keil 扩展版本，以及每个组件的已提交/暂存/实际 SHA、声明分支和产品组合矩阵。`yt_keil_status.dependencies` 返回当前依赖身份和受影响产品；`yt-gitmodules delivery --require-build` 会核对最近一次成功构建是否对应当前完整依赖。
+每次写入构建状态时还会生成 `.yt/run/keil-dependency-report.json`，记录工程根、机型、Target、工程摘要、源码内容摘要和变化文件。`yt_keil_status.dependencies` 返回这一份内容快照报告；Git 分支和子模块状态由 `yt-gitmodules` 负责查询。
 
 ## 调试
 
@@ -67,8 +67,9 @@
 | `yt_build_plan` | 估算受影响单元和构建耗时 |
 | `yt_build` / `yt_rebuild` | 编译、重建或执行 ARMCC 子集检查 |
 | `yt_flash` | 校验后烧录 |
+| `yt_keil_job` | 查询、取消或列出 `yt-keil` 自己的后台任务 |
 
-`yt_build` 可传 `force=true` 强制执行 UV4，或用 `file`、`files`、`overrides` 执行不生成固件的 ARMCC 校验。后台任务可通过 `yt-code` 的 `yt_job` 查询或取消。
+`yt_build` 可传 `force=true` 强制执行 UV4，或用 `file`、`files`、`overrides` 执行不生成固件的 ARMCC 校验。后台任务通过本服务的 `yt_keil_job` 查询或取消；`yt-keil` 不依赖 `yt-code` 查询任务。
 
 MCP 状态默认返回摘要，`detail=full` 才返回完整变化文件、诊断和依赖列表；构建工具默认省略 `logTail`，传 `includeLog=true` 才附带。
 
@@ -87,7 +88,3 @@ MCP 状态默认返回摘要，`detail=full` 才返回完整变化文件、诊�
 - 烧录始终执行地址范围检查，旧产物需要显式允许才能烧录。
 - 调试 MCP 只控制由它启动的会话；不会抢占用户手动启动的调试。
 - 依赖调试适配器支持的操作以 Cortex-Debug 和目标设备返回结果为准。
-
-## 共享状态字段
-
-`yt_keil_status` 等只读状态结果统一携带 `workspaceRevision`、`generatedAt`、`cached` 和 `partial`。传 `detail=full` 时增加 `gitRevision`、`encodingRevision`、`codeRevision` 和 `buildRevision`。缓存命中保持首次生成时间；构建、读取或快照不完整时保留原结果并标记 `partial=true`。

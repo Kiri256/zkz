@@ -2,7 +2,6 @@
 
 const fs = require('fs');
 const path = require('path');
-const gitWorkspace = require('./load_shared')('git_workspace');
 const { cachedSource, includeDirs, normFile } = require('./include_graph');
 const { loadWorkspaceLists } = require('./lists');
 
@@ -16,21 +15,14 @@ const SKIP_SCAN_PARTS = new Set((WORKSPACE_LISTS.skipTopDirNames || [])
 function includeScanPath(rel) {
   if (!SOURCE_RE.test(rel) || /(^|\/)(?:Obj|List|Listings|DebugConfig)(?:\/|$)/i.test(rel)) return false;
   const parts = rel.split('/');
-  return !parts.some((part) => SKIP_SCAN_PARTS.has(part));
+  return !parts.some((part) => part === '.git' || SKIP_SCAN_PARTS.has(part));
 }
 
-/** 把文件所属仓库和路径映射为组件及层级。 */
+/** 按工程内目录把文件映射为组件及层级。 */
 function componentOf(root, file, components) {
-  const repo = gitWorkspace.fileRepository(root, file);
-  if (!repo.isSubmodule) return { name: 'product', path: '', layer: 'product', repositoryRel: repo.productRel, productRel: repo.productRel };
-  const hit = components.filter((item) => repo.productRel === item.path || repo.productRel.startsWith(item.path + '/'))
-    .sort((left, right) => right.path.length - left.path.length)[0];
-  const name = hit ? hit.path : repo.productRel.split('/')[0];
-  let layer = 'component';
-  if (name === 'platform') layer = 'platform';
-  else if (name === 'product_common') layer = 'product_common';
-  else if (/^process_/.test(name)) layer = 'process';
-  return { name: name, path: hit ? hit.path : '', layer: layer, repositoryRel: repo.repositoryRel, productRel: repo.productRel };
+  const rel = path.relative(path.resolve(root), path.resolve(file)).replace(/\\/g, '/');
+  const list = Array.isArray(components) ? components : [];
+  return componentFromRel(rel, list, list.map((item) => item.path || item.name).filter(Boolean));
 }
 
 /** 根据已扫描的产品相对路径快速判断组件，避免逐文件访问文件系统。 */
@@ -63,6 +55,50 @@ function dependencyRule(from, to) {
   }
   if (to.layer === 'platform' || to.name === from.name) return '';
   return '共享组件不得依赖上层组件: ' + from.name + ' -> ' + to.name;
+}
+
+/** 从工程目录枚举源码，不读取 .gitmodules 或 Git 状态。 */
+function listComponentSourceFiles(root) {
+  const resolved = path.resolve(root);
+  const out = [];
+  const walk = (dir, relDir) => {
+    let entries = [];
+    try { entries = fs.readdirSync(dir, { withFileTypes: true }); } catch (_) { return; }
+    entries.sort((a, b) => a.name.localeCompare(b.name));
+    for (const entry of entries) {
+      if (entry.name === '.git' || SKIP_SCAN_PARTS.has(entry.name)) continue;
+      const rel = relDir ? relDir + '/' + entry.name : entry.name;
+      const abs = path.join(dir, entry.name);
+      if (entry.isDirectory()) walk(abs, rel);
+      else if (entry.isFile() && includeScanPath(rel)) out.push(rel);
+    }
+  };
+  walk(resolved, '');
+  return out;
+}
+
+/** 按组件配置和标准目录识别共享组件；不读取 Git 状态。 */
+function componentDirectories(root) {
+  const byPath = new Map();
+  try {
+    const config = JSON.parse(fs.readFileSync(path.join(root, '.yt-gitmodules.json'), 'utf8'));
+    for (const item of Array.isArray(config.components) ? config.components : []) {
+      const rel = String(item && (item.path || item.name) || '').replace(/\\/g, '/').replace(/^\/+|\/+$/g, '');
+      if (!rel || rel.startsWith('../') || path.isAbsolute(rel)) continue;
+      byPath.set(rel, { name: String(item.name || rel), path: rel });
+    }
+  } catch (_) { /* 没有组件配置时按标准目录识别 */ }
+  let entries = [];
+  try { entries = fs.readdirSync(root, { withFileTypes: true }); } catch (_) { entries = []; }
+  for (const entry of entries) {
+    if (!entry.isDirectory()) continue;
+    if (entry.name === 'platform' || entry.name === 'product_common' || /^process_/.test(entry.name)) {
+      if (!byPath.has(entry.name)) byPath.set(entry.name, { name: entry.name, path: entry.name });
+    }
+  }
+  const names = Array.from(byPath.values());
+  names.sort((a, b) => a.path.localeCompare(b.path));
+  return names;
 }
 
 /** 建立文件名与路径索引，用于解析常见 Keil 包含路径。 */
@@ -130,16 +166,15 @@ function compileSearchDirs(root) {
 function buildComponentBoundary(root, options) {
   const resolved = path.resolve(String(root || ''));
   const opts = options || {};
-  const model = gitWorkspace.componentModel(resolved);
-  const snapshot = gitWorkspace.submoduleSnapshot(resolved);
-  const submodulePaths = snapshot.submodules.filter((item) => item.initialized).map((item) => item.path);
-  const files = gitWorkspace.listWorkspaceFiles(resolved, snapshot).filter(includeScanPath);
+  const components = componentDirectories(resolved);
+  const componentPaths = components.map((item) => item.path);
+  const files = listComponentSourceFiles(resolved);
   const index = buildFileIndex(resolved, files);
   const searchDirs = compileSearchDirs(resolved);
   const owners = new Map();
   for (const rel of files) {
     const file = path.resolve(resolved, rel);
-    owners.set(normFile(file), componentFromRel(rel, model.components, submodulePaths));
+    owners.set(normFile(file), componentFromRel(rel, components, componentPaths));
   }
   const resolveCache = new Map();
   const violations = [];
@@ -189,9 +224,9 @@ function buildComponentBoundary(root, options) {
     schema: 1,
     readOnly: true,
     root: resolved,
-    mappingSource: model.source,
-    components: model.components,
-    products: model.products,
+    mappingSource: 'directories',
+    components: components,
+    products: [],
     summary: {
       scannedFiles: files.length,
       resolvedIncludes: resolvedCount,

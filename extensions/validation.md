@@ -63,13 +63,15 @@ node .\extensions\tools\benchmark_snapshot.js --workspace E:\work\b_01_4 --basel
 
 ## yt Code
 
-- `yt_config_analysis action=component-boundary` 扫描产品与子模块源码，输出组件依赖边和分层违规。
+- `yt-code` 的 MCP 核心能力在没有 `.git` 的源码目录中仍可运行。
+- `yt_check_impact action=symbols` 和分支矩阵只消费调用方提供的 `changes` 或统一 `diff`，不自行执行 Git。
+- `yt_config_analysis action=component-boundary` 按工程目录扫描源码，输出组件依赖边和分层违规。
 - `platform` 依赖上层、工艺依赖其他工艺或产品、`product_common` 依赖具体产品时报告违规。
 
 ## yt Keil
 
-- 构建状态同时写入 `.yt/run/keil-dependency-report.json`，记录产品提交、配置、工具版本和各组件完整版本。
-- `yt_keil_status.dependencies` 返回当前依赖身份、变化组件和受影响产品矩阵。
+- 构建状态同时写入 `.yt/run/keil-dependency-report.json`，记录工程、配置、内容摘要和变化文件，不依赖 Git。
+- `yt_keil_status.dependencies` 返回当前内容快照；分支和子模块状态由 `yt-gitmodules` 查询。
 
 ## yt Code
 

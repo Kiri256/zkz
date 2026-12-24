@@ -13,7 +13,6 @@ const { startHeadWatch } = require('./head_watch');
 const { applySkipWorktree, stopLocalWatch } = require('./local_filter');
 const { currentBranch } = require('./git_exec');
 const { acquireProjectOperation } = loadShared('project_operation');
-const agentJobs = loadShared('agent_jobs');
 const gitWorkspace = loadShared('git_workspace');
 const workspaceModel = loadShared('workspace_model');
 
