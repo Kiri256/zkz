@@ -1,5 +1,7 @@
 'use strict';
 
+const fs = require('fs');
+const path = require('path');
 const { buildStatus } = require('./status');
 const { checkEnvironment } = require('./environment');
 const { prepareDevelopment, startDevelopment, resumeDevelopment, pinVersion } = require('./actions');
@@ -125,10 +127,24 @@ function textResult(value) {
   return JSON.stringify(value);
 }
 
+/** 产品仓没有组件配置文件时返回 MCP 跳过结果，否则返回 null；扩展宿主工具入口调用。 */
+function toolSkip(repoRoot) {
+  const root = path.resolve(repoRoot);
+  if (fs.existsSync(path.join(root, '.gitmodules')) || fs.existsSync(path.join(root, '.yt-gitmodules.json'))) return null;
+  return {
+    schema: 1,
+    skipped: true,
+    reason: 'gitmodules-unconfigured',
+    message: '当前产品仓没有 .gitmodules 或 .yt-gitmodules.json，已跳过'
+  };
+}
+
 /** 执行一个子模块 MCP 工具，返回紧凑 JSON 文本；扩展宿主线程异步调用。 */
 async function invokeMcpTool(name, args, repoRoot) {
   const input = args && typeof args === 'object' ? args : {};
   if (!repoRoot) throw new Error('未找到产品仓');
+  const skipped = toolSkip(repoRoot);
+  if (skipped) return textResult(skipped);
   if (name === 'yt_gitmodules_status') {
     const status = await workspaceModel.cachedWorkspaceResult(repoRoot, 'yt_gitmodules_status', input, async (snapshot) => {
       const full = await buildStatus(repoRoot, snapshot);
@@ -176,4 +192,4 @@ async function invokeMcpTool(name, args, repoRoot) {
   throw new Error('未知工具 ' + name);
 }
 
-module.exports = { MCP_TOOLS, invokeMcpTool };
+module.exports = { MCP_TOOLS, invokeMcpTool, toolSkip };

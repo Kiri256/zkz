@@ -6,12 +6,19 @@ const os = require('os');
 const path = require('path');
 const { execFileSync } = require('child_process');
 const model = require('./workspace_model');
+const { hasWorkspaceMetadata } = require('./agent_mcp');
 
 function git(root, args) {
   return execFileSync('git', ['-C', root].concat(args), { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
 }
 
 (async () => {
+  const summary = { workspaceRevision: 'r1', generatedAt: '2026-01-02T03:04:05.000Z', cached: false, partial: false };
+  assert.strictEqual(hasWorkspaceMetadata(summary, false), true);
+  assert.strictEqual(hasWorkspaceMetadata(summary, true), false);
+  assert.strictEqual(hasWorkspaceMetadata(Object.assign({}, summary, {
+    gitRevision: 'g', encodingRevision: 'e', codeRevision: 'c', buildRevision: 'b'
+  }), true), true);
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'yt-workspace-model-'));
   try {
     git(root, ['init']);

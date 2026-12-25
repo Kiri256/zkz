@@ -31,6 +31,10 @@ const workspaceModel = loadShared('workspace_model');
 const { readOperation } = loadShared('project_operation');
 const gitWorkspace = loadShared('git_workspace');
 const nativeInstalled = loadShared('native_installed');
+const ytSettings = loadShared('yt_settings');
+
+const SUMMARY_FILE_LIMIT = 20;
+const SUMMARY_WARNING_LIMIT = 40;
 
 /** 递归排序对象键，生成稳定状态摘要。 */
 function stable(value) {
@@ -39,6 +43,17 @@ function stable(value) {
   const out = {};
   for (const key of Object.keys(value).sort()) out[key] = stable(value[key]);
   return out;
+}
+
+/** native 开关关闭时返回 MCP 跳过结果，启用时返回 null；扩展宿主工具入口调用。 */
+function toolSkip(repoRoot) {
+  if (ytSettings.get(repoRoot, 'native', 'enabled', false) === true) return null;
+  return {
+    schema: 1,
+    skipped: true,
+    reason: 'native-disabled',
+    message: 'yt-native 过滤器未启用，已跳过'
+  };
 }
 
 /** 计算 SHA-256。 */
@@ -72,6 +87,31 @@ function hasSkipWorktree(repoRoot, rel) {
   if (!r || r.status !== 0) return false;
   const line = String(r.stdout || '').split(/\r?\n/)[0] || '';
   return line.charAt(0) === 'S' || line.charAt(0) === 's';
+}
+
+/** 一次列出仓库中 skip-worktree 路径，Git 失败返回 null；批量文件审计调用。 */
+function allSkipWorktree(repoRoot) {
+  const r = git(repoRoot, ['ls-files', '-v', '-z'], { allowFail: true });
+  if (!r || r.status !== 0) return null;
+  const set = new Set();
+  const entries = String(r.stdout || '').split('\0');
+  for (let i = 0; i < entries.length; i++) {
+    const entry = entries[i];
+    if (entry.length <= 2 || (entry.charAt(0) !== 'S' && entry.charAt(0) !== 's')) continue;
+    set.add(slashRel(entry.slice(2)));
+  }
+  return set;
+}
+
+/** 汇总批量文件审计共享的仓库事实，返回缓存状态对象；单次 checkFiles 调用。 */
+function fileAuditState(repoRoot) {
+  return {
+    installed: nativeInstalled.isNativeInstalled(repoRoot),
+    table: loadTable(repoRoot),
+    configPaths: loadConfigPaths(repoRoot).overlay,
+    indexOids: indexOidMap(repoRoot),
+    skipWorktree: allSkipWorktree(repoRoot)
+  };
 }
 
 /** 找出 Git 正在使用的锁文件。 */
@@ -290,8 +330,8 @@ function simulateManaged(buffer, mapped) {
   };
 }
 
-/** 查询单个文件对 Agent 编辑和提交是否安全，不写文件。 */
-function fileStatus(repoRoot, file) {
+/** 查询单个文件对 Agent 编辑和提交是否安全，不写文件；批量调用可传仓库状态缓存。 */
+function fileStatus(repoRoot, file, cache) {
   const productRoot = path.resolve(repoRoot);
   const target = resolveFile(productRoot, file);
   const repository = gitWorkspace.fileRepository(productRoot, target.abs);
@@ -299,16 +339,26 @@ function fileStatus(repoRoot, file) {
   const rel = repository.repositoryRel;
   const displayRel = target.rel;
   const abs = target.abs;
-  const installed = nativeInstalled.isNativeInstalled(root);
+  const cacheKey = cache && typeof cache.get === 'function' ? root.toLowerCase() : '';
+  let state = cacheKey ? cache.get(cacheKey) : null;
+  if (cacheKey && !state) {
+    state = fileAuditState(root);
+    cache.set(cacheKey, state);
+  }
+  const installed = state ? state.installed : nativeInstalled.isNativeInstalled(root);
   const source = isSourceExt(rel, root);
   const library = isLibRel(root, rel);
   const managed = installed && source && !library;
-  const table = loadTable(root);
+  const table = state ? state.table : loadTable(root);
   const mappedRaw = table[rel] || '';
   const mapped = mappedRaw ? parseMapped(mappedRaw) : null;
-  const tracked = isTracked(root, rel);
-  const localProtected = matchesPrefix(rel, loadConfigPaths(root).overlay);
-  const skipped = hasSkipWorktree(root, rel);
+  const tracked = state
+    ? (state.indexOids ? state.indexOids.has(rel) : isTracked(root, rel))
+    : isTracked(root, rel);
+  const localProtected = matchesPrefix(rel, state ? state.configPaths : loadConfigPaths(root).overlay);
+  const skipped = state
+    ? (state.skipWorktree ? state.skipWorktree.has(rel) : hasSkipWorktree(root, rel))
+    : hasSkipWorktree(root, rel);
   let buffer;
   let exists = true;
   try { buffer = fs.readFileSync(abs); }
@@ -402,6 +452,38 @@ function fileStatus(repoRoot, file) {
   };
 }
 
+/** 生成摘要模式的单文件结果，移除内容摘要和大数组；文件审计调用。 */
+function summaryFileStatus(item) {
+  return {
+    rel: item.rel,
+    repositoryRel: item.repositoryRel,
+    path: item.path,
+    repository: item.repository,
+    exists: item.exists,
+    tracked: item.tracked,
+    source: item.source,
+    library: item.library,
+    localProtected: item.localProtected,
+    skipWorktree: item.skipWorktree,
+    filter: item.filter,
+    encoding: item.encoding,
+    content: {
+      size: item.content.size,
+      utf8: item.content.utf8,
+      replacementCount: item.content.replacementCount
+    },
+    simulation: item.simulation ? {
+      lossless: item.simulation.lossless,
+      unencodable: item.simulation.unencodable,
+      droppedCount: item.simulation.droppedCount,
+      requiresTableUpdate: item.simulation.requiresTableUpdate,
+      lineAndBom: item.simulation.lineAndBom,
+      alreadyEncodedBytes: item.simulation.alreadyEncodedBytes
+    } : null,
+    edit: item.edit
+  };
+}
+
 /**
  * 模拟检查一组文件，返回总体是否无阻塞和每文件结果；summary 模式只保留需关注文件。
  * 扩展宿主和测试线程调用。
@@ -411,7 +493,8 @@ function checkFiles(repoRoot, files, opts) {
   const detail = opts && opts.detail != null ? String(opts.detail).trim().toLowerCase() : 'full';
   if (detail !== 'full' && detail !== 'summary') throw new Error('detail 只能是 full 或 summary');
   const root = path.resolve(repoRoot);
-  const items = files.map((file) => fileStatus(root, String(file)));
+  const cache = new Map();
+  const items = files.map((file) => fileStatus(root, String(file), cache));
   // 审计阻断只来自 error；filter 关闭时的非 UTF-8 文件仍不可直接按 UTF-8 编辑，但不是文件错误。
   const blockingFiles = items.filter((item) => item.edit.blocking).map((item) => item.rel);
   const needsRestageFiles = items.filter((item) => item.simulation && item.simulation.requiresTableUpdate).map((item) => item.rel);
@@ -443,9 +526,17 @@ function checkFiles(repoRoot, files, opts) {
   if (detail === 'summary') {
     const attention = items.filter((item) => item.edit.blocking || !item.edit.safe || !item.edit.lossless
       || item.edit.issues.length > 0 || (item.simulation && item.simulation.requiresTableUpdate));
+    const listedFiles = attention.slice(0, SUMMARY_FILE_LIMIT).map(summaryFileStatus);
+    const listedWarnings = warnings.slice(0, SUMMARY_WARNING_LIMIT);
     result.detail = 'summary';
-    result.files = attention;
+    result.files = listedFiles;
+    result.attentionFiles = attention.length;
     result.omittedFiles = items.length - attention.length;
+    result.omittedAttentionFiles = attention.length - listedFiles.length;
+    result.filesTruncated = result.omittedAttentionFiles > 0;
+    result.warnings = listedWarnings;
+    result.warningsOmitted = warnings.length - listedWarnings.length;
+    result.warningsTruncated = result.warningsOmitted > 0;
   }
   return result;
 }
@@ -579,7 +670,11 @@ function preflightView(repoRoot, changed, nativeCheck, code, keil, options) {
       summary: nativeCheck.summary || null,
       blockingFiles: nativeCheck.blockingFiles || [],
       warnings: nativeCheck.warnings || [],
-      omittedFiles: nativeCheck.omittedFiles == null ? 0 : nativeCheck.omittedFiles
+      omittedFiles: nativeCheck.omittedFiles == null ? 0 : nativeCheck.omittedFiles,
+      omittedAttentionFiles: nativeCheck.omittedAttentionFiles || 0,
+      filesTruncated: !!nativeCheck.filesTruncated,
+      warningsOmitted: nativeCheck.warningsOmitted || 0,
+      warningsTruncated: !!nativeCheck.warningsTruncated
     } : null,
     code: codeInfo ? {
       available: codeInfo.available !== false,
@@ -619,6 +714,7 @@ function preflightView(repoRoot, changed, nativeCheck, code, keil, options) {
 }
 
 module.exports = {
+  toolSkip,
   nativeStatus,
   fileStatus,
   checkFiles,

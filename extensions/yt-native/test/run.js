@@ -253,6 +253,64 @@ test('sync invalidates configuration and version changes and keeps project suppo
   } finally { fs.rmSync(root, { recursive: true, force: true }); }
 });
 
+test('sync includes the complete H750 tree and upgrades the old complete stamp', () => {
+  const fs = require('fs');
+  const path = require('path');
+  const os = require('os');
+  const { spawnSync } = require('child_process');
+  const { syncKeilTree } = require('../src/keil_tree');
+  const { keilStampPath } = require('../src/paths');
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'yt-sync-h750-'));
+  const git = (args) => {
+    const r = spawnSync('git', args, { cwd: root, windowsHide: true });
+    assert.strictEqual(r.status, 0, String(r.stderr));
+  };
+  try {
+    git(['init', '-q']);
+    git(['config', 'user.email', 'test@example.com']);
+    git(['config', 'user.name', 'test']);
+    git(['config', 'core.autocrlf', 'false']);
+    fs.appendFileSync(path.join(root, '.git', 'info', 'exclude'), '\n.yt/\n');
+    const rels = [
+      'H750/Drivers/driver.c',
+      'H750/fpga_motion/fpga.c',
+      'H750/Middlewares/middleware.c',
+      'H750/Projects/MDK-ARM/project.sct',
+      'H750/User/main.c'
+    ];
+    for (const rel of rels) {
+      fs.mkdirSync(path.dirname(path.join(root, rel)), { recursive: true });
+      fs.writeFileSync(path.join(root, rel), 'original ' + rel + '\n', 'utf8');
+    }
+    git(['add', '.']);
+    git(['commit', '-qm', 'base']);
+    const kn = path.join(root, '.yt', 'keil-native');
+    syncKeilTree(root);
+    for (const rel of rels) {
+      assert.strictEqual(fs.readFileSync(path.join(kn, rel), 'utf8'), 'original ' + rel + '\n');
+    }
+
+    fs.writeFileSync(path.join(root, 'H750/Drivers/driver.c'), 'updated\n', 'utf8');
+    fs.writeFileSync(path.join(root, 'H750/User/untracked.c'), 'new\n', 'utf8');
+    syncKeilTree(root);
+    assert.strictEqual(fs.readFileSync(path.join(kn, 'H750/Drivers/driver.c'), 'utf8'), 'updated\n');
+    assert.strictEqual(fs.readFileSync(path.join(kn, 'H750/User/untracked.c'), 'utf8'), 'new\n');
+
+    const stampFile = keilStampPath(root);
+    const stamp = JSON.parse(fs.readFileSync(stampFile, 'utf8'));
+    stamp.version = 5;
+    fs.writeFileSync(stampFile, JSON.stringify(stamp));
+    fs.rmSync(path.join(kn, 'H750', 'Middlewares'), { recursive: true });
+    assert.notStrictEqual(syncKeilTree(root).cacheHit, true);
+    assert.strictEqual(
+      fs.readFileSync(path.join(kn, 'H750/Middlewares/middleware.c'), 'utf8'),
+      'original H750/Middlewares/middleware.c\n'
+    );
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test('source snapshots handle staged edits, restored timestamps, new directories and library warnings', () => {
   const fs = require('fs');
   const path = require('path');
@@ -3483,9 +3541,56 @@ test('file audit reports managed encoding, local-only paths, libraries and block
     const compact = audit.checkFiles(root, [file, lib, good], { detail: 'summary' });
     assert.strictEqual(compact.detail, 'summary');
     assert.strictEqual(compact.files.length, 2);
+    assert.strictEqual(compact.attentionFiles, 2);
     assert.strictEqual(compact.omittedFiles, 1);
+    assert.strictEqual(compact.filesTruncated, false);
     assert.ok(!compact.files.some((entry) => entry.rel === 'User/good.c'));
+    assert.ok(compact.files.every((entry) => entry.content.replacementPositions === undefined));
+    assert.ok(compact.files.every((entry) => !entry.simulation || entry.simulation.blobDigest === undefined));
+    const many = [];
+    for (let i = 0; i < 50; i++) {
+      const manyFile = path.join(root, 'Libraries', 'many-' + i + '.c');
+      fs.writeFileSync(manyFile, 'int many_' + i + ' = "库";\n', 'utf8');
+      many.push(manyFile);
+    }
+    const capped = audit.checkFiles(root, many, { detail: 'summary' });
+    assert.strictEqual(capped.files.length, 20);
+    assert.strictEqual(capped.attentionFiles, 50);
+    assert.strictEqual(capped.omittedAttentionFiles, 30);
+    assert.strictEqual(capped.filesTruncated, true);
+    assert.strictEqual(capped.summary.warnings, 50);
+    assert.strictEqual(capped.warnings.length, 40);
+    assert.strictEqual(capped.warningsOmitted, 10);
+    assert.strictEqual(capped.warningsTruncated, true);
     assert.throws(() => audit.checkFiles(root, [good], { detail: 'other' }), /full 或 summary/);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('batch file audit preserves skip-worktree state with one repository scan', () => {
+  const fs = require('fs');
+  const os = require('os');
+  const path = require('path');
+  const { spawnSync } = require('child_process');
+  const audit = require('../src/agent_audit');
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'yt-native-batch-skip-'));
+  try {
+    const git = (args) => {
+      const result = spawnSync('git', args, { cwd: root, windowsHide: true, encoding: 'utf8' });
+      assert.strictEqual(result.status, 0, result.stderr || result.stdout);
+    };
+    git(['init']);
+    git(['config', 'user.name', 'Test']);
+    git(['config', 'user.email', 'test@example.invalid']);
+    fs.writeFileSync(path.join(root, 'local.c'), 'int local;\n', 'utf8');
+    git(['add', 'local.c']);
+    git(['commit', '-m', 'add local']);
+    git(['update-index', '--skip-worktree', '--', 'local.c']);
+    const checked = audit.checkFiles(root, ['local.c'], { detail: 'summary' });
+    assert.strictEqual(checked.files.length, 1);
+    assert.strictEqual(checked.files[0].skipWorktree, true);
+    assert.strictEqual(checked.files[0].edit.commitMode, 'local-only');
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }
@@ -3528,6 +3633,28 @@ test('preflight combines git changes, native safety, code context and build need
       assert.ok(Object.prototype.hasOwnProperty.call(action, 'evidence'));
       assert.ok(Object.prototype.hasOwnProperty.call(action, 'workspaceRevision'));
     }
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('native MCP tools skip directly when the filter switch is off', () => {
+  const fs = require('fs');
+  const os = require('os');
+  const path = require('path');
+  const settings = require('../../shared/yt_settings');
+  const { toolSkip } = require('../src/agent_audit');
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'yt-native-mcp-skip-'));
+  try {
+    settings.set(root, 'native', 'enabled', false);
+    assert.deepStrictEqual(toolSkip(root), {
+      schema: 1,
+      skipped: true,
+      reason: 'native-disabled',
+      message: 'yt-native 过滤器未启用，已跳过'
+    });
+    settings.set(root, 'native', 'enabled', true);
+    assert.strictEqual(toolSkip(root), null);
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }
@@ -3586,7 +3713,7 @@ test('keil tree status detects current, changed source and missing target withou
     fs.writeFileSync(path.join(keilNativeRoot(root), logRel), 'old log', 'utf8');
     saveTable(root, { 'a.c': 'Utf8' });
     fs.writeFileSync(keilStampPath(root), JSON.stringify({
-      version: 5, head: '', files: { 'a.c': statStamp(src) }, targets: { 'a.c': statStamp(dst) }, kinds: { 'a.c': 'Utf8' }
+      version: 6, head: '', files: { 'a.c': statStamp(src) }, targets: { 'a.c': statStamp(dst) }, kinds: { 'a.c': 'Utf8' }
     }), 'utf8');
     const seededStamp = JSON.parse(fs.readFileSync(keilStampPath(root), 'utf8'));
     seededStamp.files[logRel] = 'old-source';

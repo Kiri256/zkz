@@ -79,6 +79,8 @@ node .\extensions\yt-gitmodules\src\cli.js delivery --repo E:\work\b_01 --base o
 | `yt_gitmodules_pin_version` | 核对远端后切换子模块并暂存 Gitlink |
 | `yt_gitmodules_resume_branch` | 从固定版本恢复已有本地开发分支 |
 
+产品仓同时没有 `.gitmodules` 和 `.yt-gitmodules.json` 时，上述 MCP 工具直接返回 `skipped=true`，不读取子模块状态。
+
 写操作不会自动提交产品仓、推送子模块、移动标签或自动选择最新版本。
 
 ## 设置

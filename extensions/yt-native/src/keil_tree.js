@@ -21,7 +21,8 @@ const SKIP_DIR = new Set(DEFAULT_SKIP_DIR);
 const PROJECT_KEEP_EXT = ['.sct', '.ini', '.scf'];
 const SYNC_READY_FILE = '.yt-sync-ready';
 // 5：分支或 HEAD 变化不再整棵重写。kinds 记下每个文件当时的编码，编码变了才重写那一个。
-const SYNC_VERSION = 5;
+// 6：同步完整 H750 子树，旧版本缓存自动升级一次。
+const SYNC_VERSION = 6;
 
 function syncFingerprint(table, libraries) {
   return crypto.createHash('sha256').update(JSON.stringify([
@@ -64,7 +65,7 @@ function listTopDirs(repoRoot, libraryTops) {
   const libs = new Set(libraryTops.map((s) => s.toLowerCase()));
   const out = [];
   for (const ent of ents) {
-    if (skipDirName(ent.name) || ent.name === 'Project' || ent.name === 'H750') continue;
+    if (skipDirName(ent.name) || ent.name === 'Project') continue;
     const full = path.join(repoRoot, ent.name);
     if (libs.has(ent.name.toLowerCase())) continue;
     if (ent.isDirectory() || ent.isSymbolicLink()) {

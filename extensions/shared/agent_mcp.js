@@ -27,6 +27,17 @@ function knownTool(tools, name) {
   return false;
 }
 
+/** 判断结果是否已带完整工作区元数据，返回是否可跳过重复快照补全；扩展宿主 MCP 桥调用。 */
+function hasWorkspaceMetadata(value, full) {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
+  if (typeof value.workspaceRevision !== 'string' || !value.workspaceRevision) return false;
+  if (typeof value.generatedAt !== 'string' || !value.generatedAt) return false;
+  if (typeof value.cached !== 'boolean' || typeof value.partial !== 'boolean') return false;
+  if (!full) return true;
+  return ['gitRevision', 'encodingRevision', 'codeRevision', 'buildRevision']
+    .every((key) => typeof value[key] === 'string');
+}
+
 /** 给返回对象中的失败结果补稳定错误码，已有业务错误码时保持不变。扩展宿主调用。 */
 function stableErrorText(value) {
   const text = String(value == null ? '' : value);
@@ -498,14 +509,16 @@ function startAgentBridge(vscode, context, spec) {
     const raw = wrapped ? returned.text : returned;
     let parsed = null;
     try { parsed = JSON.parse(String(raw)); } catch (_) { /* 非 JSON 工具结果原样返回 */ }
-    if (!workspaceMetadata || !parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return returned;
+    const full = String(args && args.detail || '').toLowerCase() === 'full';
+    if (!workspaceMetadata || !parsed || typeof parsed !== 'object' || Array.isArray(parsed)
+      || parsed.skipped === true || hasWorkspaceMetadata(parsed, full)) return returned;
     try {
       const snapshot = await workspaceModel.getWorkspaceSnapshot(roots[0]);
       const decorated = workspaceModel.attachMetadata(parsed, snapshot, {
         generatedAt: parsed.generatedAt,
         cached: wrapped ? !!returned.cached : parsed.cached === true,
         partial: parsed.partial === true,
-        full: String(args && args.detail || '').toLowerCase() === 'full'
+        full: full
       });
       const value = Object.assign({ ytMcpResult: true, text: JSON.stringify(decorated), cached: decorated.cached }, wrapped ? returned : {});
       return value;
@@ -586,4 +599,4 @@ function startAgentBridge(vscode, context, spec) {
   return pending;
 }
 
-module.exports = { handleMcp, startAgentMcp, startAgentBridge, portCandidates, workspaceSeed, setCodexMcp };
+module.exports = { handleMcp, startAgentMcp, startAgentBridge, hasWorkspaceMetadata, portCandidates, workspaceSeed, setCodexMcp };

@@ -115,6 +115,16 @@ async function run() {
     assert.strictEqual(observed[0].bytes, 11);
     assert.ok(observed[0].ms >= 0);
 
+    const noConfig = path.join(root, 'no-gitmodules-config');
+    fs.mkdirSync(noConfig, { recursive: true });
+    const skipped = JSON.parse(await invokeMcpTool('yt_gitmodules_status', {}, noConfig));
+    assert.deepStrictEqual(skipped, {
+      schema: 1,
+      skipped: true,
+      reason: 'gitmodules-unconfigured',
+      message: '当前产品仓没有 .gitmodules 或 .yt-gitmodules.json，已跳过'
+    });
+
     const fixture = createFixture(root);
     let status = await buildStatus(fixture.product);
     const screw = status.components.find((item) => item.name === 'process_screw');

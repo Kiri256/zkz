@@ -579,13 +579,18 @@ function agentBuildDiagnostics() {
   };
 }
 
+/** 判断活动调试是否阻止某个 MCP 工具，返回是否禁止执行。扩展宿主调用。 */
+function mcpToolBlockedByDebug(name, active) {
+  return !!active && name === 'yt_flash';
+}
+
 // 执行本扩展 MCP 上的工具。返回给代理的文本。扩展宿主调用。
 async function invokeAgentTool(name, args) {
   if (name.startsWith('yt_debug_')) {
     if (!debugController) throw new Error('调试控制器尚未初始化');
     return JSON.stringify(await debugController.invoke(name, args || {}));
   }
-  if ((name === 'yt_build' || name === 'yt_rebuild' || name === 'yt_flash') && debugController && debugController.hasActiveSession()) {
+  if (mcpToolBlockedByDebug(name, debugController && debugController.hasActiveSession())) {
     return JSON.stringify({ schema: 1, success: false, status: 'debug-active', error: '调试会话正在运行；请先通过 yt_debug_control action=stop 停止或由用户结束调试' });
   }
   if (name === 'yt_keil_status') {
@@ -642,5 +647,5 @@ function deactivate() {
 module.exports = {
   activate, deactivate, runAgentBuildResult, keilStatusText,
   buildPlanTool, startBuildJob, agentBuildDiagnostics,
-  KEIL_TOOLS, invokeAgentTool
+  KEIL_TOOLS, invokeAgentTool, mcpToolBlockedByDebug
 };

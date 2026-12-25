@@ -302,7 +302,7 @@ function createDebugController(host, injected) {
     rec.revision = (Number(rec.revision) || 0) + 1;
   }
 
-  /** 释放 MCP 调试会话持有的工程操作锁，允许多步流程在异常终止后恢复。 */
+  /** 释放 MCP 调试准备和启动阶段持有的工程操作锁，允许异常终止后恢复。 */
   function releaseLease() {
     if (activeLease) {
       try { activeLease.release(); } catch (_) { /* 锁已经释放 */ }
@@ -330,7 +330,7 @@ function createDebugController(host, injected) {
     }
   }
 
-  /** 处理会话终止事件，更新状态并释放 MCP 持有的工程锁。 */
+  /** 处理会话终止事件并更新状态，调试正文不长期持有工程锁。 */
   function onDidTerminate(session) {
     setState(session, 'terminated');
     managed.delete(String(session.id));
@@ -580,6 +580,8 @@ function createDebugController(host, injected) {
       }, settleMs);
       const session = managed.get(sessionId) || activeSession();
       const logs = prepared.logs || [];
+      // AXF 已复制到 .yt/output.axf，调试运行期间释放锁以允许继续编译。
+      releaseLease();
       return {
         schema: 1, success: true, action: 'start',
         preparedLogs: logs.slice(-3).map((line) => clipText(line, 200).text), preparedLogsOmitted: Math.max(0, logs.length - 3),

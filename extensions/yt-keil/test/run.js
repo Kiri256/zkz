@@ -1605,6 +1605,14 @@ test('each workspace window gets its own mcp port', () => {
   });
 });
 
+test('active debug keeps MCP build and rebuild available while blocking flash', () => {
+  const { mcpToolBlockedByDebug } = require('../src/extension');
+  assert.strictEqual(mcpToolBlockedByDebug('yt_build', true), false);
+  assert.strictEqual(mcpToolBlockedByDebug('yt_rebuild', true), false);
+  assert.strictEqual(mcpToolBlockedByDebug('yt_flash', true), true);
+  assert.strictEqual(mcpToolBlockedByDebug('yt_flash', false), false);
+});
+
 test('debug MCP covers lifecycle, DAP observation, safe evaluation and managed breakpoints', require('./debug_mcp_test'));
 
 function finish() {

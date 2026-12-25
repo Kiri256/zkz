@@ -300,7 +300,7 @@ function guarded(handler) {
   };
 }
 
-/** 为已识别的产品仓启动 MCP 服务并写入编辑器与 Codex 配置；扩展宿主线程异步调用。 */
+/** 为已识别的产品仓启动 MCP 服务并写入编辑器与 Codex 配置，返回桥接结果；扩展宿主线程异步调用。 */
 async function startGitmodulesMcp(context, provider) {
   const repoRoot = await resolveProductRoot(false);
   if (!repoRoot) return null;
@@ -308,7 +308,9 @@ async function startGitmodulesMcp(context, provider) {
     const currentRoot = await resolveProductRoot(false);
     if (!currentRoot) throw new Error('无法唯一识别产品仓');
     const result = await invokeMcpTool(name, args, currentRoot);
-    if (name === 'yt_gitmodules_start_development' || name === 'yt_gitmodules_pin_version') {
+    let skipped = false;
+    try { skipped = !!JSON.parse(result).skipped; } catch (_) { /* 非结构化结果按未跳过处理 */ }
+    if (!skipped && (name === 'yt_gitmodules_start_development' || name === 'yt_gitmodules_pin_version')) {
       await refreshStatus(provider, false);
     }
     return result;

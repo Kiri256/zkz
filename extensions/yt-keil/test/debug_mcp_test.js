@@ -100,6 +100,7 @@ module.exports = async function runDebugMcpTest() {
   fs.writeFileSync(path.join(root, 'Project', 'MDK-ARM(uV4)', 'b_01.uvproj'), '');
   const fake = createHost(root);
   let released = 0;
+  let leaseHeld = false;
   let writeConfig = { enabled: false, memoryRanges: [] };
   let confirmResult = true;
   let confirmCount = 0;
@@ -107,7 +108,16 @@ module.exports = async function runDebugMcpTest() {
     root,
     readiness: async () => ({ fresh: true, reasons: [], axf: { exists: true }, hex: { exists: true } }),
     prepare: async () => ({ code: 0, logs: ['prepared'] }),
-    acquireLease: async () => ({ release() { released += 1; } }),
+    acquireLease: async () => {
+      leaseHeld = true;
+      let done = false;
+      return { release() {
+        if (done) return;
+        done = true;
+        leaseHeld = false;
+        released += 1;
+      } };
+    },
     debugConfiguration: () => ({ name: '调试', type: 'cortex-debug', request: 'attach' }),
     getWriteConfig: () => writeConfig,
     confirmWrite: async () => { confirmCount += 1; return confirmResult; }
@@ -142,6 +152,9 @@ module.exports = async function runDebugMcpTest() {
     assert.strictEqual(started.session.ownedByMcp, true);
     assert.strictEqual(started.session.state, 'stopped');
     assert.strictEqual(controller.hasActiveSession(), true);
+    assert.strictEqual(leaseHeld, false);
+    assert.strictEqual(released, 1);
+    assert.strictEqual((await controller.invoke('yt_debug_status', {})).operationLockHeld, false);
     await assert.rejects(() => controller.invoke('yt_debug_control', { action: 'start', settleMs: 500 }), /已有活动调试会话/);
     assert.strictEqual((await controller.invoke('yt_debug_inspect', { action: 'threads' })).threads[0].id, 1);
     const stack = await controller.invoke('yt_debug_inspect', { action: 'stack', threadId: 1 });

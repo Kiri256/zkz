@@ -243,7 +243,7 @@ function activate(context) {
       },
       {
         name: 'yt_native_check_files',
-        description: '只读模拟一组文件的 clean/smudge 往返。默认 summary 只列出需关注文件并返回 omittedFiles；detail=full 返回全部文件和完整模拟数据。不暂存。',
+        description: '只读模拟一组文件的 clean/smudge 往返。默认 summary 最多展开 20 个需关注文件和 40 条告警，并返回完整计数与截断标记；detail=full 返回全部文件、告警和完整模拟数据。不暂存。',
         inputSchema: {
           type: 'object',
           properties: {
@@ -417,6 +417,8 @@ function fileStatusView(status, args) {
 async function invokeAgentTool(name, args) {
   const repo = auditRepo(args);
   const audit = require('./agent_audit');
+  const skipped = audit.toolSkip(repo);
+  if (skipped) return JSON.stringify(skipped);
   if (name === 'yt_native_status') {
     const detail = String(args && args.detail || 'summary').toLowerCase();
     const value = await workspaceModel.cachedWorkspaceResult(repo, 'yt_native_status', args, async (snapshot) => {

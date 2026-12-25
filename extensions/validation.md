@@ -50,15 +50,18 @@ node .\extensions\tools\benchmark_snapshot.js --workspace E:\work\b_01_4 --basel
 - 固定版本核对 `origin`，切换子模块并只暂存产品仓 gitlink。
 - 固定版本进入 detached HEAD 后，可以切回已有本地开发分支。
 - 子模块不干净时写操作直接停止。
+- 产品仓没有 `.gitmodules` 和 `.yt-gitmodules.json` 时，MCP 工具直接返回跳过结果。
 - `delivery` 命令可作为 CI 入口，核对清洁状态、Gitlink、提交所属远端分支、产品必需组件并输出受影响产品矩阵；`--require-build` 同时核对 Keil 构建状态。
 
 ## yt Native
 
 - 在干净真源启用过滤器后，GBK、UTF-8 和 ASCII 文件在工作区均为 UTF-8，提交后 blob 编码不变。
 - 停用过滤器后工作区恢复原编码，未提交修改保留。
+- 停用过滤器后，MCP 工具直接返回跳过结果。
 - 切换分支、重命名或修改编码规则后，刷新编码表结果正确。
 - 同步编烧树后，业务源为仓库编码，库目录为链接和预期编码。
 - 本地配置保护开启时，`native.paths` 文件不影响普通 Git 差异，且检出、拉取和 reset 后本地内容保留。
+- 批量文件检查复用单次仓库状态，摘要限制展开文件数和告警数但仍返回完整计数。
 - 编码不一致或含不可表示字符的文件在提交前被阻止或报告。
 
 ## yt Code
