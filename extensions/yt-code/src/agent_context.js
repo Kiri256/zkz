@@ -110,6 +110,314 @@ function compactFlags(flags) {
   };
 }
 
+const FILE_CONTEXT_MAX_BYTES = 16000;
+const FILE_CONTEXT_MIN_BYTES = 1024;
+const FILE_CONTEXT_MAX_ALLOWED_BYTES = 65536;
+const FILE_CONTEXT_PAGE_CACHE_LIMIT = 16;
+const FILE_CONTEXT_PAGE_CACHE_TTL_MS = 60000;
+const FILE_CONTEXT_PAGE_CACHE_MAX_BYTES = 4 * 1024 * 1024;
+const fileContextPageCache = new Map();
+const FILE_CONTEXT_SECTIONS = [
+  'schema', 'readOnly', 'revision', 'file', 'configuration', 'compileCommand',
+  'targetFlags', 'fileFlags', 'macroSources', 'macroConflicts', 'effectiveMacros',
+  'selectedMacros', 'missingMacros'
+];
+
+/** 读取完整文件上下文的分页字节数，返回 1024 到 65536 之间的整数。文件上下文分页调用。 */
+function fileContextPageBytes(args) {
+  if (!args || args.maxBytes == null) return FILE_CONTEXT_MAX_BYTES;
+  const value = Number(args.maxBytes);
+  if (!Number.isInteger(value) || value < FILE_CONTEXT_MIN_BYTES || value > FILE_CONTEXT_MAX_ALLOWED_BYTES) {
+    throw new Error('maxBytes 必须是 1024 到 65536 之间的整数');
+  }
+  return value;
+}
+
+/** 读取完整上下文的分段名称，返回按原对象顺序排列的顶层字段。文件上下文分页调用。 */
+function fileContextSectionsArg(context, args) {
+  const available = Object.keys(context || {}).filter((key) => key !== 'detail');
+  if (!args || args.sections == null) return available;
+  const raw = Array.isArray(args.sections) ? args.sections : String(args.sections).split(',');
+  const allowed = new Set(available);
+  const wanted = new Set();
+  for (const item of raw) {
+    const name = String(item || '').trim();
+    if (!name) continue;
+    if (!allowed.has(name)) throw new Error('未知文件上下文分段: ' + name);
+    wanted.add(name);
+  }
+  if (!wanted.size) throw new Error('sections 不能为空');
+  return available.filter((name) => wanted.has(name));
+}
+
+/** 生成只含有效 UTF-8 字符边界的字符串分块，返回不超过目标字节数的块数组。文件上下文分页调用。 */
+function splitUtf8String(value, budget) {
+  const text = String(value);
+  const out = [];
+  let offset = 0;
+  while (offset < text.length) {
+    let low = 1;
+    let high = text.length - offset;
+    let take = 1;
+    while (low <= high) {
+      const mid = (low + high) >> 1;
+      if (Buffer.byteLength(text.slice(offset, offset + mid), 'utf8') <= budget) {
+        take = mid;
+        low = mid + 1;
+      } else high = mid - 1;
+    }
+    let end = offset + take;
+    if (end < text.length && end > offset && /[\uD800-\uDBFF]/.test(text.charAt(end - 1))) end -= 1;
+    if (end <= offset) end = offset + take;
+    out.push(text.slice(offset, end));
+    offset = end;
+  }
+  return out;
+}
+
+/** 把文件上下文按对象键或数组项打包成紧凑分段，返回不超目标字节数的数组。文件上下文分页调用。 */
+function packFileContext(value, maxBytes) {
+  const out = [];
+  const segmentBytes = (segment) => Buffer.byteLength(JSON.stringify(segment), 'utf8');
+  const add = (segPath, item, extra) => {
+    const segment = Object.assign({ path: segPath, value: item }, extra || {});
+    const bytes = segmentBytes(segment);
+    if (typeof item === 'string' && bytes > maxBytes) {
+      const parts = splitUtf8String(item, Math.max(128, maxBytes - 512));
+      for (let i = 0; i < parts.length; i++) {
+        out.push({ path: segPath, partial: true, part: i + 1, parts: parts.length, value: parts[i] });
+      }
+      return;
+    }
+    out.push(segment);
+  };
+  const walk = (item, segPath, extra) => {
+    const whole = Object.assign({ path: segPath, value: item }, extra || {});
+    if (segmentBytes(whole) <= maxBytes) {
+      out.push(whole);
+      return;
+    }
+    if (Array.isArray(item)) {
+      if (!item.length) return add(segPath, [], extra);
+      let batch = [];
+      let batchStart = 0;
+      const flush = (end) => {
+        if (!batch.length) return;
+        out.push(Object.assign({
+          path: segPath, partial: true, range: [batchStart, end], value: batch
+        }, extra || {}));
+        batch = [];
+      };
+      for (let i = 0; i < item.length; i++) {
+        const candidate = batch.concat([item[i]]);
+        const segment = Object.assign({ path: segPath, partial: true, range: [batch.length ? batchStart : i, i + 1], value: candidate }, extra || {});
+        if (segmentBytes(segment) <= maxBytes) {
+          if (!batch.length) batchStart = i;
+          batch = candidate;
+          continue;
+        }
+        if (!batch.length) {
+          walk(item[i], segPath.concat(String(i)), extra);
+          continue;
+        }
+        flush(i);
+        const single = Object.assign({ path: segPath, partial: true, range: [i, i + 1], value: [item[i]] }, extra || {});
+        if (segmentBytes(single) <= maxBytes) {
+          batchStart = i;
+          batch = [item[i]];
+        } else walk(item[i], segPath.concat(String(i)), extra);
+      }
+      flush(item.length);
+      return;
+    }
+    if (item && typeof item === 'object') {
+      const keys = Object.keys(item);
+      if (!keys.length) return add(segPath, {}, extra);
+      let batch = {};
+      const flush = () => {
+        if (!Object.keys(batch).length) return;
+        out.push(Object.assign({ path: segPath, partial: true, value: batch }, extra || {}));
+        batch = {};
+      };
+      for (const key of keys) {
+        const candidate = Object.assign({}, batch, { [key]: item[key] });
+        const segment = Object.assign({ path: segPath, partial: true, value: candidate }, extra || {});
+        if (segmentBytes(segment) <= maxBytes) {
+          batch = candidate;
+          continue;
+        }
+        flush();
+        const single = Object.assign({ path: segPath, partial: true, value: { [key]: item[key] } }, extra || {});
+        if (segmentBytes(single) <= maxBytes) batch = { [key]: item[key] };
+        else walk(item[key], segPath.concat(key), extra);
+      }
+      flush();
+      return;
+    }
+    add(segPath, item, extra);
+  };
+  walk(value, []);
+  return out;
+}
+
+/** 编码文件上下文分页游标，返回带文件、修订和分段校验的字符串。文件上下文分页调用。 */
+function fileContextCursor(context, sections, offset, maxBytes, names, request) {
+  return Buffer.from(JSON.stringify({
+    v: 3, o: offset, f: context.file || '', r: context.revision || '', s: sections, m: maxBytes,
+    n: names || [], a: request || {}
+  }), 'utf8').toString('base64').replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/g, '');
+}
+
+/** 解码并核对文件上下文分页游标，返回起始段序号。文件上下文分页调用。 */
+function fileContextCursorOffset(context, sections, cursor, maxBytes, names, request) {
+  if (!cursor) return 0;
+  try {
+    const text = Buffer.from(String(cursor).replace(/-/g, '+').replace(/_/g, '/'), 'base64').toString('utf8');
+    const value = JSON.parse(text);
+    if (!value || value.v !== 3 || !Number.isInteger(value.o) || value.o < 0
+      || value.f !== (context.file || '') || value.r !== (context.revision || '')
+      || JSON.stringify(value.s) !== JSON.stringify(sections) || value.m !== maxBytes
+      || JSON.stringify(value.n || []) !== JSON.stringify(names || [])
+      || JSON.stringify(value.a || {}) !== JSON.stringify(request || {})) throw new Error('stale');
+    return value.o;
+  } catch (_) {
+    throw new Error('cursor 无效或文件上下文已变化，请从第一页重新请求');
+  }
+}
+
+/** 解码文件上下文游标，返回校验过版本的原始字段；分页缓存调用。 */
+function decodeFileContextCursor(cursor) {
+  try {
+    const text = Buffer.from(String(cursor).replace(/-/g, '+').replace(/_/g, '/'), 'base64').toString('utf8');
+    const value = JSON.parse(text);
+    if (!value || value.v !== 3 || !Number.isInteger(value.o) || value.o < 0
+      || typeof value.f !== 'string' || typeof value.r !== 'string'
+      || !Array.isArray(value.s) || !Number.isInteger(value.m)
+      || !Array.isArray(value.n) || !value.a || typeof value.a !== 'object' || Array.isArray(value.a)) throw new Error('bad');
+    return value;
+  } catch (_) {
+    throw new Error('cursor 无效或文件上下文已变化，请从第一页重新请求');
+  }
+}
+
+/** 生成缓存键，返回文件、修订、分段和页大小对应的稳定标识。分页缓存调用。 */
+function fileContextPageCacheKey(file, revision, sections, maxBytes, names, request) {
+  return JSON.stringify([file || '', revision || '', sections || [], maxBytes, names || [], request || {}]);
+}
+
+/** 从已打包段生成指定页，返回带下一页游标的响应。分页缓存调用。 */
+function fileContextPageFromEntry(entry, start, cursor, cacheKind) {
+  if (start > entry.segments.length) throw new Error('cursor 超出文件上下文范围');
+  const page = [];
+  let used = 0;
+  let end = start;
+  while (end < entry.segments.length) {
+    const size = Buffer.byteLength(JSON.stringify(entry.segments[end]), 'utf8') + (page.length ? 1 : 0);
+    if (page.length && used + size > entry.maxBytes) break;
+    page.push(entry.segments[end]);
+    used += size;
+    end += 1;
+  }
+  const complete = end >= entry.segments.length;
+  const nextCursor = complete ? null : fileContextCursor({
+    file: entry.file, revision: entry.revision
+  }, entry.sections, end, entry.maxBytes, entry.names, entry.request);
+  return {
+    schema: entry.schema, readOnly: true, revision: entry.revision, file: entry.file,
+    detail: 'full', sections: entry.sections, cacheKind: cacheKind,
+    pagination: {
+      complete: complete, cursor: cursor || null, nextCursor: nextCursor,
+      startSegment: start, endSegment: end, returnedSegments: page.length, totalSegments: entry.segments.length,
+      returnedBytes: used, totalBytes: entry.totalBytes, maxBytes: entry.maxBytes
+    },
+    segments: page
+  };
+}
+
+/** 保存有界文件上下文分段计划，返回是否纳入缓存。分页缓存调用。 */
+function rememberFileContextPage(entry, key, now) {
+  fileContextPageCache.delete(key);
+  const bytes = Buffer.byteLength(JSON.stringify(entry.segments), 'utf8');
+  if (bytes > FILE_CONTEXT_PAGE_CACHE_MAX_BYTES) return false;
+  fileContextPageCache.set(key, { entry: entry, expiresAt: now + FILE_CONTEXT_PAGE_CACHE_TTL_MS, bytes: bytes });
+  const totalBytes = () => {
+    let value = 0;
+    for (const item of fileContextPageCache.values()) value += item.bytes;
+    return value;
+  };
+  while (fileContextPageCache.size > FILE_CONTEXT_PAGE_CACHE_LIMIT || totalBytes() > FILE_CONTEXT_PAGE_CACHE_MAX_BYTES) {
+    fileContextPageCache.delete(fileContextPageCache.keys().next().value);
+  }
+  return true;
+}
+
+/** 返回分页缓存当前条目、字节计数和上限，供诊断和测试使用。分页缓存调用。 */
+function fileContextPageCacheStatus() {
+  let bytes = 0;
+  for (const item of fileContextPageCache.values()) bytes += item.bytes;
+  return { entries: fileContextPageCache.size, bytes: bytes, maxBytes: FILE_CONTEXT_PAGE_CACHE_MAX_BYTES };
+}
+
+/** 按游标读取已缓存页，缓存未命中、revision 或请求参数不匹配返回 null；文件上下文工具调用。 */
+function cachedFileContextPage(cursor, expectedFile, expectedRevision, args) {
+  const value = decodeFileContextCursor(cursor);
+  const maxBytes = fileContextPageBytes(args);
+  const sections = args && args.sections != null
+    ? FILE_CONTEXT_SECTIONS.filter((name) => new Set((Array.isArray(args.sections)
+      ? args.sections : String(args.sections).split(',')).map((item) => String(item || '').trim())).has(name))
+    : value.s.slice();
+  const names = macroNamesArg(args) || [];
+  const request = {
+    flavor: args && args.flavor != null ? String(args.flavor) : '',
+    target: args && args.target != null ? String(args.target) : ''
+  };
+  const expected = String(expectedFile || '').replace(/\\/g, '/');
+  const actual = String(value.f || '').replace(/\\/g, '/');
+  const sameFile = process.platform === 'win32' ? expected.toLowerCase() === actual.toLowerCase() : expected === actual;
+  if (!sameFile || value.r !== (expectedRevision || '')
+    || JSON.stringify(value.s) !== JSON.stringify(sections) || value.m !== maxBytes
+    || JSON.stringify(value.n) !== JSON.stringify(names)
+    || JSON.stringify(value.a) !== JSON.stringify(request)) return null;
+  const key = fileContextPageCacheKey(value.f, value.r, value.s, value.m, value.n, value.a);
+  const hit = fileContextPageCache.get(key);
+  const now = Date.now();
+  if (!hit || hit.expiresAt <= now) {
+    if (hit) fileContextPageCache.delete(key);
+    return null;
+  }
+  fileContextPageCache.delete(key);
+  fileContextPageCache.set(key, hit);
+  return fileContextPageFromEntry(hit.entry, value.o, cursor, 'pagination-hit');
+}
+
+/** 对较大的完整文件上下文按段分页，返回带游标和完整计数的页面。文件上下文分页调用。 */
+function paginateFileContext(context, args) {
+  const maxBytes = fileContextPageBytes(args);
+  const sections = fileContextSectionsArg(context, args);
+  const selected = {};
+  for (const name of sections) selected[name] = context[name];
+  const totalBytes = Buffer.byteLength(JSON.stringify(selected), 'utf8');
+  if (!args || (args.sections == null && !args.cursor && totalBytes <= maxBytes)) return context;
+  const segments = packFileContext(selected, maxBytes);
+  const names = macroNamesArg(args) || [];
+  const request = {
+    flavor: args && args.flavor != null ? String(args.flavor) : '',
+    target: args && args.target != null ? String(args.target) : ''
+  };
+  const start = fileContextCursorOffset(context, sections, args && args.cursor, maxBytes, names, request);
+  const entry = {
+    schema: context.schema, revision: context.revision, file: context.file,
+    sections: sections, maxBytes: maxBytes, names: names, request: request,
+    totalBytes: totalBytes, segments: segments
+  };
+  const key = fileContextPageCacheKey(entry.file, entry.revision, sections, maxBytes, names, request);
+  const remembered = rememberFileContextPage(entry, key, Date.now());
+  const cacheKind = args && args.cursor
+    ? (remembered ? 'pagination-regenerated' : 'pagination-uncached')
+    : (remembered ? 'pagination-seeded' : 'pagination-uncached');
+  return fileContextPageFromEntry(entry, start, args && args.cursor, cacheKind);
+}
+
 /**
  * 生成文件上下文摘要或完整结果；摘要默认省略完整参数和宏来源，可按宏名取回。
  * 返回新对象，扩展宿主和测试线程调用。
@@ -117,7 +425,7 @@ function compactFlags(flags) {
 function fileContextView(context, args) {
   const detail = detailArg(args, 'summary');
   const names = macroNamesArg(args);
-  if (detail === 'full' && !names) return context;
+  if (detail === 'full' && !names) return paginateFileContext(context, args);
   const result = Object.assign({}, context, { detail: detail });
   const wanted = names ? new Set(names) : null;
   const effective = context.effectiveMacros || { values: {}, origins: {} };
@@ -164,7 +472,7 @@ function fileContextView(context, args) {
       compileArgumentCount: argumentsCount
     };
   }
-  return result;
+  return detail === 'full' ? paginateFileContext(result, args) : result;
 }
 
 /** 汇总预处理结果里的未知宏并生成使用提示，返回未知宏和提示数组。扩展宿主和测试线程调用。 */
@@ -453,7 +761,7 @@ module.exports = {
   detailArg,
   macroNamesArg,
   codeContextView,
-  fileContextView,
+  fileContextView, paginateFileContext, cachedFileContextPage, fileContextPageCacheStatus,
   preprocessorHints,
   checkCppView,
   dedupeDiagnosticNotes,

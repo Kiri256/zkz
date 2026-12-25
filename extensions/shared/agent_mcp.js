@@ -67,6 +67,54 @@ function timingArgs(args) {
   return out;
 }
 
+/** 提取 MCP 返回中的业务结果字段，返回可写入性能日志的小对象；扩展宿主调用。 */
+function resultEventFields(text, wrappedCached, returned) {
+  let parsed = null;
+  try { parsed = JSON.parse(String(text == null ? '' : text)); } catch (_) { /* 非 JSON 结果只保留传输指标 */ }
+  const out = {};
+  const carried = returned && returned.metrics && typeof returned.metrics === 'object' ? returned.metrics : {};
+  const sources = [carried, parsed && parsed.outcome, parsed, parsed && parsed.cache, parsed && parsed.result]
+    .filter((item) => item && typeof item === 'object' && !Array.isArray(item));
+  const pick = (key) => {
+    for (const source of sources) {
+      if (Object.prototype.hasOwnProperty.call(source, key)) return source[key];
+    }
+    return undefined;
+  };
+  for (const key of ['status', 'reason', 'state', 'forceReason', 'jobId', 'cacheKind']) {
+    const value = pick(key);
+    if (typeof value === 'string' && value) out[key] = value.slice(0, 160);
+  }
+  if (!out.cacheKind && parsed && parsed.cache && typeof parsed.cache.kind === 'string' && parsed.cache.kind) {
+    out.cacheKind = parsed.cache.kind.slice(0, 160);
+  }
+  for (const key of ['success', 'verified', 'skipped', 'force', 'forceBypassedReuse', 'forceWouldBypassReuse', 'forceReasonMissing', 'background']) {
+    const value = pick(key);
+    if (typeof value === 'boolean') out[key] = value;
+  }
+  for (const key of ['exitCode', 'itemCount']) {
+    const value = pick(key);
+    if (typeof value === 'number' && Number.isFinite(value)) out[key] = value;
+  }
+  const succeeded = pick('success');
+  if (typeof succeeded !== 'boolean') {
+    const verified = pick('verified');
+    const ok = pick('ok');
+    if (typeof verified === 'boolean') out.success = verified;
+    else if (typeof ok === 'boolean') out.success = ok;
+  }
+  const pagination = parsed && parsed.pagination && typeof parsed.pagination === 'object' ? parsed.pagination : null;
+  if (pagination) {
+    out.paginated = true;
+    out.hasMore = pagination.complete === false || !!pagination.nextCursor;
+  }
+  if (parsed && parsed.batch === true) out.batch = true;
+  if (parsed && Array.isArray(parsed.files)) out.itemCount = parsed.files.length;
+  if (!out.cacheKind && wrappedCached) out.cacheKind = 'legacy-cache';
+  if (!out.cacheKind && pick('cacheHit') === true) out.cacheKind = 'generated-cache';
+  return out;
+}
+
 // 处理一条 MCP JSON-RPC。tools 是本服务的工具。invoke 执行并返回文本。serverName 用于表明扩展身份。observe 接收每次调用的耗时和返回大小。通知返回 202。扩展宿主调用。
 async function handleMcp(msg, tools, invoke, serverName, observe) {
   if (!msg || msg.jsonrpc !== '2.0' || !msg.method) {
@@ -104,11 +152,17 @@ async function handleMcp(msg, tools, invoke, serverName, observe) {
       const text = stableErrorText(wrapped ? returned.text : returned);
       if (typeof observe === 'function') {
         try {
+          const requestArgs = msg.params && msg.params.arguments;
+          const legacySignal = !!(wrapped && (returned.cached || returned.legacyCached));
+          const outcome = resultEventFields(text, legacySignal, returned);
+          const fullCacheHit = outcome.cacheKind === 'full-hit';
           observe(Object.assign({
             extension: String(serverName || ''), tool: String(name || ''),
             ms: elapsedMs(started), bytes: Buffer.byteLength(String(text == null ? '' : text), 'utf8'), ok: true,
-            cached: !!(wrapped && returned.cached)
-          }, timingArgs(msg.params && msg.params.arguments)));
+            cached: fullCacheHit,
+            legacyCached: legacySignal && !fullCacheHit,
+            cacheKind: wrapped && returned.cacheKind ? String(returned.cacheKind) : ''
+          }, timingArgs(requestArgs), outcome));
         } catch (_) { /* 计时失败不影响 MCP 返回 */ }
       }
       return {
@@ -124,7 +178,8 @@ async function handleMcp(msg, tools, invoke, serverName, observe) {
           observe(Object.assign({
             extension: String(serverName || ''), tool: String(name || ''),
             ms: elapsedMs(started), bytes: 0, ok: false,
-            error: String(e && e.message ? e.message : e).slice(0, 200)
+            error: String(e && e.message ? e.message : e).slice(0, 200),
+            success: false, status: 'error', reason: workspaceModel.errorCode(e)
           }, timingArgs(msg.params && msg.params.arguments)));
         } catch (_) { /* 计时失败不影响 MCP 返回 */ }
       }
@@ -599,4 +654,7 @@ function startAgentBridge(vscode, context, spec) {
   return pending;
 }
 
-module.exports = { handleMcp, startAgentMcp, startAgentBridge, hasWorkspaceMetadata, portCandidates, workspaceSeed, setCodexMcp };
+module.exports = {
+  handleMcp, startAgentMcp, startAgentBridge, hasWorkspaceMetadata, resultEventFields,
+  portCandidates, workspaceSeed, setCodexMcp
+};

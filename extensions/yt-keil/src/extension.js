@@ -10,6 +10,9 @@ const statusBar = require('./status_bar');
 const { DEBUG_TOOLS, createDebugController } = require('./debug_mcp');
 
 let debugController = null;
+const BACKGROUND_BUILD_THRESHOLD_MS = 10000;
+const STATUS_SNAPSHOT_TTL_MS = 5000;
+const statusSnapshots = new Map();
 
 function setPaired() {
   let ok = false;
@@ -36,10 +39,12 @@ const KEIL_TOOLS = [
   },
   {
     name: 'yt_build',
-    description: '按当前机型增量编译，返回 JSON：成败、当前输入是否变化、结构化诊断、新增/原有/消失项、产物和下次建议。传 files 或 overrides 时改用真实 ARMCC 编译单文件或子集，overrides 只在系统临时预包含头中覆盖 yt_version.h，不生成固件、不改构建状态。background=true 时立即返回 jobId。输入和产物未变化时直接复用上次成功结果并返回 skipped=up-to-date；force=true 可强制调用 Keil。不烧录。',
+    description: '按当前机型增量编译，返回 JSON：成败、当前输入是否变化、结构化诊断、新增/原有/消失项、产物和下次建议。传 files 或 overrides 时改用真实 ARMCC 编译单文件或子集，overrides 只在系统临时预包含头中覆盖 yt_version.h，不生成固件、不改构建状态。预计超过 10 秒或使用 force=true 时优先传 background=true，立即返回 jobId 并继续只读工作。输入和产物未变化时直接复用上次成功结果；force=true 会绕过复用并记录 forceReason，若结果本可复用则必须先传 confirmBypassReuse=true 才执行。不烧录。',
     inputSchema: { type: 'object', properties: {
       timeoutMs: { type: 'integer', minimum: 1000, maximum: 3600000 },
-      force: { type: 'boolean', description: '源码、配置和产物未变化时仍实际调用 Keil 编译' },
+      force: { type: 'boolean', description: '绕过构建复用并实际调用 Keil；仅用于状态损坏、异常目标或普通增量无法恢复的情况' },
+      forceReason: { type: 'string', description: 'force=true 时说明为何必须绕过增量复用，例如 build-state-missing 或 keil-target-corrupt' },
+      confirmBypassReuse: { type: 'boolean', description: '确认即使当前结果可以直接复用仍要强制调用 Keil；未确认时返回 reuse-available' },
       file: { type: 'string', description: '用真实 ARMCC 直编单个 C 源文件；相对路径按 Keil 工程目录解析' },
       files: { type: 'array', items: { type: 'string' }, description: '用真实 ARMCC 直编的 C 源文件；相对路径按 Keil 工程目录解析，省略时覆盖该 Target 全部 C 源文件' },
       overrides: {
@@ -53,7 +58,7 @@ const KEIL_TOOLS = [
   },
   {
     name: 'yt_rebuild',
-    description: '按当前机型重新编译，返回与增量构建相同的结构化结果。background=true 时立即返回 jobId。构建超时会终止并返回结果。不烧录。',
+    description: '按当前机型重新编译，返回与增量构建相同的结构化结果。重建通常超过 10 秒，优先传 background=true 立即返回 jobId，再用 yt_keil_job 查询。构建超时会终止并返回结果。不烧录。',
     inputSchema: { type: 'object', properties: {
       timeoutMs: { type: 'integer', minimum: 1000, maximum: 3600000 },
       background: { type: 'boolean', description: 'true 时立即返回 jobId，用 yt_keil_job action=status 查询进度和结果' },
@@ -81,6 +86,28 @@ const KEIL_TOOLS = [
 // 把内部机型写成 F429 或 H750。返回显示名。扩展宿主调用。
 function flavorMark(flavor) {
   return flavor === 'h750' ? 'H750' : 'F429';
+}
+
+/** 判断构建计划是否建议后台执行，返回阈值和原因；构建计划与测试线程调用。 */
+function backgroundBuildRecommendation(required, estimatedMs, fullRebuildRisk) {
+  const recommended = !!required && (estimatedMs == null
+    || estimatedMs >= BACKGROUND_BUILD_THRESHOLD_MS || !!fullRebuildRisk);
+  return {
+    recommended: recommended, thresholdMs: BACKGROUND_BUILD_THRESHOLD_MS,
+    reason: recommended ? 'estimated-or-rough-build' : 'short-or-not-required'
+  };
+}
+
+/** 生成构建强制选项审计字段，返回是否绕过复用和是否缺少原因；构建入口与测试线程调用。 */
+function buildForceAudit(action, args, wouldReuseReason) {
+  const force = !!(args && args.force);
+  const forceReason = args && args.forceReason != null ? String(args.forceReason).trim().slice(0, 160) : '';
+  return {
+    force: force,
+    forceReason: force ? (forceReason || 'unspecified') : '',
+    forceReasonMissing: force && !forceReason,
+    forceBypassedReuse: !!(force && action === 'build' && wouldReuseReason === 'up-to-date')
+  };
 }
 
 /** 压缩 Keil 状态，默认隐藏变化文件、诊断和依赖明细；detail=full 保留完整结构。 */
@@ -116,6 +143,7 @@ function keilStatusView(full, args) {
     } : null,
     dependencies: dependencies,
     artifacts: full.artifacts ? { hex: artifact(full.artifacts.hex), axf: artifact(full.artifacts.axf) } : null,
+    cache: full.cache,
     flash: full.flash ? {
       fresh: full.flash.fresh, reasons: full.flash.reasons, checked: full.flash.checked,
       ready: full.flash.ready, rangeValid: full.flash.rangeValid, error: full.flash.error
@@ -135,6 +163,43 @@ function operationBusy(root) {
   return !!(lock.busy && ownerAlive);
 }
 
+/** 返回文件变化标识，用于低成本判断状态快照能否复用。扩展宿主调用。 */
+function fileIdentity(file) {
+  try {
+    const st = require('fs').statSync(file);
+    return [st.size, st.mtimeMs, st.ctimeMs, st.ino].join(':');
+  } catch (_) { return 'missing'; }
+}
+
+/** 读取或复用 Keil 构建预检快照，实时锁与调试状态仍由调用方重新读取；扩展宿主调用。 */
+async function keilSnapshot(pair, layout, nativeOn) {
+  const root = pair.root;
+  const state = require('./build_state');
+  const key = JSON.stringify([
+    root.toLowerCase(), layout.flavor, layout.defaultTarget, layout.projectFile,
+    fileIdentity(layout.projectFile), fileIdentity(path.join(root, '.yt', 'settings.jsonc')),
+    fileIdentity(state.statePath(root)), nativeOn
+  ]);
+  const now = Date.now();
+  const cached = statusSnapshots.get(root.toLowerCase());
+  if (cached && cached.key === key && now - cached.at <= STATUS_SNAPSHOT_TTL_MS) {
+    return {
+      value: cached.value, cached: true, generatedAt: cached.generatedAt,
+      ageMs: now - cached.at, ttlMs: STATUS_SNAPSHOT_TTL_MS
+    };
+  }
+  const syncReady = nativeOn ? await require('./keil').nativeSyncCommandReady() : false;
+  const pre = await state.buildPreflightAsync(root, layout, nativeOn);
+  const removalScope = pre.inputChanges.some((item) => item && item.change === 'removed')
+    ? await targetInputScope(layout) : null;
+  const classified = state.classifyBuildChanges(pre, removalScope);
+  const generatedAt = new Date(now).toISOString();
+  const value = { syncReady: syncReady, pre: pre, classified: classified };
+  statusSnapshots.set(root.toLowerCase(), { key: key, at: now, generatedAt: generatedAt, value: value });
+  if (statusSnapshots.size > 8) statusSnapshots.delete(statusSnapshots.keys().next().value);
+  return { value: value, cached: false, generatedAt: generatedAt, ageMs: 0, ttlMs: STATUS_SNAPSHOT_TTL_MS };
+}
+
 // 返回当前工程、操作锁、上次构建、产物和烧录预检状态。扩展宿主调用。
 async function keilStatusText(args) {
   const includeFlash = !!(args && args.includeFlash);
@@ -143,14 +208,13 @@ async function keilStatusText(args) {
   const mark = flavorMark(flavor);
   const layout = require('./keil_layout').resolveKeilLayout(pair.root);
   const nativeOn = await loadShared('native_installed').isNativeInstalledAsync(pair.root);
-  const syncReady = nativeOn ? await require('./keil').nativeSyncCommandReady() : false;
+  const snapshot = await keilSnapshot(pair, layout, nativeOn);
+  const syncReady = snapshot.value.syncReady;
   const buildState = require('./build_state');
   const lock = loadShared('project_operation').readOperation(pair.root);
   const busy = operationBusy(pair.root);
-  const pre = await buildState.buildPreflightAsync(pair.root, layout, nativeOn);
-  const removalScope = pre.inputChanges.some((item) => item && item.change === 'removed')
-    ? await targetInputScope(layout) : null;
-  const classified = buildState.classifyBuildChanges(pre, removalScope);
+  const pre = snapshot.value.pre;
+  const classified = snapshot.value.classified;
   let saved = pre.state;
   if (saved && saved.status === 'running' && !busy) saved = Object.assign({}, saved, { status: 'interrupted' });
   const flashInfo = {
@@ -203,6 +267,12 @@ async function keilStatusText(args) {
       target: layout.defaultTarget, nativeOn: nativeOn
     }),
     artifacts: pre.artifacts,
+    cache: {
+      kind: snapshot.cached ? 'full-hit' : 'generated',
+      cached: snapshot.cached, generatedAt: snapshot.generatedAt,
+      ageMs: snapshot.ageMs, ttlMs: snapshot.ttlMs,
+      policy: 'realtime-lock; build-input-snapshot-ttl'
+    },
     flash: Object.assign(flashInfo, {
       checked: includeFlash,
       ready: includeFlash
@@ -267,6 +337,27 @@ async function runAgentBuildResult(action, args, onProgress, control) {
     ? initialState.buildPreflight(initialPair.root, initialLayout, initialNative) : pre;
   const skipReason = checkedPre.currentInput.digest !== pre.currentInput.digest ? ''
     : initialState.reuseBuildReason(action, args, pre, busy, removalScope);
+  const wouldReuseReason = checkedPre.currentInput.digest !== pre.currentInput.digest ? ''
+    : initialState.reuseBuildReason(action, Object.assign({}, args || {}, { force: false }), pre, busy, removalScope);
+  const buildAudit = buildForceAudit(action, args, wouldReuseReason);
+  if (buildAudit.forceBypassedReuse && !(args && args.confirmBypassReuse)) {
+    const saved = pre.state;
+    const savedResult = saved && saved.result || {};
+    reportProgress({ phase: 'checking', fastPath: true, reuseAvailable: true });
+    return {
+      schema: 1, action: action, status: 'reuse-available', success: false,
+      compileSuccess: false, verified: false, exitCode: null,
+      flavor: initialLayout.flavor, target: initialLayout.defaultTarget,
+      summary: savedResult.summary || { errors: 0, warnings: 0 }, diagnostics: [],
+      delta: { new: [], preexisting: [], resolved: [], summary: { new: 0, preexisting: 0, resolved: 0 } },
+      input: { digest: pre.currentInput.digest, reasons: [], changes: [] },
+      artifacts: pre.artifacts || null, recommendedAction: 'build-without-force',
+      code: 'YT_FORCE_REUSE_AVAILABLE', reason: 'force-reuse-available',
+      error: '当前输入和产物可直接复用；请去掉 force=true，或传 confirmBypassReuse=true 明确绕过复用',
+      forceWouldBypassReuse: true, ...buildAudit, forceBypassedReuse: false,
+      logTail: []
+    };
+  }
   if (skipReason) {
     reportProgress({ phase: 'checking', fastPath: true, skipped: skipReason });
     const saved = pre.state;
@@ -283,6 +374,8 @@ async function runAgentBuildResult(action, args, onProgress, control) {
         changes: result.inputChanges || [] },
       artifacts: saved.artifacts || null,
       recommendedAction: saved.recommendedAction || 'none',
+      buildReuseReason: skipReason, cacheKind: 'full-hit',
+      ...buildAudit,
       error: null, logTail: []
     };
   }
@@ -318,7 +411,8 @@ async function runAgentBuildResult(action, args, onProgress, control) {
       schema: 1, action: action, success: false, status: failure.code === 'YT_BUILD_TIMEOUT' ? 'timeout' :
         (failure.code === 'YT_OPERATION_BUSY' ? 'busy' : 'error'),
       error: String(failure.message || failure), code: failure.code || null,
-      flavor: layout.flavor, target: layout.defaultTarget, logTail: lines.slice(-200)
+      flavor: layout.flavor, target: layout.defaultTarget,
+      ...buildAudit, logTail: lines.slice(-200)
     };
   }
   const result = saved && saved.result || { diagnostics: [], summary: { errors: 0, warnings: 0 } };
@@ -336,6 +430,7 @@ async function runAgentBuildResult(action, args, onProgress, control) {
       reasons: result.inputReasons || [], changes: result.inputChanges || [] },
     artifacts: saved && saved.artifacts || null,
     recommendedAction: saved && saved.recommendedAction || null,
+    ...buildAudit,
     error: failure ? String(failure.message || failure) : null,
     logTail: lines.slice(-200)
   };
@@ -503,7 +598,12 @@ async function buildPlanTool(args) {
     confidence = 'rough';
     basis = 'last-build-duration';
   }
-  const nextActions = required ? [{ tool: 'yt_build', args: {}, reason: '当前输入或产物需要更新' }] : [];
+  const background = backgroundBuildRecommendation(required, estimatedMs, fullRebuildRisk);
+  const backgroundRecommended = background.recommended;
+  const nextActions = required ? [{
+    tool: 'yt_build', args: backgroundRecommended ? { background: true } : {},
+    reason: backgroundRecommended ? '预计或风险超过同步等待阈值，使用后台构建' : '当前输入或产物需要更新'
+  }] : [];
   return {
     schema: 1,
     readOnly: true,
@@ -541,6 +641,7 @@ async function buildPlanTool(args) {
       fullRebuildRisk: fullRebuildRisk
     },
     estimate: { ms: estimatedMs, minMs: minMs, maxMs: maxMs, confidence: confidence, basis: basis, samples: samples.length },
+    backgroundRecommendation: background,
     history: { count: history.length, recent: history.slice(-5) },
     nextActions: nextActions
   };
@@ -646,6 +747,6 @@ function deactivate() {
 
 module.exports = {
   activate, deactivate, runAgentBuildResult, keilStatusText,
-  buildPlanTool, startBuildJob, agentBuildDiagnostics,
-  KEIL_TOOLS, invokeAgentTool, mcpToolBlockedByDebug
+  keilSnapshot, buildPlanTool, startBuildJob, agentBuildDiagnostics,
+  backgroundBuildRecommendation, buildForceAudit, KEIL_TOOLS, invokeAgentTool, mcpToolBlockedByDebug
 };

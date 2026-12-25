@@ -900,6 +900,26 @@ test('normal build action skips UV4 when verified input and artifacts are unchan
     const code = await require('../src/keil').runKeilAction('build', { log: (line) => lines.push(String(line)) });
     assert.strictEqual(code, 0);
     assert.ok(lines.some((line) => /无需编译/.test(line)));
+    const extension = require('../src/extension');
+    const keilModule = require('../src/keil');
+    const originalRun = keilModule.runKeilAction;
+    let forcedCalls = 0;
+    keilModule.runKeilAction = async () => { forcedCalls += 1; return 0; };
+    try {
+      const blocked = await extension.runAgentBuildResult('build', { force: true, forceReason: 'manual-check' });
+      assert.strictEqual(blocked.status, 'reuse-available');
+      assert.strictEqual(blocked.reason, 'force-reuse-available');
+      assert.strictEqual(blocked.forceWouldBypassReuse, true);
+      assert.strictEqual(blocked.forceBypassedReuse, false);
+      assert.strictEqual(forcedCalls, 0);
+      const confirmed = await extension.runAgentBuildResult('build', {
+        force: true, forceReason: 'manual-check', confirmBypassReuse: true
+      });
+      assert.strictEqual(confirmed.forceBypassedReuse, true);
+      assert.strictEqual(forcedCalls, 1);
+    } finally {
+      keilModule.runKeilAction = originalRun;
+    }
   } finally {
     vscodeMock.workspace.workspaceFolders = oldFolders;
     fs.rmSync(root, { recursive: true, force: true });
@@ -941,7 +961,7 @@ test('removed files affect build reuse only when they are inside the current Tar
   assert.strictEqual(relevantHeader.required, true);
 });
 
-test('build input snapshot uses content hashes and ignores timestamp-only touches', () => {
+test('build input snapshot uses content hashes and ignores timestamp-only touches', async () => {
   const fs = require('fs');
   const os = require('os');
   const path = require('path');
@@ -952,6 +972,9 @@ test('build input snapshot uses content hashes and ignores timestamp-only touche
     fs.writeFileSync(source, 'int main(void) { return 0; }\n', 'utf8');
     const layout = { relHex: 'out.hex', relAxf: 'out.axf', projectFile: path.join(root, 'b_01.uvproj') };
     const first = state.inputSnapshot(root, { layout, flavor: 'f429', target: 'Flash', nativeOn: false });
+    const asyncFirst = await state.inputSnapshotAsync(root, { layout, flavor: 'f429', target: 'Flash', nativeOn: false });
+    assert.strictEqual(asyncFirst.digest, first.digest);
+    assert.deepStrictEqual(asyncFirst.files, first.files);
     const caseVariant = Object.assign({}, layout, {
       projectFile: process.platform === 'win32'
         ? layout.projectFile.charAt(0).toLowerCase() + layout.projectFile.slice(1) : layout.projectFile
@@ -969,6 +992,57 @@ test('build input snapshot uses content hashes and ignores timestamp-only touche
     fs.writeFileSync(source, 'int main(void) { return 1; }\n', 'utf8');
     const edited = state.inputSnapshot(root, { layout, flavor: 'f429', target: 'Flash', nativeOn: false });
     assert.notStrictEqual(edited.digest, first.digest);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('build input digest cache survives process restarts and rehashes changed files', () => {
+  const fs = require('fs');
+  const os = require('os');
+  const path = require('path');
+  const { spawnSync } = require('child_process');
+  const state = require('../src/build_state');
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'yt-build-digest-cache-'));
+  const source = path.join(root, 'main.c');
+  const project = path.join(root, 'project.uvproj');
+  const layout = { relHex: 'out.hex', relAxf: 'out.axf', projectFile: project };
+  const context = { layout, flavor: 'f429', target: 'Flash', nativeOn: false };
+  const readInChild = () => {
+    const script = `
+      const fs=require('fs');
+      const target=process.argv[1], root=process.argv[2], modulePath=process.argv[3];
+      const original=fs.readFileSync; let reads=0;
+      fs.readFileSync=function(file,...args){ if(String(file)===target) reads+=1; return original.call(this,file,...args); };
+      const originalAsync=fs.promises.readFile;
+      fs.promises.readFile=function(file,...args){ if(String(file)===target) reads+=1; return originalAsync.call(this,file,...args); };
+      const state=require(modulePath);
+      (async()=>{
+        const snapshot=await state.inputSnapshotAsync(root,{layout:{relHex:'out.hex',relAxf:'out.axf',projectFile:process.argv[4]},flavor:'f429',target:'Flash',nativeOn:false});
+        process.stdout.write(JSON.stringify({reads,digest:snapshot.files['main.c']}));
+      })().catch((error)=>{console.error(error);process.exitCode=1;});
+    `;
+    const r = spawnSync(process.execPath, ['-e', script, source, root, require.resolve('../src/build_state'), project], {
+      windowsHide: true, encoding: 'utf8'
+    });
+    assert.strictEqual(r.status, 0, r.stderr);
+    return JSON.parse(r.stdout);
+  };
+  try {
+    fs.writeFileSync(project, 'project', 'utf8');
+    fs.writeFileSync(source, 'int value = 1;\n', 'utf8');
+    const first = state.inputSnapshot(root, context);
+    assert.strictEqual(fs.existsSync(state.inputDigestCachePath(root)), true);
+    const warm = readInChild();
+    assert.strictEqual(warm.reads, 0);
+    assert.strictEqual(warm.digest, first.files['main.c']);
+    fs.writeFileSync(source, 'int value = 123456;\n', 'utf8');
+    const changed = readInChild();
+    assert.strictEqual(changed.reads, 1);
+    assert.notStrictEqual(changed.digest, first.files['main.c']);
+    const changedWarm = readInChild();
+    assert.strictEqual(changedWarm.reads, 0);
+    assert.strictEqual(changedWarm.digest, changed.digest);
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }
@@ -1022,6 +1096,41 @@ test('build plan summarizes removed inputs instead of mixing deleted directories
   } finally {
     vscodeMock.workspace.workspaceFolders = previousFolders;
     vscodeMock.commands.executeCommand = previousExecute;
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('build plan recommends background execution for long or rough builds', () => {
+  const { backgroundBuildRecommendation, buildForceAudit } = require('../src/extension');
+  assert.strictEqual(backgroundBuildRecommendation(false, 0, false).recommended, false);
+  assert.strictEqual(backgroundBuildRecommendation(true, 5000, false).recommended, false);
+  assert.strictEqual(backgroundBuildRecommendation(true, 10000, false).recommended, true);
+  assert.strictEqual(backgroundBuildRecommendation(true, null, false).recommended, true);
+  assert.strictEqual(backgroundBuildRecommendation(true, 2000, true).recommended, true);
+  assert.strictEqual(backgroundBuildRecommendation(true, 10000, false).thresholdMs, 10000);
+  assert.deepStrictEqual(buildForceAudit('build', { force: true }, 'up-to-date'), {
+    force: true, forceReason: 'unspecified', forceReasonMissing: true, forceBypassedReuse: true
+  });
+  assert.deepStrictEqual(buildForceAudit('build', { force: true, forceReason: 'target-corrupt' }, ''), {
+    force: true, forceReason: 'target-corrupt', forceReasonMissing: false, forceBypassedReuse: false
+  });
+});
+
+test('keil status reuses the build snapshot while keeping lock fields realtime', async () => {
+  const { keilSnapshot } = require('../src/extension');
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'yt-keil-status-cache-'));
+  try {
+    const project = path.join(root, 'Project', 'MDK-ARM(uV4)', 'b_01.uvproj');
+    fs.mkdirSync(path.dirname(project), { recursive: true });
+    fs.writeFileSync(project, '<Project><Targets><Target><TargetName>Flash</TargetName></Target></Targets></Project>', 'utf8');
+    const layout = resolveKeilLayout(root);
+    const first = await keilSnapshot({ root: root }, layout, false);
+    const second = await keilSnapshot({ root: root }, layout, false);
+    assert.strictEqual(first.cached, false);
+    assert.strictEqual(second.cached, true);
+    assert.strictEqual(second.value.pre.currentInput.digest, first.value.pre.currentInput.digest);
+    assert.strictEqual(second.ttlMs, 5000);
+  } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }
 });
@@ -1197,18 +1306,42 @@ test('agent mcp lists only the tools passed in', () => {
 });
 
 test('agent mcp accepts cached result metadata from tool handlers', async () => {
-  const { handleMcp } = require('../../shared/agent_mcp');
+  const { handleMcp, resultEventFields } = require('../../shared/agent_mcp');
   const tools = [{ name: 'yt_code_context', description: '上下文', inputSchema: { type: 'object', properties: {} } }];
   let observed = null;
+  const payload = JSON.stringify({
+    success: true, status: 'success', verified: true, force: true, forceBypassedReuse: true,
+    forceReason: 'target-corrupt', cacheKind: 'full-hit',
+    pagination: { complete: false, nextCursor: 'next' }
+  });
   const response = await handleMcp({
     jsonrpc: '2.0', id: 8, method: 'tools/call',
     params: { name: 'yt_code_context', arguments: { detail: 'summary' } }
-  }, tools, async () => ({ ytMcpResult: true, text: 'ok', cached: true }), 'yt-code', (event) => { observed = event; });
+  }, tools, async () => ({ ytMcpResult: true, text: payload, cached: true }), 'yt-code', (event) => { observed = event; });
   assert.strictEqual(response.body.result.isError, false);
-  assert.strictEqual(response.body.result.content[0].text, 'ok');
+  assert.strictEqual(response.body.result.content[0].text, payload);
   assert.strictEqual(observed.cached, true);
-  assert.strictEqual(observed.bytes, 2);
+  assert.strictEqual(observed.legacyCached, false);
+  assert.strictEqual(observed.bytes, Buffer.byteLength(payload));
   assert.strictEqual(observed.detail, 'summary');
+  assert.strictEqual(observed.success, true);
+  assert.strictEqual(observed.force, true);
+  assert.strictEqual(observed.forceBypassedReuse, true);
+  assert.strictEqual(observed.cacheKind, 'full-hit');
+  assert.strictEqual(observed.paginated, true);
+  assert.strictEqual(observed.hasMore, true);
+  assert.strictEqual(resultEventFields(JSON.stringify({ result: { cacheHit: true } }), false).cacheKind, 'generated-cache');
+  assert.strictEqual(resultEventFields(JSON.stringify({ cache: { kind: 'full-hit' } }), false).cacheKind, 'full-hit');
+  let legacy = null;
+  await handleMcp({
+    jsonrpc: '2.0', id: 9, method: 'tools/call',
+    params: { name: 'yt_code_context', arguments: {} }
+  }, tools, async () => ({
+    ytMcpResult: true, text: JSON.stringify({ baselineSource: 'saved' }), cached: true, cacheKind: 'legacy-cache'
+  }), 'yt-code', (event) => { legacy = event; });
+  assert.strictEqual(legacy.cached, false);
+  assert.strictEqual(legacy.legacyCached, true);
+  assert.strictEqual(legacy.cacheKind, 'legacy-cache');
 });
 
 test('shared mcp metrics migrates records and aggregates tools across extensions', () => {
@@ -1230,23 +1363,45 @@ test('shared mcp metrics migrates records and aggregates tools across extensions
       }
     }), 'utf8');
     assert.strictEqual(metrics.record(root, {
-      extension: 'yt-code', tool: 'yt_check_impact', ms: 5, bytes: 50, ok: true, cached: true, detail: 'summary'
+      extension: 'yt-code', tool: 'yt_check_impact', ms: 5, bytes: 50, ok: true, cached: true,
+      detail: 'summary', success: true, cacheKind: 'partial', legacyCached: true, paginated: true, hasMore: true,
+      batch: true, itemCount: 3
     }), true);
     assert.strictEqual(metrics.record(root, {
       extension: 'yt-keil', tool: 'yt_build', ms: 20, bytes: 100, ok: false,
-      error: 'uv4 failed', action: 'build', background: true
+      error: 'uv4 failed', action: 'build', background: true, success: false,
+      force: true, forceBypassedReuse: true, forceReason: 'target-corrupt', reason: 'uv4-failed', jobId: 'job-1'
+    }), true);
+    assert.strictEqual(metrics.record(root, {
+      extension: 'yt-keil', tool: 'yt_build_guard', ms: 3, bytes: 80, ok: true,
+      success: false, force: true, forceWouldBypassReuse: true, reason: 'force-reuse-available'
     }), true);
     const saved = JSON.parse(fs.readFileSync(file, 'utf8'));
-    assert.strictEqual(saved.version, 2);
+    assert.strictEqual(saved.version, 3);
     assert.strictEqual(saved.tools.yt_check_impact.extension, 'yt-code');
     assert.strictEqual(saved.tools.yt_check_impact.calls, 3);
     assert.strictEqual(saved.tools.yt_check_impact.ok, 3);
     assert.strictEqual(saved.tools.yt_check_impact.totalMs, 25);
     assert.strictEqual(saved.tools.yt_check_impact.cacheHits, 2);
+    assert.strictEqual(saved.tools.yt_check_impact.legacyCacheHits, 1);
+    assert.strictEqual(saved.tools.yt_check_impact.businessCalls, 1);
+    assert.strictEqual(saved.tools.yt_check_impact.businessSuccesses, 1);
+    assert.strictEqual(saved.tools.yt_check_impact.paginatedCalls, 1);
+    assert.strictEqual(saved.tools.yt_check_impact.batchCalls, 1);
+    assert.strictEqual(saved.tools.yt_check_impact.batchItems, 3);
+    assert.strictEqual(saved.tools.yt_check_impact.cacheKinds.partial, 1);
     assert.strictEqual(saved.tools.yt_check_impact.variants['detail=summary'], 1);
     assert.strictEqual(saved.tools.yt_build.errors, 1);
     assert.strictEqual(saved.tools.yt_build.lastError, 'uv4 failed');
-    assert.strictEqual(saved.tools.yt_build.variants['action=build;background=true'], 1);
+    assert.strictEqual(saved.tools.yt_build.businessFailures, 1);
+    assert.strictEqual(saved.tools.yt_build.forceCalls, 1);
+    assert.strictEqual(saved.tools.yt_build.forceBypassedReuse, 1);
+    assert.strictEqual(saved.tools.yt_build.backgroundCalls, 1);
+    assert.strictEqual(saved.tools.yt_build.reasons['uv4-failed'], 1);
+    assert.strictEqual(saved.tools.yt_build.lastOutcome.jobId, 'job-1');
+    assert.strictEqual(saved.tools.yt_build_guard.forceWouldBypassReuse, 1);
+    assert.strictEqual(saved.tools.yt_build_guard.lastOutcome.forceWouldBypassReuse, true);
+    assert.strictEqual(saved.tools.yt_build.variants['action=build;background=true;force=true'], 1);
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }

@@ -549,6 +549,10 @@ async function runBuild(pair, mode, token, emit, cancel, options) {
     };
     buildState.writeBuildState(pair.root, state);
     buildState.recordBuildHistory(pair.root, state);
+    recordPerf(pair.root, 'yt-keil.build', {
+      ms: state.durationMs, action: mode, status: state.status, success: false, exitCode: state.result.exitCode,
+      flavor: initialLayout.flavor, target: initialLayout.defaultTarget, timings: Object.assign({}, timings)
+    });
   };
   buildState.writeBuildState(pair.root, {
     version: 1, updatedAt: startedAt, status: 'running', action: mode,
@@ -639,6 +643,12 @@ async function runBuild(pair, mode, token, emit, cancel, options) {
       buildState.writeBuildState(pair.root, state);
       buildState.recordBuildHistory(pair.root, state);
       finalized = true;
+      recordPerf(pair.root, 'yt-keil.build', {
+        ms: state.durationMs, action: mode, status: status, success: status === 'success', exitCode: exitCode,
+        flavor: trueLayout.flavor, target: trueLayout.defaultTarget,
+        inputUnchanged: !!inputCompare.same, diagnostics: counts.errors + counts.warnings,
+        timings: Object.assign({}, timings)
+      });
       emit(' 构建输入: ' + (inputCompare.same ? '未变化' : ('已变化 ' + inputCompare.changedFiles.length + ' 项')));
       emit(' 诊断增量: 新增 ' + delta.summary.new + '，原有 ' + delta.summary.preexisting + '，消失 ' + delta.summary.resolved);
       emit(' 编译结束: ' + new Date().toISOString().replace('T', ' ').slice(0, 19));

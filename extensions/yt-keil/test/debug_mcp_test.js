@@ -104,9 +104,13 @@ module.exports = async function runDebugMcpTest() {
   let writeConfig = { enabled: false, memoryRanges: [] };
   let confirmResult = true;
   let confirmCount = 0;
+  let readinessCalls = 0;
   const controller = createDebugController(fake.host, {
     root,
-    readiness: async () => ({ fresh: true, reasons: [], axf: { exists: true }, hex: { exists: true } }),
+    readiness: async () => {
+      readinessCalls += 1;
+      return { fresh: true, reasons: [], axf: { exists: true }, hex: { exists: true } };
+    },
     prepare: async () => ({ code: 0, logs: ['prepared'] }),
     acquireLease: async () => {
       leaseHeld = true;
@@ -146,7 +150,13 @@ module.exports = async function runDebugMcpTest() {
     assert.strictEqual(value.session.active, false);
     assert.strictEqual(value.artifact.axfExists, true);
     assert.strictEqual(value.artifact.axf, undefined);
+    assert.strictEqual(value.artifactCache.cached, false);
+    assert.strictEqual(readinessCalls, 1);
+    value = await controller.invoke('yt_debug_status', {});
+    assert.strictEqual(value.artifactCache.cached, true);
+    assert.strictEqual(readinessCalls, 1);
     assert.strictEqual((await controller.invoke('yt_debug_control', { action: 'prepare' })).success, true);
+    assert.strictEqual(readinessCalls, 2);
     const started = await controller.invoke('yt_debug_control', { action: 'start', settleMs: 500 });
     assert.strictEqual(started.success, true);
     assert.strictEqual(started.session.ownedByMcp, true);
@@ -154,7 +164,10 @@ module.exports = async function runDebugMcpTest() {
     assert.strictEqual(controller.hasActiveSession(), true);
     assert.strictEqual(leaseHeld, false);
     assert.strictEqual(released, 1);
-    assert.strictEqual((await controller.invoke('yt_debug_status', {})).operationLockHeld, false);
+    value = await controller.invoke('yt_debug_status', {});
+    assert.strictEqual(value.operationLockHeld, false);
+    assert.strictEqual(value.artifactCache.cached, true);
+    assert.strictEqual(readinessCalls, 3);
     await assert.rejects(() => controller.invoke('yt_debug_control', { action: 'start', settleMs: 500 }), /已有活动调试会话/);
     assert.strictEqual((await controller.invoke('yt_debug_inspect', { action: 'threads' })).threads[0].id, 1);
     const stack = await controller.invoke('yt_debug_inspect', { action: 'stack', threadId: 1 });

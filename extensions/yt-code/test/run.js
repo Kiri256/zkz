@@ -846,7 +846,7 @@ test('include graph skips inactive includes, ignores system headers and aggregat
 });
 
 test('agent context views keep summaries small and filter requested macros', () => {
-  const { codeContextView, fileContextView, preprocessorHints } = require('../src/agent_context');
+  const { codeContextView, fileContextView, cachedFileContextPage, fileContextPageCacheStatus, preprocessorHints } = require('../src/agent_context');
   const context = {
     schema: 1, readOnly: true, revision: 'r1',
     macros: {
@@ -897,6 +897,53 @@ test('agent context views keep summaries small and filter requested macros', () 
     clangd: { operations: [{ name: 'FEATURE' }] }
   });
   assert.strictEqual(filtered.macroConflicts.length, 1);
+  const large = Object.assign({}, file, {
+    macroSources: { keilTarget: { value: 'x'.repeat(5000) } }
+  });
+  const firstPage = fileContextView(large, { detail: 'full', maxBytes: 1024 });
+  assert.strictEqual(firstPage.detail, 'full');
+  assert.strictEqual(firstPage.pagination.complete, false);
+  assert.ok(firstPage.pagination.nextCursor);
+  const cursorArgs = { detail: 'full', maxBytes: 1024 };
+  const cachedSecondPage = cachedFileContextPage(firstPage.pagination.nextCursor, large.file, large.revision, cursorArgs);
+  assert.strictEqual(cachedSecondPage.cacheKind, 'pagination-hit');
+  assert.strictEqual(cachedSecondPage.revision, firstPage.revision);
+  assert.strictEqual(cachedSecondPage.pagination.cursor, firstPage.pagination.nextCursor);
+  assert.strictEqual(cachedFileContextPage(firstPage.pagination.nextCursor, 'other.c', large.revision, cursorArgs), null);
+  assert.strictEqual(cachedFileContextPage(firstPage.pagination.nextCursor, large.file, 'r2', cursorArgs), null);
+  const secondPage = fileContextView(large, { detail: 'full', maxBytes: 1024, cursor: firstPage.pagination.nextCursor });
+  assert.strictEqual(secondPage.pagination.cursor, firstPage.pagination.nextCursor);
+  const onlyCommand = fileContextView(large, {
+    detail: 'full', maxBytes: 1024, sections: ['compileCommand']
+  });
+  assert.deepStrictEqual(onlyCommand.sections, ['compileCommand']);
+  assert.strictEqual(onlyCommand.pagination.complete, true);
+  assert.ok(onlyCommand.segments.some((item) => item.path[0] === 'compileCommand'
+    || (item.path.length === 0 && item.value && item.value.compileCommand)));
+  const macroValues = {};
+  const macroOrigins = {};
+  for (let i = 0; i < 240; i++) {
+    const name = 'MACRO_' + String(i).padStart(3, '0');
+    macroValues[name] = String(i);
+    macroOrigins[name] = { kind: 'keilTarget', file: 'target.uvproj', line: i + 1 };
+  }
+  const dense = Object.assign({}, file, { effectiveMacros: { values: macroValues, origins: macroOrigins } });
+  const densePage = fileContextView(dense, { detail: 'full', sections: ['effectiveMacros'], maxBytes: 4096 });
+  assert.ok(densePage.pagination.totalSegments < 20);
+  assert.ok(densePage.pagination.returnedSegments >= 1);
+  assert.ok(densePage.segments.every((item) => Buffer.byteLength(JSON.stringify(item), 'utf8') <= 4096));
+  const cacheLimit = fileContextPageCacheStatus().maxBytes;
+  const oversized = Object.assign({}, file, { macroSources: { blob: 'x'.repeat(cacheLimit + 1024) } });
+  const oversizedPage = fileContextView(oversized, {
+    detail: 'full', sections: ['macroSources'], maxBytes: 65536
+  });
+  assert.strictEqual(oversizedPage.cacheKind, 'pagination-uncached');
+  assert.strictEqual(cachedFileContextPage(oversizedPage.pagination.nextCursor,
+    oversized.file, oversized.revision, { detail: 'full', sections: ['macroSources'], maxBytes: 65536 }), null);
+  assert.ok(fileContextPageCacheStatus().bytes <= cacheLimit);
+  assert.throws(() => fileContextView(Object.assign({}, large, { revision: 'r2' }), {
+    detail: 'full', maxBytes: 1024, cursor: firstPage.pagination.nextCursor
+  }), /cursor 无效/);
   const extra = preprocessorHints({ segments: [{ unknownMacros: ['FUTURE_MACRO'] }] });
   assert.deepStrictEqual(extra.unknownMacros, ['FUTURE_MACRO']);
   assert.ok(/不会按 0 处理/.test(extra.hints[0]));
@@ -932,6 +979,80 @@ test('check_cpp view removes duplicate notes and applies severity and count filt
   });
   assert.strictEqual(onlyNew.showingOnlyNew, true);
   assert.deepStrictEqual(onlyNew.diagnostics.map((item) => item.code), ['W2']);
+});
+
+test('check_cpp accepts bounded files batches and reports per-file failures', async () => {
+  const fs = require('fs');
+  const os = require('os');
+  const path = require('path');
+  installVscodeStub();
+  const tools = require('../src/agent_tools');
+  const vscode = require('vscode');
+  const previousFolders = vscode.workspace.workspaceFolders;
+  const previousExecute = vscode.commands.executeCommand;
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'yt-check-cpp-batch-'));
+  try {
+    fs.mkdirSync(path.join(root, 'Project', 'MDK-ARM(uV4)'), { recursive: true });
+    fs.writeFileSync(path.join(root, 'Project', 'MDK-ARM(uV4)', 'b_01.uvproj'), '', 'utf8');
+    vscode.workspace.workspaceFolders = [{ uri: { fsPath: root } }];
+    const a = path.join(root, 'missing-a.c');
+    const b = path.join(root, 'missing-b.c');
+    const result = await tools.verifyCppTool({ files: [a, b], maxFiles: 1, compiler: 'clangd' });
+    assert.strictEqual(result.batch, true);
+    assert.strictEqual(result.total, 1);
+    assert.strictEqual(result.filesTruncated, true);
+    assert.strictEqual(result.failedCount, 1);
+    assert.strictEqual(result.verified, false);
+    assert.strictEqual(result.files[0].verified, false);
+    assert.ok(/文件不存在/.test(result.files[0].error));
+    await assert.rejects(() => tools.verifyCppTool({ file: a, files: [a] }), /只能提供一种/);
+    fs.writeFileSync(a, 'int a(void) { return 0; }\n', 'utf8');
+    fs.writeFileSync(b, 'int b(void) { return 0; }\n', 'utf8');
+    const checkedTimeouts = [];
+    let activeChecks = 0;
+    let maxActiveChecks = 0;
+    vscode.commands.executeCommand = async (name, payload) => {
+      if (name !== 'yt-keil.agentArmccCheck') return undefined;
+      checkedTimeouts.push(payload.timeoutMs);
+      activeChecks += 1;
+      maxActiveChecks = Math.max(maxActiveChecks, activeChecks);
+      try {
+        await new Promise((resolve) => setTimeout(resolve, payload.timeoutMs < 80 ? payload.timeoutMs + 10 : 30));
+        if (payload.timeoutMs < 80) {
+          return { verified: false, state: 'timeout', error: 'armcc timeout', diagnostics: [], summary: { errors: 0, warnings: 0 } };
+        }
+        return { verified: true, state: 'clean', error: '', diagnostics: [], summary: { errors: 0, warnings: 0 } };
+      } finally {
+        activeChecks -= 1;
+      }
+    };
+    const truncated = await tools.verifyCppTool({ files: [a, b], maxFiles: 1, compiler: 'armcc' });
+    assert.strictEqual(truncated.filesTruncated, true);
+    assert.strictEqual(truncated.verifiedCount, 1);
+    assert.strictEqual(truncated.failedCount, 0);
+    assert.strictEqual(truncated.verified, false);
+    assert.strictEqual(truncated.success, false);
+    assert.strictEqual(truncated.state, 'partial');
+    checkedTimeouts.length = 0;
+    maxActiveChecks = 0;
+    const parallel = await tools.verifyCppTool({ files: [a, b], compiler: 'armcc', timeoutMs: 5000, concurrency: 2 });
+    assert.strictEqual(parallel.total, 2);
+    assert.strictEqual(parallel.verified, true);
+    assert.strictEqual(parallel.concurrency, 2);
+    assert.strictEqual(maxActiveChecks, 2);
+    checkedTimeouts.length = 0;
+    const timedOut = await tools.verifyCppTool({ files: [a, b], compiler: 'armcc', timeoutMs: 50, concurrency: 1 });
+    assert.strictEqual(checkedTimeouts.length, 1);
+    assert.ok(checkedTimeouts[0] <= 50);
+    assert.strictEqual(timedOut.verified, false);
+    assert.strictEqual(timedOut.timedOut, true);
+    assert.strictEqual(timedOut.timeoutCount, 2);
+    assert.strictEqual(timedOut.state, 'unverified');
+  } finally {
+    vscode.workspace.workspaceFolders = previousFolders;
+    vscode.commands.executeCommand = previousExecute;
+    fs.rmSync(root, { recursive: true, force: true });
+  }
 });
 
 test('impact views provide compact diagnostics, deltas and exact followup arguments', () => {
@@ -1010,18 +1131,21 @@ test('agent store persists maps atomically and agent jobs expose progress and re
     assert.deepStrictEqual(loaded.get('b'), [1, 2]);
     fs.writeFileSync(store.stateFile(root, 'test-cache.json'), '{bad', 'utf8');
     assert.strictEqual(store.loadRootMap(root, 'test-cache.json').size, 0);
+    let demoStarted = false;
     const started = jobs.startJob('demo', async (progress) => {
+      demoStarted = true;
       progress({ phase: 'working', done: 1, total: 2 });
       await new Promise((resolve) => setImmediate(resolve));
       return { ok: true };
     }, { extension: 'yt-code' });
     assert.strictEqual(started.status, 'running');
+    assert.strictEqual(demoStarted, false);
     await new Promise((resolve) => setImmediate(resolve));
     await new Promise((resolve) => setImmediate(resolve));
     const done = jobs.jobStatus(started.jobId);
     assert.strictEqual(done.status, 'complete');
     assert.deepStrictEqual(done.result, { ok: true });
-    const layered = jobs.startJob('layered', async () => ({ ok: true, payload: 'x'.repeat(10000), summary: { errors: 0 } }), {
+    const layered = jobs.startJob('layered', async () => ({ ok: true, success: true, status: 'success', payload: 'x'.repeat(10000), summary: { errors: 0 } }), {
       root: root, extension: 'yt-code'
     });
     await new Promise((resolve) => setImmediate(resolve));
@@ -1030,6 +1154,8 @@ test('agent store persists maps atomically and agent jobs expose progress and re
     assert.strictEqual(jobRecord.resultStored, true);
     assert.strictEqual(jobRecord.result, undefined);
     assert.strictEqual(jobRecord.resultSummary.bytes > 10000, true);
+    assert.strictEqual(jobRecord.outcome.success, true);
+    assert.strictEqual(jobRecord.outcome.status, 'success');
     assert.strictEqual(fs.existsSync(jobs.jobResultFile(root, layered.jobId)), true);
     const { spawnSync } = require('child_process');
     const reloaded = spawnSync(process.execPath, ['-e',
@@ -1055,6 +1181,7 @@ test('agent store persists maps atomically and agent jobs expose progress and re
     assert.deepStrictEqual(tools.jobActionTool({ action: 'status', jobId: started.jobId, detail: 'full' }, root).result, { ok: true });
     assert.strictEqual(jobs.jobStatus(root, layered.jobId, 'yt-keil'), null);
     assert.strictEqual(jobs.jobStatus(root, layered.jobId, 'yt-code').status, 'complete');
+    assert.strictEqual(jobs.jobStatus(root, layered.jobId, 'yt-code').outcome.status, 'success');
     const codeList = tools.jobActionTool({ action: 'list' }, root).jobs;
     assert.strictEqual(codeList.some((job) => job.jobId === layered.jobId), true);
     assert.strictEqual(codeList.some((job) => job.jobId === empty.jobId), false);
@@ -1085,6 +1212,21 @@ test('agent store persists maps atomically and agent jobs expose progress and re
     await new Promise((resolve) => setImmediate(resolve));
     await new Promise((resolve) => setImmediate(resolve));
     assert.strictEqual(jobs.jobStatus(root, waiting.jobId).status, 'cancelled');
+    let releaseCancelled = null;
+    const returnsAfterCancel = jobs.startJob('cancel-return', async (progress, control) => {
+      control.onCancel(() => { });
+      await new Promise((resolve) => { releaseCancelled = resolve; });
+      return { success: true, status: 'success' };
+    }, { root: root, extension: 'yt-code' });
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.strictEqual(typeof releaseCancelled, 'function');
+    jobs.cancelJob(root, returnsAfterCancel.jobId, 'yt-code');
+    releaseCancelled();
+    await new Promise((resolve) => setImmediate(resolve));
+    await new Promise((resolve) => setImmediate(resolve));
+    const cancelled = jobs.jobStatus(root, returnsAfterCancel.jobId, 'yt-code');
+    assert.strictEqual(cancelled.status, 'cancelled');
+    assert.deepStrictEqual(cancelled.outcome, { success: false, status: 'cancelled', reason: 'cancelled' });
     fs.mkdirSync(jobs.jobDir(root), { recursive: true });
     fs.writeFileSync(jobs.jobFile(root, 'dead-job'), JSON.stringify({
       id: 'dead-job', kind: 'test', status: 'running', ownerPid: 2147483000,
@@ -1424,6 +1566,13 @@ test('reusable clangd session keeps one process across current-version checks', 
     assert.strictEqual(second.reusedSession, true);
     assert.strictEqual(second.confirmed, true);
     assert.strictEqual(closed, 2);
+    const lane0 = Object.assign({}, options, { file: path.resolve('lane0.c'), sessionLane: 0 });
+    const lane1 = Object.assign({}, options, { file: path.resolve('lane1.c'), sessionLane: 1 });
+    const parallel = await Promise.all([runClangdCheckReusable(lane0), runClangdCheckReusable(lane1)]);
+    assert.strictEqual(spawnCount, 3);
+    assert.deepStrictEqual(parallel.map((item) => item.confirmed), [true, true]);
+    assert.deepStrictEqual(parallel.map((item) => item.reusedSession), [false, false]);
+    assert.strictEqual(closed, 4);
   } finally {
     closeClangdSessions();
   }

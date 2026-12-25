@@ -182,7 +182,7 @@ async function runClangdCheck(options) {
 const reusableClangdSessions = new Map();
 const spawnSessionIds = new WeakMap();
 let nextSpawnSessionId = 1;
-const CLANGD_SESSION_LIMIT = 2;
+const CLANGD_SESSION_LIMIT = 4;
 const CLANGD_SESSION_IDLE_MS = 60000;
 
 /** 返回函数实现的稳定会话标识，便于测试注入和避免不同函数误复用。 */
@@ -211,6 +211,7 @@ function clangdSessionKey(options, root, args, changes) {
   return JSON.stringify([
     process.platform, root, options.command || 'clangd', args,
     Array.isArray(options.fallbackFlags) ? options.fallbackFlags : [], options.sessionRevision || '',
+    options.sessionLane == null ? '' : options.sessionLane,
     spawnSessionId(options.spawnImpl), normalizedChanges
   ]);
 }

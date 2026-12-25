@@ -163,6 +163,8 @@ function createDebugController(host, injected) {
   let activeLease = null;
   let activeLeaseRoot = '';
   let disposables = [];
+  const readinessCache = new Map();
+  const READINESS_CACHE_TTL_MS = 5000;
 
   const defaultArtifactReadiness = async (root) => {
     const layout = require('./keil_layout').resolveKeilLayout(root);
@@ -186,7 +188,41 @@ function createDebugController(host, injected) {
     }
     return { fresh, reasons, axf: pre.artifacts.axf, hex: pre.artifacts.hex, flavor: layout.flavor, target: layout.defaultTarget };
   };
-  const readiness = deps.readiness || defaultArtifactReadiness;
+  const readinessSource = deps.readiness || defaultArtifactReadiness;
+  /** 生成产物时效缓存的低成本变化键，返回文件与目标配置标识。本控制器状态查询调用。 */
+  function readinessKey(root) {
+    const layout = require('./keil_layout').resolveKeilLayout(root);
+    const state = require('./build_state');
+    const identity = (file) => {
+      try {
+        const st = require('fs').statSync(file);
+        return [st.size, st.mtimeMs, st.ctimeMs, st.ino].join(':');
+      } catch (_) { return 'missing'; }
+    };
+    return JSON.stringify([
+      path.resolve(root).toLowerCase(), layout.flavor, layout.defaultTarget, layout.projectFile,
+      identity(layout.projectFile), identity(state.statePath(root)),
+      identity(path.join(root, '.yt', 'settings.jsonc'))
+    ]);
+  }
+
+  /** 读取或复用产物时效快照，返回值和缓存元数据；强制刷新用于调试启动前核查。本控制器调用。 */
+  async function readinessResult(root, force) {
+    const keyRoot = path.resolve(root).toLowerCase();
+    const key = readinessKey(root);
+    const now = Date.now();
+    const cached = readinessCache.get(keyRoot);
+    if (!force && cached && cached.key === key && now - cached.at <= READINESS_CACHE_TTL_MS) {
+      return {
+        value: cached.value, cached: true, generatedAt: cached.generatedAt,
+        ageMs: now - cached.at, ttlMs: READINESS_CACHE_TTL_MS
+      };
+    }
+    const value = await readinessSource(root);
+    const generatedAt = new Date(now).toISOString();
+    readinessCache.set(keyRoot, { key: key, value: value, at: now, generatedAt: generatedAt });
+    return { value: value, cached: false, generatedAt: generatedAt, ageMs: 0, ttlMs: READINESS_CACHE_TTL_MS };
+  }
   const prepare = deps.prepare || (async (root, timeoutMs, operationToken) => {
     const lines = [];
     const code = await require('./keil').runKeilAction('prepare', {
@@ -500,8 +536,16 @@ function createDebugController(host, injected) {
     const active = activeSession();
     if (!active && activeLease) releaseLease();
     let artifact = null;
+    let artifactCache = null;
     let error = null;
-    try { artifact = await readiness(root); } catch (e) { error = asError(e).message; }
+    try {
+      const ready = await readinessResult(root, false);
+      artifact = ready.value;
+      artifactCache = {
+        cached: ready.cached, generatedAt: ready.generatedAt, ageMs: ready.ageMs,
+        ttlMs: ready.ttlMs, policy: 'build-input-snapshot-ttl'
+      };
+    } catch (e) { error = asError(e).message; }
     let writes = { enabled: false, rangeCount: 0, error: null };
     try {
       const policy = writePolicy(root);
@@ -513,6 +557,8 @@ function createDebugController(host, injected) {
       session: sessionStatus(active, !!active),
       managedSessionCount: managed.size,
       operationLockHeld: !!activeLease,
+      cacheKind: artifactCache ? (artifactCache.cached ? 'full-hit' : 'generated') : 'none',
+      artifactCache: artifactCache,
       artifact: artifact ? { fresh: !!artifact.fresh, reasons: (artifact.reasons || []).slice(0, 12), axfExists: !!(artifact.axf && artifact.axf.exists) } : null,
       writes,
       readinessError: error
@@ -526,7 +572,8 @@ function createDebugController(host, injected) {
     const timeoutMs = Number(args && args.timeoutMs) || Number(require('./keil_config').getNumber(root, 'buildTimeoutMs', 600000)) || 600000;
     const result = await prepare(root, timeoutMs);
     if (result.code) throw new Error('准备调试失败，退出码 ' + result.code);
-    const ready = await readiness(root);
+    const readyResult = await readinessResult(root, true);
+    const ready = readyResult.value;
     const logs = result.logs || [];
     return {
       schema: 1, success: true, action: 'prepare',
@@ -547,7 +594,8 @@ function createDebugController(host, injected) {
     activeLeaseRoot = root;
     let prepared;
     try {
-      const checked = await readiness(root);
+      const checkedResult = await readinessResult(root, true);
+      const checked = checkedResult.value;
       if (!checked.axf || !checked.axf.exists) throw new Error('缺少 AXF 调试产物，请先成功编译');
       if (!checked.fresh && !(args && args.allowStale)) throw new Error('AXF 不是当前源码和配置对应的成功构建（' + (checked.reasons || []).join(', ') + '）；请先编译或显式 allowStale=true');
       prepared = await prepare(root, timeoutMs, lease.token);

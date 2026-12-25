@@ -143,6 +143,22 @@ function compactJobResult(value) {
   return out;
 }
 
+/** 从后台任务结果提取业务结果摘要，返回不含大数组的小对象。扩展宿主调用。 */
+function resultOutcome(value) {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
+  const out = {};
+  for (const key of ['status', 'reason', 'state', 'forceReason', 'file', 'error']) {
+    if (value[key] != null && value[key] !== '') out[key] = String(value[key]).slice(0, 160);
+  }
+  for (const key of ['success', 'verified', 'skipped', 'force', 'forceReasonMissing', 'forceBypassedReuse', 'forceWouldBypassReuse']) {
+    if (typeof value[key] === 'boolean') out[key] = value[key];
+  }
+  for (const key of ['exitCode', 'total', 'verifiedCount', 'failedCount']) {
+    if (typeof value[key] === 'number' && Number.isFinite(value[key])) out[key] = value[key];
+  }
+  return Object.keys(out).length ? out : null;
+}
+
 /** 生成后台任务返回值，完成时附带完整结果或读取分层保存的结果。扩展宿主和测试线程调用。 */
 function jobView(job, includeResult, root) {
   const out = {
@@ -152,6 +168,7 @@ function jobView(job, includeResult, root) {
     startedAt: job.startedAt, updatedAt: job.updatedAt, finishedAt: job.finishedAt || null,
     elapsedMs: Number.isFinite(job.elapsedMs) ? job.elapsedMs : Math.max(0, Date.now() - Number(job.startMs || Date.now()))
   };
+  if (job.outcome) out.outcome = job.outcome;
   if (includeResult && job.status === 'complete') {
     if (Object.prototype.hasOwnProperty.call(job, 'result')) {
       out.result = job.result;
@@ -265,7 +282,8 @@ function startJob(kind, work, options) {
   persist(true);
   if (root) pollTimer = setInterval(checkCancelFile, 250);
   if (pollTimer && pollTimer.unref) pollTimer.unref();
-  Promise.resolve().then(() => work(update, control)).then((result) => {
+  const scheduleWork = typeof setImmediate === 'function' ? setImmediate : (fn) => setTimeout(fn, 0);
+  scheduleWork(() => Promise.resolve().then(() => work(update, control)).then((result) => {
     finished = true;
     if (pollTimer) clearInterval(pollTimer);
     cancelHandlers.delete(id);
@@ -274,10 +292,14 @@ function startJob(kind, work, options) {
     job.updatedAt = new Date().toISOString();
     job.finishedAt = job.updatedAt;
     job.elapsedMs = Date.now() - job.startMs;
-    if (job.status === 'cancelled') job.error = '任务已取消';
+    if (job.status === 'cancelled') {
+      job.error = '任务已取消';
+      job.outcome = { success: false, status: 'cancelled', reason: 'cancelled' };
+    }
     else {
       job.result = result;
       job.resultSummary = compactJobResult(result);
+      job.outcome = resultOutcome(result);
       job.resultStored = !!root && writeJobResultFile(root, id, result);
       if (job.resultStored) job.resultFile = 'job-results/' + id + '.json';
     }
@@ -295,10 +317,11 @@ function startJob(kind, work, options) {
     job.finishedAt = job.updatedAt;
     job.elapsedMs = Date.now() - job.startMs;
     job.error = String(error && error.message ? error.message : error);
+    job.outcome = { success: false, status: job.status, reason: cancelled ? 'cancelled' : 'error' };
     persist(true);
     pruneMemoryJobs();
     pruneJobFiles(root);
-  });
+  }));
   return jobView(job, false, root);
 }
 
@@ -346,5 +369,5 @@ function listJobs(root, limit, extension) {
 
 module.exports = {
   startJob, jobStatus, cancelJob, listJobs, pruneJobFiles,
-  jobDir, jobFile, jobResultDir, jobResultFile, compactJobResult
+  jobDir, jobFile, jobResultDir, jobResultFile, compactJobResult, resultOutcome
 };

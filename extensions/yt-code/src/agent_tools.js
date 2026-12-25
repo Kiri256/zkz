@@ -19,6 +19,7 @@ const { affectedTranslationUnits, includeDirs, normFile } = require('./include_g
 const {
   codeContextView,
   fileContextView,
+  cachedFileContextPage,
   preprocessorHints,
   checkCppView,
   dedupeDiagnosticNotes,
@@ -208,9 +209,14 @@ function listConfigurationsTool() {
 function fileContextTool(args) {
   const file = resolveFileArg(args, '');
   if (!C_LIKE_RE.test(file)) throw new Error('只能查询 C/C++ 源文件或头文件');
-  if (!readSource(file).exists) throw new Error('文件不存在: ' + file);
+  if (!fs.existsSync(file)) throw new Error('文件不存在: ' + file);
   const root = rootForFile(file);
   const context = buildCodeContext(root);
+  if (args && args.cursor) {
+    const cached = cachedFileContextPage(args.cursor, file, context.revision, args);
+    if (cached) return cached;
+  }
+  if (!readSource(file).exists) throw new Error('文件不存在: ' + file);
   const variant = buildVariantContext(root, file, {
     flavor: args && args.flavor,
     target: args && args.target
@@ -518,7 +524,7 @@ async function verifyCppWithArmccRequest(root, file, args, source) {
 }
 
 /** 刷新落后的数据库并用独立 clangd 校验文件，返回当前版本结果。 */
-async function verifyCppTool(args) {
+async function verifyCppSingleTool(args) {
   const file = resolveFileArg(args, '');
   if (!C_LIKE_RE.test(file)) throw new Error('只能校验 C/C++ 源文件或头文件');
   const root = rootForFile(file);
@@ -565,6 +571,7 @@ async function verifyCppTool(args) {
         fallbackFlags: settings.fallbackFlags,
         compileCommands: [entry],
         sessionRevision: checkedSignature,
+        sessionLane: args.sessionLane,
         timeoutMs: args.timeoutMs
       });
     } catch (e) {
@@ -677,6 +684,7 @@ async function verifyCppTool(args) {
       clangdArgs: settings.args,
       fallbackFlags: settings.fallbackFlags,
       sessionRevision: checkedRevision,
+      sessionLane: args && args.sessionLane,
       timeoutMs: args && args.timeoutMs
     });
   } catch (e) {
@@ -711,6 +719,123 @@ async function verifyCppTool(args) {
     checkedRevision, afterContext.revision, common
   );
   return finishCppResult(settled, args, root, file, settings);
+}
+
+/** 读取批量校验文件列表并去重，返回受限数量的规范路径。批量 C/C++ 校验调用。 */
+function batchCheckFiles(args) {
+  if (!args || args.files == null) return null;
+  if (!Array.isArray(args.files)) throw new Error('files 必须是字符串数组');
+  const maxFiles = args.maxFiles == null ? 32 : Number(args.maxFiles);
+  if (!Number.isInteger(maxFiles) || maxFiles < 1 || maxFiles > 50) throw new Error('maxFiles 必须是 1 到 50 之间的整数');
+  const files = [];
+  const seen = new Set();
+  let uniqueCount = 0;
+  for (const item of args.files) {
+    const value = String(item || '').trim();
+    if (!value) continue;
+    const key = value.replace(/\\/g, '/').toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    uniqueCount += 1;
+    if (files.length < maxFiles) files.push(value);
+  }
+  if (!files.length) throw new Error('files 不能为空');
+  return { files: files, requested: args.files.length, unique: uniqueCount, maxFiles: maxFiles };
+}
+
+/** 依次批量校验多个 C/C++ 文件，返回逐文件结果和汇总状态。批量 MCP 工具调用。 */
+async function verifyCppBatchTool(args, batch) {
+  const timeoutBudgetMs = args && args.timeoutMs != null ? Number(args.timeoutMs) : 45000;
+  if (!Number.isFinite(timeoutBudgetMs) || timeoutBudgetMs <= 0) throw new Error('timeoutMs 必须是正数');
+  const concurrency = args && args.concurrency != null ? Number(args.concurrency) : 2;
+  if (!Number.isInteger(concurrency) || concurrency < 1 || concurrency > 2) throw new Error('concurrency 只能是 1 或 2');
+  const started = Date.now();
+  const deadline = started + timeoutBudgetMs;
+  const files = new Array(batch.files.length);
+  let nextFile = 0;
+  const runWorker = async (lane) => {
+    for (; ;) {
+      const index = nextFile;
+      nextFile += 1;
+      if (index >= batch.files.length) return;
+      const file = batch.files[index];
+      const remainingMs = Math.floor(deadline - Date.now());
+      if (remainingMs <= 0) {
+        files[index] = {
+          schema: 1, verified: false, state: 'timeout', file: file,
+          error: '批次总超时，未开始校验该文件',
+          diagnostics: [], summary: { errors: 0, warnings: 0, information: 0, hints: 0, unknown: 0 }
+        };
+        continue;
+      }
+      const one = Object.assign({}, args, { file: file });
+      delete one.files;
+      delete one.maxFiles;
+      delete one.concurrency;
+      if (concurrency > 1) one.sessionLane = lane;
+      else delete one.sessionLane;
+      one.timeoutMs = Math.max(1, remainingMs);
+      try {
+        files[index] = await verifyCppSingleTool(one);
+      } catch (error) {
+        files[index] = {
+          schema: 1, verified: false, state: 'error', file: file,
+          error: String(error && error.message ? error.message : error),
+          diagnostics: [], summary: { errors: 0, warnings: 0, information: 0, hints: 0, unknown: 0 }
+        };
+      }
+    }
+  };
+  const workers = [];
+  for (let lane = 0; lane < Math.min(concurrency, batch.files.length); lane++) workers.push(runWorker(lane));
+  await Promise.all(workers);
+  const summary = { errors: 0, warnings: 0, information: 0, hints: 0, unknown: 0 };
+  let verifiedCount = 0;
+  let failedCount = 0;
+  let errorFiles = 0;
+  let warningFiles = 0;
+  let reusedItems = 0;
+  let timeoutCount = 0;
+  const revisions = new Set();
+  for (const item of files) {
+    addSummary(summary, item.summary || {});
+    const revision = item.revision || item.checkedRevision || '';
+    if (revision) revisions.add(revision);
+    if (item.verified) verifiedCount += 1;
+    else failedCount += 1;
+    if (item.state === 'timeout') timeoutCount += 1;
+    if (item.state === 'errors' || Number(item.summary && item.summary.errors) > 0) errorFiles += 1;
+    else if (item.state === 'warnings' || Number(item.summary && item.summary.warnings) > 0) warningFiles += 1;
+    if (item.cached === true || item.baselineSource === 'saved') reusedItems += 1;
+  }
+  const completeCache = files.length > 0 && files.every((item) => item.cached === true);
+  const cacheKind = completeCache ? 'full-hit' : (reusedItems ? 'partial' : 'none');
+  const consistentRevision = revisions.size <= 1;
+  const filesTruncated = batch.unique > files.length;
+  const verified = !filesTruncated && failedCount === 0 && consistentRevision;
+  return {
+    schema: 1, batch: true, readOnly: false, total: files.length,
+    requestedFiles: batch.requested, uniqueFiles: batch.unique, maxFiles: batch.maxFiles,
+    filesTruncated: filesTruncated,
+    verified: verified, success: verified, verifiedCount: verifiedCount, failedCount: failedCount,
+    consistentRevision: consistentRevision, revisions: Array.from(revisions),
+    state: failedCount || !consistentRevision ? 'unverified' : (filesTruncated ? 'partial' : (errorFiles ? 'errors' : (warningFiles ? 'warnings' : 'clean'))),
+    summary: summary, errorFiles: errorFiles, warningFiles: warningFiles,
+    timeoutMs: timeoutBudgetMs, concurrency: concurrency, timedOut: timeoutCount > 0,
+    timeoutCount: timeoutCount, elapsedMs: Date.now() - started,
+    cacheKind: cacheKind, cache: { kind: cacheKind, complete: completeCache, reusedItems: reusedItems },
+    files: files
+  };
+}
+
+/** 校验一个文件或 files 列表，返回单文件兼容结果或批量汇总。MCP 工具调用。 */
+async function verifyCppTool(args) {
+  const batch = batchCheckFiles(args);
+  if (batch) {
+    if (args && args.file != null) throw new Error('file 和 files 只能提供一种');
+    return verifyCppBatchTool(args, batch);
+  }
+  return verifyCppSingleTool(args);
 }
 
 /** 汇总多组诊断数量。 */

@@ -84,15 +84,22 @@ function activate(context) {
       },
       {
         name: 'yt_file_context',
-        description: '只读返回指定 C/C++ 文件在某个机型或 Target 下的编译上下文。默认返回摘要；可用 macroNames 取指定宏，detail=full 返回完整参数和来源。不切换配置。',
+        description: '只读返回指定 C/C++ 文件在某个机型或 Target 下的编译上下文。默认返回摘要；可用 macroNames 取指定宏。detail=full 默认按 16KB 分段，返回 path/value 段和 nextCursor，使用 sections 可只取所需部分。不切换配置。',
         inputSchema: {
           type: 'object',
           properties: {
             file: { type: 'string', description: 'C/C++ 源文件或头文件' },
             flavor: { type: 'string', enum: ['F429', 'H750'], description: '省略时分析当前机型' },
             target: { type: 'string', description: '省略时使用该机型在设置中选定的 Target' },
-            detail: { type: 'string', enum: ['summary', 'full'], description: '默认 summary；full 返回完整编译参数和宏来源' },
-            macroNames: { type: 'array', items: { type: 'string' }, description: '只返回这些宏的值、来源和冲突' }
+            detail: { type: 'string', enum: ['summary', 'full'], description: '默认 summary；full 返回完整编译参数和宏来源，较大结果自动分段' },
+            macroNames: { type: 'array', items: { type: 'string' }, description: '只返回这些宏的值、来源和冲突' },
+            sections: {
+              type: 'array', items: { type: 'string', enum: [
+                'schema', 'readOnly', 'revision', 'file', 'configuration', 'compileCommand',
+                'targetFlags', 'fileFlags', 'macroSources', 'macroConflicts', 'effectiveMacros'
+              ] }, description: 'detail=full 时只返回这些顶层分段' },
+            maxBytes: { type: 'integer', minimum: 1024, maximum: 65536, description: '每页 segment 的目标字节数，默认 16000' },
+            cursor: { type: 'string', description: '上一页返回的 nextCursor；文件或配置变化后旧 cursor 失效' }
           },
           required: ['file']
         },
@@ -134,12 +141,15 @@ function activate(context) {
       },
       {
         name: 'yt_check_cpp',
-        description: '用独立 clangd 校验一个文件；传 overrides 或 compiler=armcc 时经 yt-keil 调用真实 ARMCC 直编该 C 源文件，overrides 只在系统临时预包含头中覆盖 yt_version.h，不改工作区版本头、设置或编译数据库。指定 flavor 或 target 时只用内存编译配置。只有结果对应当前源码、配置和覆盖才返回 verified=true。不生成固件，不烧录。',
+        description: '用独立 clangd 校验一个文件，或用 files 一次批量校验最多 50 个文件。传 overrides 或 compiler=armcc 时经 yt-keil 调用真实 ARMCC 直编该 C 源文件，overrides 只在系统临时预包含头中覆盖 yt_version.h，不改工作区版本头、设置或编译数据库。指定 flavor 或 target 时只用内存编译配置。只有结果对应当前源码、配置和覆盖才返回 verified=true。不生成固件，不烧录。',
         inputSchema: {
           type: 'object',
           properties: {
-            file: { type: 'string', description: '要校验的 C/C++ 源文件或头文件' },
-            timeoutMs: { type: 'integer', minimum: 1000, maximum: 120000, description: '等待 clangd 或真实 ARMCC 返回的最长时间，默认 45000 毫秒' },
+            file: { type: 'string', description: '校验单个 C/C++ 源文件或头文件；与 files 二选一' },
+            files: { type: 'array', maxItems: 50, items: { type: 'string' }, description: '一次批量校验多个文件，减少重复 MCP 调用' },
+            maxFiles: { type: 'integer', minimum: 1, maximum: 50, description: '批量校验最多处理多少个文件，默认 32' },
+            concurrency: { type: 'integer', minimum: 1, maximum: 2, description: '批量校验并发数，默认 2；2 使用两个持久 clangd 会话' },
+            timeoutMs: { type: 'integer', minimum: 1000, maximum: 120000, description: '单文件检查超时；files 批量模式下是整个批次共享的总预算，默认 45000 毫秒' },
             flavor: { type: 'string', enum: ['F429', 'H750'], description: '虚拟校验的机型；会避开修改当前设置' },
             target: { type: 'string', description: '虚拟校验的 Keil Target' },
             detail: { type: 'string', enum: ['summary', 'full'], description: '默认 summary，去重重复说明并默认只返回 warning 及以上；full 返回全部诊断' },
@@ -153,7 +163,7 @@ function activate(context) {
             },
             allowPreincludeRisk: { type: 'boolean', description: '版本头内部条件依赖提前预包含时尚不可知的普通宏时，明确允许继续；默认拒绝并返回 preinclude-risk' }
           },
-          required: ['file']
+          anyOf: [{ required: ['file'] }, { required: ['files'] }]
         },
         annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true }
       },
@@ -406,9 +416,16 @@ async function invokeAgentTool(name, args) {
     const compacted = resultCompactor.maybeCompressResult(resolvePair().root, name, value, args);
     if (compacted.compressed) text = compacted.text;
   } catch (_) { /* 落盘失败时保留原结果，避免丢失工具输出 */ }
-  const cached = !!(value && (value.cached === true || value.baselineSource === 'saved'
+  const fullFromValue = !!(value && value.cached === true);
+  const partialReuse = !!(value && (value.baselineSource === 'saved'
     || value.coverage && value.coverage.unitCache && value.coverage.unitCache.hits > 0));
-  return { ytMcpResult: true, text: text, cached: cached };
+  const cacheKind = value && (value.cacheKind || (value.cache && value.cache.kind))
+    || (fullFromValue ? 'full-hit' : (partialReuse ? 'legacy-cache' : 'none'));
+  const fullHit = cacheKind === 'full-hit';
+  return {
+    ytMcpResult: true, text: text, cached: fullHit,
+    legacyCached: !fullHit && (fullFromValue || partialReuse), cacheKind: cacheKind
+  };
 }
 
 function deactivate() {

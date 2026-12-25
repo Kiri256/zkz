@@ -13,6 +13,8 @@
 
 输入快照和产物摘要没有变化时，增量构建直接复用上次成功结果，不启动 UV4。输入快照由工程文件、配置和目标源码的 SHA-256 内容摘要组成，不读取 Git 状态。活动调试会话期间仍可编译或重建；调试使用 `.yt/output.axf` 快照，新构建不会替换当前调试映像。烧录前会检查构建产物是否属于当前源码和配置；旧产物默认拒绝，调试会话存在时会先确认是否断开。
 
+`yt_build_plan` 在预计构建超过 10 秒、缺少可靠历史或存在全量重建风险时，会把下一步建议设为 `background=true`。强制构建应只用于恢复异常构建状态；调用 `force=true` 时记录 `forceReason`，MCP 指标会统计缺少原因的强制调用以及明明可以复用却绕过复用的调用。当结果已经可以直接复用时，强制构建会返回 `status=reuse-available`，只有同时传 `confirmBypassReuse=true` 才会执行。每次实际构建还会记录输入快照、编烧树准备、UV4 执行和结果分析阶段耗时。
+
 ## 内容快照与依赖报告
 
 构建输入遍历工程目录中的源码、头文件、库、链接脚本和工程文件，并为每个文件记录内容摘要。文件只改时间戳、内容不变时不会触发重建；内容变化、文件增删或配置变化会阻止复用旧构建结果。子模块目录按普通目录处理，分支、提交、Gitlink 和脏状态不参与构建判断。
@@ -69,9 +71,9 @@
 | `yt_flash` | 校验后烧录 |
 | `yt_keil_job` | 查询、取消或列出 `yt-keil` 自己的后台任务 |
 
-`yt_build` 可传 `force=true` 强制执行 UV4，或用 `file`、`files`、`overrides` 执行不生成固件的 ARMCC 校验。后台任务通过本服务的 `yt_keil_job` 查询或取消；`yt-keil` 不依赖 `yt-code` 查询任务。
+`yt_build` 可传 `force=true` 和 `forceReason` 强制执行 UV4，或用 `file`、`files`、`overrides` 执行不生成固件的 ARMCC 校验。预计较慢或强制构建优先传 `background=true`；后台 worker 延迟到 MCP 响应发出后的下一轮事件循环启动，后台任务通过本服务的 `yt_keil_job` 查询或取消，完成和取消状态都带有业务 `outcome`。MCP 指标中的 `cacheHits` 只统计完整结果命中，旧的部分复用信号单列为 `legacyCacheHits`。`yt-keil` 不依赖 `yt-code` 查询任务。
 
-MCP 状态默认返回摘要，`detail=full` 才返回完整变化文件、诊断和依赖列表；构建工具默认省略 `logTail`，传 `includeLog=true` 才附带。
+MCP 状态默认返回摘要，`detail=full` 才返回完整变化文件、诊断和依赖列表。`yt_keil_status` 与 `yt_debug_status` 的源码和产物时效快照最多复用 5 秒，工程锁、操作状态和调试会话始终实时读取；返回中的 `cache` 或 `artifactCache` 给出缓存年龄和有效时间。输入文件的 SHA-256 摘要还会写入 `.yt/run/keil-input-digest-cache.json`，扩展重载后只重新读取大小、时间戳或 inode 变化的文件；异步扫描使用目录批次和 16 个文件 worker，避免为大工程一次创建数万个并行任务。构建工具默认省略 `logTail`，传 `includeLog=true` 才附带。
 
 ## 设置
 

@@ -2,7 +2,7 @@
   "name": "yt-keil",
   "displayName": "yt Keil",
   "description": "执行 Keil 编译与烧录，准备 Cortex-Debug，并提供构建和调试 MCP 工具。",
-  "version": "0.2.38",
+  "version": "0.2.44",
   "publisher": "yt",
   "icon": "media/yt-keil.png",
   "engines": {

@@ -10,6 +10,7 @@ const LOCK_ATTEMPTS = 20;
 const STALE_LOCK_MS = 5000;
 const MAX_VARIANTS = 32;
 const VARIANT_KEYS = ['action', 'detail', 'background', 'compiler', 'includeFlash', 'force'];
+const MAX_OUTCOME_REASONS = 32;
 const WAIT_BUFFER = new Int32Array(new SharedArrayBuffer(4));
 
 /** 返回工程调用统计文件路径。扩展宿主和测试线程调用。 */
@@ -21,6 +22,31 @@ function metricsFile(root) {
 function number(value) {
   const n = Number(value);
   return Number.isFinite(n) && n > 0 ? n : 0;
+}
+
+/** 规范化有限的字符串计数表，返回去重且限制数量的对象。 */
+function normalizeCountMap(value) {
+  const out = {};
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return out;
+  for (const key of Object.keys(value).slice(0, MAX_OUTCOME_REASONS)) {
+    const count = number(value[key]);
+    if (count > 0) out[String(key).slice(0, 120)] = count;
+  }
+  return out;
+}
+
+/** 规范化最近一次业务结果，返回不含大文本的小对象。 */
+function normalizeOutcome(value) {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
+  const out = {};
+  for (const key of ['at', 'status', 'reason', 'state', 'forceReason', 'jobId', 'cacheKind']) {
+    if (value[key] != null && value[key] !== '') out[key] = String(value[key]).slice(0, 160);
+  }
+  for (const key of ['success', 'verified', 'skipped', 'force', 'forceBypassedReuse', 'forceWouldBypassReuse', 'forceReasonMissing', 'background', 'paginated', 'hasMore']) {
+    if (typeof value[key] === 'boolean') out[key] = value[key];
+  }
+  if (Number.isFinite(Number(value.exitCode)) && value.exitCode != null) out.exitCode = Number(value.exitCode);
+  return out;
 }
 
 /** 把统计记录补齐成固定字段，返回可继续累计的对象。 */
@@ -43,11 +69,27 @@ function normalizeTool(raw) {
     maxMs: number(source.maxMs),
     totalBytes: number(source.totalBytes),
     cacheHits: number(source.cacheHits),
+    legacyCacheHits: number(source.legacyCacheHits),
     firstAt: source.firstAt || source.lastAt || null,
     lastMs: number(source.lastMs),
     lastBytes: number(source.lastBytes),
     lastAt: source.lastAt || null,
     lastError: source.lastError ? String(source.lastError).slice(0, 200) : '',
+    businessCalls: number(source.businessCalls),
+    businessSuccesses: number(source.businessSuccesses),
+    businessFailures: number(source.businessFailures),
+    skipped: number(source.skipped),
+    forceCalls: number(source.forceCalls),
+    forceWithoutReasonCalls: number(source.forceWithoutReasonCalls),
+    forceBypassedReuse: number(source.forceBypassedReuse),
+    forceWouldBypassReuse: number(source.forceWouldBypassReuse),
+    backgroundCalls: number(source.backgroundCalls),
+    batchCalls: number(source.batchCalls),
+    batchItems: number(source.batchItems),
+    paginatedCalls: number(source.paginatedCalls),
+    lastOutcome: normalizeOutcome(source.lastOutcome),
+    reasons: normalizeCountMap(source.reasons),
+    cacheKinds: normalizeCountMap(source.cacheKinds),
     variants: variants
   };
 }
@@ -60,7 +102,50 @@ function read(root) {
   if (raw && raw.tools && typeof raw.tools === 'object' && !Array.isArray(raw.tools)) {
     for (const name of Object.keys(raw.tools)) tools[name] = normalizeTool(raw.tools[name]);
   }
-  return { version: 2, tools: tools };
+  return { version: 3, tools: tools };
+}
+
+/** 记录一次明确的业务成功或失败，返回是否更新了结果字段。 */
+function noteOutcome(item, event, at) {
+  const outcome = {};
+  if (typeof event.success === 'boolean') {
+    item.businessCalls += 1;
+    if (event.success) item.businessSuccesses += 1;
+    else item.businessFailures += 1;
+    outcome.success = event.success;
+  }
+  for (const key of ['verified', 'skipped', 'forceBypassedReuse', 'forceWouldBypassReuse', 'forceReasonMissing', 'background', 'paginated', 'hasMore']) {
+    if (typeof event[key] === 'boolean') outcome[key] = event[key];
+  }
+  if (event.skipped === true) item.skipped += 1;
+  if (event.legacyCached === true) item.legacyCacheHits += 1;
+  if (event.force === true) item.forceCalls += 1;
+  if (event.forceReasonMissing === true) item.forceWithoutReasonCalls += 1;
+  if (event.forceBypassedReuse === true) item.forceBypassedReuse += 1;
+  if (event.forceWouldBypassReuse === true) item.forceWouldBypassReuse += 1;
+  if (event.background === true) item.backgroundCalls += 1;
+  if (event.batch === true) {
+    item.batchCalls += 1;
+    item.batchItems += number(event.itemCount);
+  }
+  if (event.paginated === true) item.paginatedCalls += 1;
+  if (typeof event.force === 'boolean') outcome.force = event.force;
+  for (const key of ['status', 'reason', 'state', 'forceReason', 'jobId', 'cacheKind']) {
+    if (typeof event[key] === 'string' && event[key]) outcome[key] = event[key].slice(0, 160);
+  }
+  if (Number.isFinite(Number(event.exitCode)) && event.exitCode != null) outcome.exitCode = Number(event.exitCode);
+  if (event.reason) {
+    const reason = String(event.reason).slice(0, 120);
+    item.reasons[reason] = (item.reasons[reason] || 0) + 1;
+  }
+  if (event.cacheKind) {
+    const kind = String(event.cacheKind).slice(0, 120);
+    item.cacheKinds[kind] = (item.cacheKinds[kind] || 0) + 1;
+  }
+  if (Object.keys(outcome).length) {
+    outcome.at = at;
+    item.lastOutcome = normalizeOutcome(outcome);
+  }
 }
 
 /** 判断锁目录中的进程是否仍存活。 */
@@ -186,6 +271,7 @@ function record(root, event) {
     item.lastBytes = bytes;
     item.lastAt = now;
     if (!item.firstAt) item.firstAt = now;
+    noteOutcome(item, event, now);
     noteVariant(item, event);
     metrics.tools[name] = item;
     return writeMetrics(metricsFile(root), metrics);

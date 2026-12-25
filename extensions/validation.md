@@ -85,11 +85,21 @@ node .\extensions\tools\benchmark_snapshot.js --workspace E:\work\b_01_4 --basel
 - ARMCC 校验使用真实编译器，不修改版本头、设置、编译数据库或固件产物。
 - `yt_config_analysis` 的宏影响、分支矩阵、功能地图、配置沙盘和 RTOS 状态动作能返回预期差异与风险候选。
 - 大型报告可分页读取，后台任务可查询、取消并在结束后读取完整结果。
+- `yt_file_context detail=full` 大结果按段分页，旧版本 cursor 被拒绝；`yt_check_cpp files` 共享总超时预算，截断或超时批次不会报告完整验证。
+- 文件上下文按对象键或数组项批量打包；批量检查默认两个隔离 clangd 会话并发，单个 lane 内仍保持串行。
+- 文件上下文后续分页优先复用内存中的分段计划；缓存同时受 16 条和 4MB 限制，超限项不缓存，淘汰后可按原 cursor 重新生成，配置版本变化时 cursor 仍会失效。
 
 ## yt Keil
 
 - 增量编译、全量重建、烧录、准备调试和配置调试均使用当前机型。
 - 输入快照和产物未变化时，普通构建与 MCP 构建直接复用成功结果；`force=true` 会实际运行 UV4。
+- `yt_build_plan` 对慢构建或粗略估计建议后台执行；强制构建记录原因、绕过复用标记和分阶段耗时。
+- `yt_keil_status`、`yt_debug_status` 的快照缓存不超过 5 秒，同时工程锁和调试会话字段保持实时。
+- 输入摘要缓存跨扩展进程复用；扩展重载后未变文件不再重新读取，内容变化的文件会重新计算摘要。
+- 异步构建预检使用 `fs.promises`、目录批次和 16 个文件 worker，生成与同步扫描一致的摘要；后台 worker 不阻塞 MCP 任务号返回。
+- 可复用结果遇到未确认的 `force=true` 时返回 `reuse-available`，不会启动 UV4。
+- MCP 指标区分业务成功、业务失败、跳过、后台调用、分页调用和缓存类型。
+- `cacheHits` 只统计完整命中，旧部分复用信号进入 `legacyCacheHits`；取消的后台任务同样带业务 `outcome`。
 - 构建失败、超时、产物变化或源码变化时不会报告为可烧录产物。
 - F429 烧录不修改 Boot；H750 只允许预期 QSPI 地址范围。
 - 调试配置能正确映射回真源，J-Link GDB Server 随当前机型变化。

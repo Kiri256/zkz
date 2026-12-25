@@ -7,7 +7,9 @@ const crypto = require('crypto');
 const INPUT_EXT_RE = /\.(?:c|h|cc|cpp|cxx|hpp|hh|hxx|inc|s|asm|a|lib|sct|scf|icf|ld|uvproj|uvprojx)$/i;
 const SKIP_DIR_RE = /^(?:\.git|\.yt|\.cache|node_modules)$/i;
 const STATE_REL = path.join('.yt', 'run', 'keil-build-state.json');
+const DIGEST_CACHE_REL = path.join('.yt', 'run', 'keil-input-digest-cache.json');
 const contentDigestCache = new Map();
+const persistentDigestCaches = new Map();
 
 /** 把工程路径写成当前平台稳定形式；Windows 盘符统一为大写。 */
 function canonicalPath(file) {
@@ -28,16 +30,35 @@ function statePath(root) {
   return path.join(path.resolve(root), STATE_REL);
 }
 
+/** 返回跨进程输入摘要缓存路径。构建预检调用。 */
+function inputDigestCachePath(root) {
+  return path.join(path.resolve(root), DIGEST_CACHE_REL);
+}
+
 /** 计算一段文本或缓冲区的 SHA-256。 */
 function sha256(data) {
   return crypto.createHash('sha256').update(data).digest('hex');
 }
 
 /** 按路径和文件元数据复用内容摘要；时间戳变化时重新计算并保留相同内容的结果。 */
-function contentDigest(file, stat) {
-  const signature = [stat.size, stat.mtimeMs, stat.ctimeMs].join(':');
+function contentDigest(file, stat, persistent) {
+  const signature = [stat.size, stat.mtimeMs, stat.ctimeMs, stat.ino].join(':');
   const previous = contentDigestCache.get(file);
-  if (previous && previous.signature === signature) return previous.digest;
+  if (previous && previous.signature === signature) {
+    if (persistent) {
+      const saved = persistent.entries.get(file);
+      if (!saved || saved.signature !== signature || saved.digest !== previous.digest) {
+        persistent.entries.set(file, { signature: signature, digest: previous.digest });
+        persistent.dirty = true;
+      }
+    }
+    return previous.digest;
+  }
+  const saved = persistent && persistent.entries.get(file);
+  if (saved && saved.signature === signature) {
+    contentDigestCache.set(file, { signature: signature, digest: saved.digest });
+    return saved.digest;
+  }
   const digest = sha256(fs.readFileSync(file));
   if (contentDigestCache.size >= 100000) {
     for (const key of contentDigestCache.keys()) {
@@ -46,7 +67,90 @@ function contentDigest(file, stat) {
     }
   }
   contentDigestCache.set(file, { signature: signature, digest: digest });
+  if (persistent) {
+    persistent.entries.set(file, { signature: signature, digest: digest });
+    persistent.dirty = true;
+  }
   return digest;
+}
+
+/** 异步读取文件并按元数据复用摘要，返回 SHA-256；异步构建预检调用。 */
+async function contentDigestAsync(file, stat, persistent) {
+  const signature = [stat.size, stat.mtimeMs, stat.ctimeMs, stat.ino].join(':');
+  const previous = contentDigestCache.get(file);
+  if (previous && previous.signature === signature) {
+    if (persistent) {
+      const saved = persistent.entries.get(file);
+      if (!saved || saved.signature !== signature || saved.digest !== previous.digest) {
+        persistent.entries.set(file, { signature: signature, digest: previous.digest });
+        persistent.dirty = true;
+      }
+    }
+    return previous.digest;
+  }
+  const saved = persistent && persistent.entries.get(file);
+  if (saved && saved.signature === signature) {
+    contentDigestCache.set(file, { signature: signature, digest: saved.digest });
+    return saved.digest;
+  }
+  const digest = sha256(await fs.promises.readFile(file));
+  if (contentDigestCache.size >= 100000) {
+    for (const key of contentDigestCache.keys()) {
+      contentDigestCache.delete(key);
+      if (contentDigestCache.size < 50000) break;
+    }
+  }
+  contentDigestCache.set(file, { signature: signature, digest: digest });
+  if (persistent) {
+    persistent.entries.set(file, { signature: signature, digest: digest });
+    persistent.dirty = true;
+  }
+  return digest;
+}
+
+/** 读取跨进程输入摘要缓存，返回当前工程可更新的内存表。构建预检调用。 */
+function loadPersistentDigestCache(root) {
+  const key = contentDigestCacheKey(path.resolve(root));
+  if (persistentDigestCaches.has(key)) return persistentDigestCaches.get(key);
+  const entries = new Map();
+  try {
+    const value = JSON.parse(fs.readFileSync(inputDigestCachePath(root), 'utf8'));
+    if (value && value.version === 1 && value.files && typeof value.files === 'object') {
+      for (const file of Object.keys(value.files)) {
+        const item = value.files[file];
+        if (item && typeof item.signature === 'string' && /^[0-9a-f]{64}$/.test(String(item.digest || ''))) {
+          entries.set(file, { signature: item.signature, digest: item.digest });
+        }
+      }
+    }
+  } catch (_) { /* 首次运行或缓存损坏时重新计算 */ }
+  const cache = { entries: entries, dirty: false };
+  persistentDigestCaches.set(key, cache);
+  if (persistentDigestCaches.size > 16) persistentDigestCaches.delete(persistentDigestCaches.keys().next().value);
+  return cache;
+}
+
+/** 生成缓存键，Windows 下统一大小写以减少重复加载。构建预检调用。 */
+function contentDigestCacheKey(root) {
+  return process.platform === 'win32' ? String(root).toLowerCase() : String(root);
+}
+
+/** 原子保存当前仍存在的文件摘要，返回是否写入。构建预检调用。 */
+function persistDigestCache(root, cache, active) {
+  const files = {};
+  const names = Array.from(active).sort();
+  for (const file of names) {
+    const item = cache.entries.get(file);
+    if (item) files[file] = { signature: item.signature, digest: item.digest };
+  }
+  const pruned = Object.keys(files).length !== cache.entries.size;
+  if (!cache.dirty && !pruned) return false;
+  try {
+    writeJsonAtomic(inputDigestCachePath(root), { version: 1, files: files });
+    cache.entries = new Map(names.map((file) => [file, files[file]]));
+    cache.dirty = false;
+    return true;
+  } catch (_) { return false; }
 }
 
 /** 原子写入 JSON，先写同目录临时文件再替换。 */
@@ -177,6 +281,8 @@ function inputSnapshot(root, context) {
   const visited = new Set();
   let overflow = false;
   let fileCount = 0;
+  const activeDigestFiles = new Set();
+  const persistentDigests = loadPersistentDigestCache(resolved);
   const normalizeReal = (value) => process.platform === 'win32' ? value.toLowerCase() : value;
   let rootReal = '';
   try { rootReal = normalizeReal(fs.realpathSync(resolved)); } catch (_) { return null; }
@@ -214,12 +320,14 @@ function inputSnapshot(root, context) {
       if (fileCount >= 30000) { overflow = true; return; }
       try {
         const stat = fs.statSync(abs);
-        files[rel] = 'c:' + contentDigest(abs, stat);
+        files[rel] = 'c:' + contentDigest(abs, stat, persistentDigests);
+        activeDigestFiles.add(abs);
         fileCount += 1;
       } catch (_) { /* 文件在扫描中消失 */ }
     }
   };
   walk(resolved, '', 0, rootReal);
+  persistDigestCache(resolved, persistentDigests, activeDigestFiles);
   const projectFile = layout.projectFile || '';
   const project = fileArtifact(projectFile);
   const value = {
@@ -240,7 +348,130 @@ function inputSnapshot(root, context) {
 
 /** 异步生成构建输入快照；内容摘要与同步版本一致，不调用 Git。 */
 async function inputSnapshotAsync(root, context) {
-  return inputSnapshot(root, context);
+  const resolved = path.resolve(root);
+  const layout = context.layout || {};
+  const excluded = new Set();
+  for (const rel of [layout.relHex, layout.relAxf]) {
+    if (rel) {
+      const outputDir = path.dirname(path.resolve(resolved, rel));
+      if (outputDir.toLowerCase() !== resolved.toLowerCase()) excluded.add(outputDir.toLowerCase());
+      if (path.basename(outputDir).toLowerCase() === 'obj' && outputDir.toLowerCase() !== resolved.toLowerCase()) {
+        excluded.add(path.join(path.dirname(outputDir), 'List').toLowerCase());
+      }
+    }
+  }
+  const visited = new Set();
+  const activeDigestFiles = new Set();
+  const persistentDigests = loadPersistentDigestCache(resolved);
+  let overflow = false;
+  const normalizeReal = (value) => process.platform === 'win32' ? value.toLowerCase() : value;
+  let rootReal = '';
+  try { rootReal = normalizeReal(await fs.promises.realpath(resolved)); } catch (_) { return null; }
+  visited.add(rootReal);
+  const directories = [{ dir: resolved, relDir: '', depth: 0, real: rootReal }];
+  const fileRecords = [];
+  let directoryCursor = 0;
+  while (directoryCursor < directories.length) {
+    const batch = directories.slice(directoryCursor, directoryCursor + 8);
+    directoryCursor += batch.length;
+    const scanned = await Promise.all(batch.map(async (item) => {
+      if (item.depth > 32 || overflow) { overflow = true; return { records: [], children: [] }; }
+      let entries = [];
+      try { entries = await fs.promises.readdir(item.dir, { withFileTypes: true }); }
+      catch (_) { return { records: [], children: [] }; }
+      entries.sort((a, b) => a.name.localeCompare(b.name));
+      const records = [];
+      const children = [];
+      for (const entry of entries) {
+        if (SKIP_DIR_RE.test(entry.name)) continue;
+        const abs = path.join(item.dir, entry.name);
+        const rel = item.relDir ? item.relDir + '/' + entry.name : entry.name;
+        const lowAbs = abs.toLowerCase();
+        let inOutput = false;
+        for (const outDir of excluded) {
+          if (lowAbs === outDir || lowAbs.startsWith(outDir + path.sep)) { inOutput = true; break; }
+        }
+        if (inOutput && lowAbs !== resolved.toLowerCase()) continue;
+        let isDir = entry.isDirectory();
+        let childReal = '';
+        if (entry.isSymbolicLink()) {
+          try {
+            isDir = (await fs.promises.stat(abs)).isDirectory();
+            if (isDir) childReal = normalizeReal(await fs.promises.realpath(abs));
+          } catch (_) { continue; }
+        } else if (isDir) childReal = normalizeReal(path.join(item.real, entry.name));
+        if (isDir) {
+          if (item.depth >= 32) overflow = true;
+          else if (childReal) children.push({ dir: abs, relDir: rel, depth: item.depth + 1, real: childReal });
+        } else if (INPUT_EXT_RE.test(entry.name)) records.push({ abs: abs, rel: rel });
+      }
+      return { records: records, children: children };
+    }));
+    for (const item of scanned) {
+      fileRecords.push.apply(fileRecords, item.records);
+      for (const child of item.children) {
+        if (!visited.has(child.real)) {
+          visited.add(child.real);
+          directories.push(child);
+        }
+      }
+    }
+  }
+  const compareRelative = (left, right) => {
+    const a = left.rel.split('/');
+    const b = right.rel.split('/');
+    for (let i = 0; i < Math.min(a.length, b.length); i++) {
+      if (a[i] !== b[i]) return a[i].localeCompare(b[i]);
+    }
+    return a.length - b.length;
+  };
+  fileRecords.sort(compareRelative);
+  if (fileRecords.length > 30000) {
+    fileRecords.length = 30000;
+    overflow = true;
+  }
+  const ordered = new Array(fileRecords.length);
+  let nextRecord = 0;
+  const runFileWorker = async () => {
+    for (; ;) {
+      const index = nextRecord;
+      nextRecord += 1;
+      if (index >= fileRecords.length) return;
+      const record = fileRecords[index];
+      try {
+        const stat = await fs.promises.stat(record.abs);
+        const digest = await contentDigestAsync(record.abs, stat, persistentDigests);
+        activeDigestFiles.add(record.abs);
+        ordered[index] = [record.rel, 'c:' + digest];
+      } catch (_) { ordered[index] = null; }
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(16, Math.max(1, fileRecords.length)) }, runFileWorker));
+  const files = {};
+  for (const item of ordered) if (item) files[item[0]] = item[1];
+  persistDigestCache(resolved, persistentDigests, activeDigestFiles);
+  const projectFile = layout.projectFile || '';
+  let projectDigest = '';
+  if (projectFile) {
+    try {
+      await fs.promises.stat(projectFile);
+      projectDigest = sha256(await fs.promises.readFile(projectFile));
+    } catch (_) { /* 工程文件缺失时保留空摘要 */ }
+  }
+  const value = {
+    version: 2,
+    flavor: context.flavor || layout.flavor || '',
+    target: context.target || layout.defaultTarget || '',
+    nativeOn: !!context.nativeOn,
+    projectFile: projectFile ? canonicalPath(projectFile) : '',
+    projectDigest: projectDigest,
+    fileCount: Object.keys(files).length,
+    overflow: overflow,
+    files: files
+  };
+  value.digest = sha256(JSON.stringify({ flavor: value.flavor, target: value.target, nativeOn: value.nativeOn,
+    projectFile: value.projectFile, projectDigest: value.projectDigest, overflow: value.overflow, files: value.files }));
+  return value;
 }
 
 /** 比较两次输入快照，返回配置和文件变化原因。 */
@@ -502,6 +733,7 @@ function reuseBuildReason(action, args, pre, busy, removalScope) {
 
 module.exports = {
   statePath,
+  inputDigestCachePath,
   sha256,
   writeJsonAtomic,
   readBuildState,
