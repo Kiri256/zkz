@@ -2,7 +2,7 @@
   "name": "yt-gitmodules",
   "displayName": "yt Gitmodules",
   "description": "yt 子模块流程入口：维护组件分支、固定产品 Gitlink，并把同一依赖模型提供给代码、编译和编码工具。",
-  "version": "0.2.20",
+  "version": "0.2.23",
   "publisher": "yt",
   "engines": {
     "vscode": "^1.80.0"

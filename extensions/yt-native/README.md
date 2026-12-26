@@ -54,8 +54,7 @@
 | --- | --- |
 | `yt_native_status` | 返回过滤器、编码表、异常文件和编烧树状态 |
 | `yt_preflight` | 统一任务入口；`stage=before-edit/after-edit/pre-delivery/diagnose` 分别返回安全编辑与影响候选、刷新构建建议、交付一致性和错误归属证据；每条建议带工具、参数、证据和工作区修订 |
-| `yt_native_file_status` | 判断单个文件能否安全编辑和提交 |
-| `yt_native_check_files` | 模拟编码往返并报告会丢失的字符 |
+| `yt_native_check_files` | 传 `file` 判断单文件能否安全编辑和提交；传 `files` 批量模拟编码往返并报告会丢失的字符 |
 
 `native.enabled` 未开启时，上述 MCP 工具直接返回 `skipped=true`，不读取编码表或工作区快照。
 

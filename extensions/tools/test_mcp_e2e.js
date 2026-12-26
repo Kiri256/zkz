@@ -142,10 +142,12 @@ async function main() {
   results.push(await exercise('yt-native', 'yt_preflight', {},
     [{ name: 'yt_preflight', description: '统一预检', inputSchema: { type: 'object' } }],
     async () => JSON.stringify(await nativeExt.preflightTool())));
-  results.push(await exercise('yt-native', 'yt_native_file_status',
-    { file: 'core/core_common/yt_task.c' },
-    [{ name: 'yt_native_file_status', description: '文件安全状态', inputSchema: { type: 'object' } }],
-    async (name, args) => JSON.stringify(native.fileStatus(root, args.file))));
+  results.push(await exercise('yt-native', 'yt_native_check_files',
+    { file: 'core/core_common/yt_task.c', detail: 'summary' },
+    [{ name: 'yt_native_check_files', description: '文件编码安全检查', inputSchema: { type: 'object' } }],
+    async (name, args) => JSON.stringify(args.file
+      ? native.fileStatus(root, args.file)
+      : native.checkFiles(root, args.files, { detail: args.detail }))));
   results.push(await exercise('yt-native', 'yt_native_check_files',
     { files: ['core/core_common/yt_task.c'], detail: 'summary' },
     [{ name: 'yt_native_check_files', description: '批量编码模拟', inputSchema: { type: 'object' } }],

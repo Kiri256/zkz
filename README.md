@@ -23,6 +23,7 @@ python .\extensions\package_yt_gitmodules.py
 | PowerShell/Python 工具的用途和参数 | [`docs/cli.md`](docs/cli.md) |
 | F429 Boot、J-Link 和恢复顺序 | [`docs/f429-boot-jlink.md`](docs/f429-boot-jlink.md) |
 | RTOS Views 0.0.18 的本地补丁 | [`docs/rtos-views-patch.md`](docs/rtos-views-patch.md) |
+| 四个扩展的代码精简边界和实施顺序 | [`docs/extensions-simplification.md`](docs/extensions-simplification.md) |
 | 扩展打包和扩展间调用 | [`extensions/README.md`](extensions/README.md) |
 | 真源 UTF-8 过滤器、编烧树 | [`extensions/yt-native/README.md`](extensions/yt-native/README.md) |
 | 宏表、`#if` 折叠、clangd | [`extensions/yt-code/README.md`](extensions/yt-code/README.md) |

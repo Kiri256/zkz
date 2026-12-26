@@ -904,7 +904,8 @@ test('normal build action skips UV4 when verified input and artifacts are unchan
     const keilModule = require('../src/keil');
     const originalRun = keilModule.runKeilAction;
     let forcedCalls = 0;
-    keilModule.runKeilAction = async () => { forcedCalls += 1; return 0; };
+    let forcedOptions = null;
+    keilModule.runKeilAction = async (_action, options) => { forcedCalls += 1; forcedOptions = options; return 0; };
     try {
       const blocked = await extension.runAgentBuildResult('build', { force: true, forceReason: 'manual-check' });
       assert.strictEqual(blocked.status, 'reuse-available');
@@ -917,6 +918,8 @@ test('normal build action skips UV4 when verified input and artifacts are unchan
       });
       assert.strictEqual(confirmed.forceBypassedReuse, true);
       assert.strictEqual(forcedCalls, 1);
+      assert.ok(forcedOptions && forcedOptions.inputSnapshot);
+      assert.ok(Date.now() - forcedOptions.inputSnapshotAt <= 2000);
     } finally {
       keilModule.runKeilAction = originalRun;
     }
@@ -1407,6 +1410,8 @@ test('shared mcp metrics migrates records and aggregates tools across extensions
   }
 });
 
+test('shared bounded cache enforces LRU, byte limits and TTL', require('../../shared/test_bounded_cache'));
+
 test('keil sees the native sync command only when that extension registered it', () => {
   const { nativeSyncCommandReady } = require('../src/keil');
   return nativeSyncCommandReady().then((ready) => {
@@ -1448,7 +1453,7 @@ test('each extension registers its own mcp name', () => {
   assert.ok(keil.indexOf("name: 'yt_job_list'") < 0);
   assert.ok(keil.indexOf("background: { type: 'boolean'") >= 0);
   assert.ok(keil.indexOf("loadShared('agent_jobs')") >= 0);
-  assert.ok(native.indexOf("name: 'yt_native_file_status'") >= 0);
+  assert.ok(native.indexOf("name: 'yt_native_file_status'") < 0);
   assert.ok(native.indexOf("name: 'yt_native_check_files'") >= 0);
   assert.ok(native.indexOf("name: 'yt_change_plan'") < 0);
   assert.ok(native.indexOf("name: 'yt_diagnostics'") < 0);

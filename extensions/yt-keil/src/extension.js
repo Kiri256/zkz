@@ -12,7 +12,9 @@ const { DEBUG_TOOLS, createDebugController } = require('./debug_mcp');
 let debugController = null;
 const BACKGROUND_BUILD_THRESHOLD_MS = 10000;
 const STATUS_SNAPSHOT_TTL_MS = 5000;
-const statusSnapshots = new Map();
+const statusSnapshots = loadShared('bounded_cache').createBoundedCache({
+  maxEntries: 8, ttlMs: STATUS_SNAPSHOT_TTL_MS, sizeOf: () => 1
+});
 
 function setPaired() {
   let ok = false;
@@ -180,9 +182,9 @@ async function keilSnapshot(pair, layout, nativeOn) {
     fileIdentity(layout.projectFile), fileIdentity(path.join(root, '.yt', 'settings.jsonc')),
     fileIdentity(state.statePath(root)), nativeOn
   ]);
-  const now = Date.now();
   const cached = statusSnapshots.get(root.toLowerCase());
-  if (cached && cached.key === key && now - cached.at <= STATUS_SNAPSHOT_TTL_MS) {
+  const now = Date.now();
+  if (cached && cached.key === key) {
     return {
       value: cached.value, cached: true, generatedAt: cached.generatedAt,
       ageMs: now - cached.at, ttlMs: STATUS_SNAPSHOT_TTL_MS
@@ -196,7 +198,6 @@ async function keilSnapshot(pair, layout, nativeOn) {
   const generatedAt = new Date(now).toISOString();
   const value = { syncReady: syncReady, pre: pre, classified: classified };
   statusSnapshots.set(root.toLowerCase(), { key: key, at: now, generatedAt: generatedAt, value: value });
-  if (statusSnapshots.size > 8) statusSnapshots.delete(statusSnapshots.keys().next().value);
   return { value: value, cached: false, generatedAt: generatedAt, ageMs: 0, ttlMs: STATUS_SNAPSHOT_TTL_MS };
 }
 
@@ -335,6 +336,7 @@ async function runAgentBuildResult(action, args, onProgress, control) {
     ? await targetInputScope(initialLayout) : null;
   const checkedPre = removalScope
     ? initialState.buildPreflight(initialPair.root, initialLayout, initialNative) : pre;
+  const checkedInputAt = Date.now();
   const skipReason = checkedPre.currentInput.digest !== pre.currentInput.digest ? ''
     : initialState.reuseBuildReason(action, args, pre, busy, removalScope);
   const wouldReuseReason = checkedPre.currentInput.digest !== pre.currentInput.digest ? ''
@@ -398,7 +400,8 @@ async function runAgentBuildResult(action, args, onProgress, control) {
       },
       token: token,
       cancel() { }, progress: null,
-      timeoutMs: args && args.timeoutMs, force: !!(args && args.force)
+      timeoutMs: args && args.timeoutMs, force: !!(args && args.force),
+      inputSnapshot: checkedPre.currentInput, inputSnapshotAt: checkedInputAt
     });
   } catch (e) {
     failure = e;

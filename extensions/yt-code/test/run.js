@@ -120,6 +120,41 @@ test('loadMacroTable reuses disk cache until mtime changes', () => {
   }
 });
 
+test('yt_version.h is discovered dynamically when its directory moves', () => {
+  const os = require('os');
+  const path = require('path');
+  const fs = require('fs');
+  const { findYtVersion, isYtVersionPath, invalidateMacroTable, loadMacroTable } = require('../src/macros');
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'yt-version-move-'));
+  const first = path.join(root, 'product_config', 'include', 'yt_version.h');
+  const ignored = path.join(root, '.yt', 'keil-native', 'yt_version.h');
+  const moved = path.join(root, 'firmware', 'common', 'yt_version.h');
+  try {
+    fs.mkdirSync(path.dirname(first), { recursive: true });
+    fs.mkdirSync(path.dirname(ignored), { recursive: true });
+    fs.writeFileSync(first, '#define MACHINE_VALUE 11\n', 'utf8');
+    fs.writeFileSync(ignored, '#define MACHINE_VALUE 99\n', 'utf8');
+    invalidateMacroTable();
+    assert.strictEqual(findYtVersion(root), first);
+    const initial = loadMacroTable({ workspaceRoot: root });
+    assert.strictEqual(initial.filePath, first);
+    assert.strictEqual(initial.macros.MACHINE_VALUE, '11');
+    assert.strictEqual(isYtVersionPath(root, first), true);
+    fs.mkdirSync(path.dirname(moved), { recursive: true });
+    fs.renameSync(first, moved);
+    fs.writeFileSync(moved, '#define MACHINE_VALUE 22\n', 'utf8');
+    assert.strictEqual(findYtVersion(root), moved);
+    const next = loadMacroTable({ workspaceRoot: root });
+    assert.strictEqual(next.filePath, moved);
+    assert.strictEqual(next.macros.MACHINE_VALUE, '22');
+    assert.strictEqual(isYtVersionPath(root, moved), true);
+    assert.strictEqual(isYtVersionPath(root, path.join(os.tmpdir(), 'outside', 'yt_version.h')), false);
+  } finally {
+    invalidateMacroTable();
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test('uvproj target becomes compile_commands', () => {
   const path = require('path');
   const { buildCompileCommands } = require('../src/compile_commands');
@@ -1195,6 +1230,22 @@ test('agent store persists maps atomically and agent jobs expose progress and re
     const keilSummary = keilTools.jobAction({ action: 'status', jobId: keilResultJob.jobId }, root, { extension: 'yt-keil', toolName: 'yt_keil_job' });
     assert.strictEqual(keilSummary.resultOmitted, true);
     assert.strictEqual(keilSummary.next.tool, 'yt_keil_job');
+    const limitedJob = jobs.startJob('keil-limited', async () => ({
+      success: false, status: 'failed',
+      diagnostics: [{ code: 'E1' }, { code: 'E2' }, { code: 'E3' }],
+      logTail: ['line-1', 'line-2', 'line-3']
+    }), { root: root, extension: 'yt-keil' });
+    await new Promise((resolve) => setImmediate(resolve));
+    await new Promise((resolve) => setImmediate(resolve));
+    const limited = keilTools.jobAction({
+      action: 'status', jobId: limitedJob.jobId, detail: 'full', maxDiagnostics: 1, logLines: 1
+    }, root, { extension: 'yt-keil', toolName: 'yt_keil_job' });
+    assert.strictEqual(limited.detailLimited, true);
+    assert.strictEqual(limited.result.diagnostics.length, 1);
+    assert.strictEqual(limited.result.diagnosticsTotal, 3);
+    assert.strictEqual(limited.result.diagnosticsTruncated, true);
+    assert.deepStrictEqual(limited.result.logTail, ['line-3']);
+    assert.strictEqual(limited.result.logTailTruncated, true);
     assert.strictEqual(jobs.jobStatus('missing'), null);
     const waiting = jobs.startJob('cancel-test', (progress, control) => {
       progress({ phase: 'waiting' });

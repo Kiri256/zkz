@@ -4,7 +4,7 @@
 const path = require('path');
 const { buildStatus } = require('./status');
 const { prepareDevelopment, startDevelopment, resumeDevelopment, pinVersion } = require('./actions');
-const { checkEnvironment } = require('./environment');
+const { checkFromStatus } = require('./reports');
 const { formatStatus, formatEnvironment } = require('./format');
 const { configReport } = require('./config');
 const { deliveryCheck, formatDelivery } = require('./delivery');
@@ -75,7 +75,7 @@ async function main(argv) {
     return 0;
   }
   if (command === 'check') {
-    const report = await checkEnvironment(repoRoot, null, { mode: flags.mode ? String(flags.mode) : 'delivery' });
+    const report = await checkFromStatus(repoRoot, null, { mode: flags.mode ? String(flags.mode) : 'delivery' });
     emit(report, !!flags.json, formatEnvironment);
     return report.counts.error ? 1 : 0;
   }

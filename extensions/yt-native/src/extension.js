@@ -230,28 +230,18 @@ function activate(context) {
         annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true }
       },
       {
-        name: 'yt_native_file_status',
-        description: '只读判断一个文件能否安全编辑和正常提交。默认返回关键结论和问题；detail=full 返回编码模拟与内容明细。',
-        inputSchema: {
-          type: 'object',
-          properties: {
-            file: { type: 'string', description: '仓库内绝对路径或相对路径' },
-            detail: { type: 'string', enum: ['summary', 'full'], description: '默认 summary' }
-          },
-          required: ['file']
-        }
-      },
-      {
         name: 'yt_native_check_files',
-        description: '只读模拟一组文件的 clean/smudge 往返。默认 summary 最多展开 20 个需关注文件和 40 条告警，并返回完整计数与截断标记；detail=full 返回全部文件、告警和完整模拟数据。不暂存。',
+        description: '只读检查文件的编码安全。传 file 时返回原单文件状态和提交判断；传 files 时模拟一组文件的 clean/smudge 往返并返回批量汇总。默认 summary 最多展开 20 个需关注文件和 40 条告警，detail=full 返回完整模拟数据。不暂存。',
         inputSchema: {
           type: 'object',
           properties: {
+            file: { type: 'string', description: '单文件绝对路径或仓库内相对路径；与 files 二选一' },
             files: { type: 'array', minItems: 1, items: { type: 'string' } },
             detail: { type: 'string', enum: ['summary', 'full'], description: '默认 summary' }
           },
-          required: ['files']
-        }
+          anyOf: [{ required: ['file'] }, { required: ['files'] }]
+        },
+        annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true }
       },
     ],
     invoke: invokeAgentTool
@@ -427,8 +417,15 @@ async function invokeAgentTool(name, args) {
     return JSON.stringify(value);
   }
   if (name === 'yt_preflight') return JSON.stringify(await preflightTool(args));
-  if (name === 'yt_native_file_status') return JSON.stringify(fileStatusView(audit.fileStatus(repo, args && args.file), args));
-  if (name === 'yt_native_check_files') return JSON.stringify(audit.checkFiles(repo, args && args.files, { detail: args && args.detail || 'summary' }));
+  if (name === 'yt_native_check_files') {
+    const hasFile = !!(args && args.file != null);
+    const hasFiles = !!(args && args.files != null);
+    if (hasFile && hasFiles) throw new Error('file 和 files 只能提供一种');
+    if (hasFile) return JSON.stringify(fileStatusView(audit.fileStatus(repo, args.file), args));
+    if (!hasFiles) throw new Error('yt_native_check_files 需要 file 或 files');
+    if (!Array.isArray(args.files)) throw new Error('files 必须是字符串数组');
+    return JSON.stringify(audit.checkFiles(repo, args.files, { detail: args.detail || 'summary' }));
+  }
   throw new Error('未知工具 ' + name);
 }
 

@@ -496,9 +496,17 @@ async function runBuild(pair, mode, token, emit, cancel, options) {
   const previous = buildState.readBuildState(pair.root);
   const baseline = previous && previous.status === 'running'
     ? (previous.baselineDiagnostics || []) : (previous && previous.result && previous.result.diagnostics || []);
-  const before = buildState.inputSnapshot(pair.root, {
+  const supplied = options && options.inputSnapshot;
+  const suppliedAt = options && Number(options.inputSnapshotAt) || 0;
+  const suppliedProject = supplied ? String(supplied.projectFile || '').toLowerCase() : '';
+  const currentProject = path.resolve(initialLayout.projectFile).toLowerCase();
+  const reuseSupplied = !!supplied && suppliedAt > 0 && Date.now() - suppliedAt <= 2000
+    && supplied.flavor === initialLayout.flavor && supplied.target === initialLayout.defaultTarget
+    && !!supplied.nativeOn === !!nativeOn && suppliedProject === currentProject;
+  const before = reuseSupplied ? supplied : buildState.inputSnapshot(pair.root, {
     layout: initialLayout, flavor: initialLayout.flavor, target: initialLayout.defaultTarget, nativeOn: nativeOn
   });
+  timings.snapshotReused = reuseSupplied;
   timings.beforeSnapshotMs = elapsedMs(mark);
   mark = startTimer();
   const sincePrevious = previous && previous.input

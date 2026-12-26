@@ -2,7 +2,7 @@
   "name": "yt-native",
   "displayName": "yt Native",
   "description": "让真源工作区保持 UTF-8，仓库对象保留原编码，并管理本地配置与 Keil 编烧树。",
-  "version": "0.2.30",
+  "version": "0.2.34",
   "publisher": "yt",
   "engines": {
     "vscode": "^1.80.0"

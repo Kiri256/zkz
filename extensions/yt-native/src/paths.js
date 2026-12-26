@@ -121,6 +121,33 @@ function isReparse(p) {
   }
 }
 
+/** 读取目录项并按名称排序，返回稳定列表；读取失败返回空数组。扩展宿主和过滤进程调用。 */
+function directoryEntries(dir) {
+  try {
+    return fs.readdirSync(dir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name));
+  } catch (_) { return []; }
+}
+
+/** 递归收集普通文件，返回相对于 base 的正斜杠路径；过滤函数决定是否进入目录和收录文件。扩展宿主调用。 */
+function walkFiles(startDir, options) {
+  const opts = options || {};
+  const base = path.resolve(opts.base || startDir);
+  const out = [];
+  const walk = (dir) => {
+    for (const entry of directoryEntries(dir)) {
+      const abs = path.join(dir, entry.name);
+      const rel = slashRel(path.relative(base, abs));
+      if (entry.isDirectory()) {
+        if (!opts.includeDir || opts.includeDir(abs, rel, entry.name)) walk(abs);
+      } else if (entry.isFile() && (!opts.includeFile || opts.includeFile(abs, rel, entry.name))) {
+        out.push(rel);
+      }
+    }
+  };
+  walk(startDir);
+  return out;
+}
+
 function listJunctionTops(repoRoot) {
   const out = [];
   let ents = [];
@@ -357,6 +384,8 @@ module.exports = {
   libTopNames,
   DEFAULT_SKIP_DIR,
   isReparse,
+  directoryEntries,
+  walkFiles,
   listJunctionTops,
   libTops,
   isLibRel,

@@ -3,6 +3,7 @@
 const fs = require('fs');
 const path = require('path');
 const loadShared = require('./load_shared');
+const { createBoundedCache } = loadShared('bounded_cache');
 
 const DEFAULT_REGISTERS = ['pc', 'sp', 'lr', 'xpsr', 'r0', 'r1', 'r2', 'r3', 'r4', 'r5', 'r6', 'r7', 'r8', 'r9', 'r10', 'r11', 'r12'];
 
@@ -163,8 +164,8 @@ function createDebugController(host, injected) {
   let activeLease = null;
   let activeLeaseRoot = '';
   let disposables = [];
-  const readinessCache = new Map();
   const READINESS_CACHE_TTL_MS = 5000;
+  const readinessCache = createBoundedCache({ maxEntries: 8, ttlMs: READINESS_CACHE_TTL_MS, sizeOf: () => 1 });
 
   const defaultArtifactReadiness = async (root) => {
     const layout = require('./keil_layout').resolveKeilLayout(root);
@@ -210,9 +211,9 @@ function createDebugController(host, injected) {
   async function readinessResult(root, force) {
     const keyRoot = path.resolve(root).toLowerCase();
     const key = readinessKey(root);
-    const now = Date.now();
     const cached = readinessCache.get(keyRoot);
-    if (!force && cached && cached.key === key && now - cached.at <= READINESS_CACHE_TTL_MS) {
+    const now = Date.now();
+    if (!force && cached && cached.key === key) {
       return {
         value: cached.value, cached: true, generatedAt: cached.generatedAt,
         ageMs: now - cached.at, ttlMs: READINESS_CACHE_TTL_MS

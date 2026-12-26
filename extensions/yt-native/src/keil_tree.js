@@ -7,7 +7,8 @@ const { clean } = require('./filter_core');
 const { loadTable, setNoteDefer, flushDeferredNotes } = require('./enc_table');
 const {
   slashRel, keilNativeRoot, keilStampPath, isSourceExt,
-  DEFAULT_SKIP_DIR, libTops, libTopNames, createLibMatcher, isReparse, atomicWriteJson
+  DEFAULT_SKIP_DIR, libTops, libTopNames, createLibMatcher, isReparse, atomicWriteJson,
+  directoryEntries, walkFiles
 } = require('./paths');
 const { currentHead, currentBranch, gitText, git, indexBlobOid, indexBlobFingerprint, indexIdentity } = require('./git_exec');
 const { acquireLock, releaseLock } = require('./lock');
@@ -60,8 +61,7 @@ function keepProjectFile(name) {
 }
 
 function listTopDirs(repoRoot, libraryTops) {
-  let ents = [];
-  try { ents = fs.readdirSync(repoRoot, { withFileTypes: true }); } catch (_) { return []; }
+  const ents = directoryEntries(repoRoot);
   const libs = new Set(libraryTops.map((s) => s.toLowerCase()));
   const out = [];
   for (const ent of ents) {
@@ -97,13 +97,11 @@ function walkProjectFiles(srcRoot, relDir, acc) {
 
 function walkKeepUnder(srcRoot, relDir, acc) {
   const abs = path.join(srcRoot, relDir);
-  let ents = [];
-  try { ents = fs.readdirSync(abs, { withFileTypes: true }); } catch (_) { return; }
-  for (const ent of ents) {
-    const childRel = relDir + '/' + ent.name;
-    if (ent.isDirectory()) walkKeepUnder(srcRoot, childRel, acc);
-    else if (ent.isFile() && keepProjectFile(ent.name)) acc.push(slashRel(childRel));
-  }
+  const files = walkFiles(abs, {
+    base: srcRoot,
+    includeFile: (_file, _rel, name) => keepProjectFile(name)
+  });
+  for (const file of files) acc.push(slashRel(file));
 }
 
 function ensureJunction(link, target) {

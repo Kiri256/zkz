@@ -7,7 +7,7 @@ const { findGitRoot } = require('./git');
 const { CONFIG_FILE, GITMODULES_FILE, matchesBranch, looksLikeToolboxRoot } = require('./config');
 const { buildStatus } = require('./status');
 const { prepareDevelopment, startDevelopment, resumeDevelopment, preparePin, pinVersion } = require('./actions');
-const { checkEnvironment } = require('./environment');
+const { checkFromStatus } = require('./reports');
 const { formatEnvironment } = require('./format');
 const { StatusTreeProvider } = require('./view');
 const loadShared = require('./load_shared');
@@ -90,7 +90,7 @@ async function refreshStatus(provider, interactive, checkModeName) {
     const repoRoot = await resolveProductRoot(!!interactive);
     if (!repoRoot) return null;
     const status = await buildStatus(repoRoot);
-    const report = await checkEnvironment(repoRoot, status, { mode: checkModeName || 'delivery' });
+    const report = await checkFromStatus(repoRoot, status, { mode: checkModeName || 'delivery' });
     provider.setSnapshot(status, report, '');
     return { status, report };
   } catch (error) {

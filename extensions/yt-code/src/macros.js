@@ -38,30 +38,93 @@ const YT_VERSION_RELS = [
   path.join('core', 'yt_version.h')
 ];
 
+const YT_VERSION_SEARCH_SKIP = new Set([
+  '.git', '.yt', '.cache', '.vscode', '.cursor', '.codex', 'node_modules',
+  'Libraries', 'RL-ARM', 'emWin', 'FreeRTOS', 'Modbus_zlg', 'FPU_DSP',
+  'Flash', 'Obj', 'Listings', 'DebugConfig', 'Debug', 'Release'
+].map((name) => name.toLowerCase()));
+const YT_VERSION_SEARCH_DEPTH = 16;
+const YT_VERSION_SEARCH_DIR_LIMIT = 5000;
+const gYtVersionPathCache = new Map();
+
+/** 递归搜索当前工程中的 yt_version.h，返回按路径深度和名称排序的候选文件。动态发现调用。 */
+function searchYtVersionFiles(root) {
+  if (!root) return [];
+  const base = path.resolve(root);
+  const found = [];
+  const visited = new Set();
+  let directoryCount = 0;
+  const walk = (dir, depth, knownReal) => {
+    if (depth > YT_VERSION_SEARCH_DEPTH || directoryCount >= YT_VERSION_SEARCH_DIR_LIMIT) return;
+    let real = knownReal;
+    if (!real) {
+      try { real = fs.realpathSync(dir); } catch (_) { return; }
+    }
+    real = process.platform === 'win32' ? real.toLowerCase() : real;
+    if (visited.has(real)) return;
+    visited.add(real);
+    directoryCount += 1;
+    let entries = [];
+    try { entries = fs.readdirSync(dir, { withFileTypes: true }); } catch (_) { return; }
+    entries.sort((a, b) => a.name.localeCompare(b.name));
+    for (const entry of entries) {
+      const abs = path.join(dir, entry.name);
+      let isDir = entry.isDirectory();
+      if (entry.isSymbolicLink()) {
+        try {
+          const stat = fs.statSync(abs);
+          isDir = stat.isDirectory();
+          if (!isDir && stat.isFile() && entry.name.toLowerCase() === 'yt_version.h') found.push(abs);
+        } catch (_) { continue; }
+      } else if (entry.isFile() && entry.name.toLowerCase() === 'yt_version.h') {
+        found.push(abs);
+        continue;
+      }
+      if (!isDir || YT_VERSION_SEARCH_SKIP.has(entry.name.toLowerCase())) continue;
+      walk(abs, depth + 1, '');
+    }
+  };
+  walk(base, 0, '');
+  return Array.from(new Set(found)).sort((left, right) => {
+    const a = path.relative(base, left);
+    const b = path.relative(base, right);
+    const depthDiff = a.split(path.sep).length - b.split(path.sep).length;
+    return depthDiff || a.localeCompare(b);
+  });
+}
+
 function ytVersionCandidates(root) {
   if (!root) return [];
+  const key = path.resolve(root);
+  const cached = gYtVersionPathCache.get(key);
+  if (cached && fs.existsSync(cached)) return [cached];
   const out = [];
   for (let i = 0; i < YT_VERSION_RELS.length; i++) {
     const p = path.join(root, YT_VERSION_RELS[i]);
     if (fs.existsSync(p)) out.push(p);
   }
-  return out;
+  return out.length ? out : searchYtVersionFiles(root);
 }
 
 function findYtVersion(root) {
   const all = ytVersionCandidates(root);
-  return all.length ? all[0] : null;
+  if (all.length) {
+    gYtVersionPathCache.set(path.resolve(root), all[0]);
+    if (gYtVersionPathCache.size > 16) gYtVersionPathCache.delete(gYtVersionPathCache.keys().next().value);
+    return all[0];
+  }
+  const key = path.resolve(root);
+  const cached = gYtVersionPathCache.get(key);
+  if (cached && fs.existsSync(cached)) return cached;
+  gYtVersionPathCache.delete(key);
+  return null;
 }
 
 function isYtVersionPath(root, fsPath) {
   if (!root || !fsPath) return false;
   const rel = path.relative(root, fsPath);
   if (!rel || rel.startsWith('..')) return false;
-  const norm = path.normalize(rel).toLowerCase();
-  for (let i = 0; i < YT_VERSION_RELS.length; i++) {
-    if (path.normalize(YT_VERSION_RELS[i]).toLowerCase() === norm) return true;
-  }
-  return false;
+  return path.basename(rel).toLowerCase() === 'yt_version.h';
 }
 
 function findClangdConfig(root) {
@@ -407,6 +470,7 @@ let gTableCache = emptyMacroTable();
 function invalidateMacroTable() {
   gTableCache = emptyMacroTable();
   gClangdCache = { key: '', macros: {} };
+  gYtVersionPathCache.clear();
 }
 
 /**

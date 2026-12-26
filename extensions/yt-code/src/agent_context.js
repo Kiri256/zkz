@@ -1,5 +1,8 @@
 'use strict';
 
+const loadShared = require('./load_shared');
+const { createBoundedCache } = loadShared('bounded_cache');
+
 /** 校验 detail 参数，返回 summary 或 full；省略时使用给定默认值。扩展宿主和测试线程调用。 */
 function detailArg(args, fallback) {
   const value = args && args.detail != null ? String(args.detail).trim().toLowerCase() : '';
@@ -116,7 +119,12 @@ const FILE_CONTEXT_MAX_ALLOWED_BYTES = 65536;
 const FILE_CONTEXT_PAGE_CACHE_LIMIT = 16;
 const FILE_CONTEXT_PAGE_CACHE_TTL_MS = 60000;
 const FILE_CONTEXT_PAGE_CACHE_MAX_BYTES = 4 * 1024 * 1024;
-const fileContextPageCache = new Map();
+const fileContextPageCache = createBoundedCache({
+  maxEntries: FILE_CONTEXT_PAGE_CACHE_LIMIT,
+  maxBytes: FILE_CONTEXT_PAGE_CACHE_MAX_BYTES,
+  ttlMs: FILE_CONTEXT_PAGE_CACHE_TTL_MS,
+  sizeOf: (item) => item.bytes
+});
 const FILE_CONTEXT_SECTIONS = [
   'schema', 'readOnly', 'revision', 'file', 'configuration', 'compileCommand',
   'targetFlags', 'fileFlags', 'macroSources', 'macroConflicts', 'effectiveMacros',
@@ -335,27 +343,14 @@ function fileContextPageFromEntry(entry, start, cursor, cacheKind) {
 }
 
 /** 保存有界文件上下文分段计划，返回是否纳入缓存。分页缓存调用。 */
-function rememberFileContextPage(entry, key, now) {
-  fileContextPageCache.delete(key);
+function rememberFileContextPage(entry, key) {
   const bytes = Buffer.byteLength(JSON.stringify(entry.segments), 'utf8');
-  if (bytes > FILE_CONTEXT_PAGE_CACHE_MAX_BYTES) return false;
-  fileContextPageCache.set(key, { entry: entry, expiresAt: now + FILE_CONTEXT_PAGE_CACHE_TTL_MS, bytes: bytes });
-  const totalBytes = () => {
-    let value = 0;
-    for (const item of fileContextPageCache.values()) value += item.bytes;
-    return value;
-  };
-  while (fileContextPageCache.size > FILE_CONTEXT_PAGE_CACHE_LIMIT || totalBytes() > FILE_CONTEXT_PAGE_CACHE_MAX_BYTES) {
-    fileContextPageCache.delete(fileContextPageCache.keys().next().value);
-  }
-  return true;
+  return fileContextPageCache.set(key, { entry: entry, bytes: bytes }, { bytes: bytes });
 }
 
 /** 返回分页缓存当前条目、字节计数和上限，供诊断和测试使用。分页缓存调用。 */
 function fileContextPageCacheStatus() {
-  let bytes = 0;
-  for (const item of fileContextPageCache.values()) bytes += item.bytes;
-  return { entries: fileContextPageCache.size, bytes: bytes, maxBytes: FILE_CONTEXT_PAGE_CACHE_MAX_BYTES };
+  return fileContextPageCache.status();
 }
 
 /** 按游标读取已缓存页，缓存未命中、revision 或请求参数不匹配返回 null；文件上下文工具调用。 */
@@ -380,13 +375,7 @@ function cachedFileContextPage(cursor, expectedFile, expectedRevision, args) {
     || JSON.stringify(value.a) !== JSON.stringify(request)) return null;
   const key = fileContextPageCacheKey(value.f, value.r, value.s, value.m, value.n, value.a);
   const hit = fileContextPageCache.get(key);
-  const now = Date.now();
-  if (!hit || hit.expiresAt <= now) {
-    if (hit) fileContextPageCache.delete(key);
-    return null;
-  }
-  fileContextPageCache.delete(key);
-  fileContextPageCache.set(key, hit);
+  if (!hit) return null;
   return fileContextPageFromEntry(hit.entry, value.o, cursor, 'pagination-hit');
 }
 
@@ -411,7 +400,7 @@ function paginateFileContext(context, args) {
     totalBytes: totalBytes, segments: segments
   };
   const key = fileContextPageCacheKey(entry.file, entry.revision, sections, maxBytes, names, request);
-  const remembered = rememberFileContextPage(entry, key, Date.now());
+  const remembered = rememberFileContextPage(entry, key);
   const cacheKind = args && args.cursor
     ? (remembered ? 'pagination-regenerated' : 'pagination-uncached')
     : (remembered ? 'pagination-seeded' : 'pagination-uncached');

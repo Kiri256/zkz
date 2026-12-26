@@ -81,6 +81,7 @@ node .\extensions\tools\benchmark_snapshot.js --workspace E:\work\b_01_4 --basel
 - F429、H750 和不同 Target 均能生成正确的 `compile_commands.json`。
 - 缓存命中、缓存失效、重新生成和并发刷新后，数据库与当前配置一致。
 - `yt_version.h` 与 `.clangd` 修改后，宏、状态栏和条件编译折叠更新。
+- `yt_version.h` 移到工程内任意普通目录后仍可动态发现；缓存、库和构建输出中的副本不会覆盖当前有效版本。
 - clangd 检查只在收到当前文本版本诊断时返回 `verified=true`。
 - ARMCC 校验使用真实编译器，不修改版本头、设置、编译数据库或固件产物。
 - `yt_config_analysis` 的宏影响、分支矩阵、功能地图、配置沙盘和 RTOS 状态动作能返回预期差异与风险候选。
@@ -88,6 +89,7 @@ node .\extensions\tools\benchmark_snapshot.js --workspace E:\work\b_01_4 --basel
 - `yt_file_context detail=full` 大结果按段分页，旧版本 cursor 被拒绝；`yt_check_cpp files` 共享总超时预算，截断或超时批次不会报告完整验证。
 - 文件上下文按对象键或数组项批量打包；批量检查默认两个隔离 clangd 会话并发，单个 lane 内仍保持串行。
 - 文件上下文后续分页优先复用内存中的分段计划；缓存同时受 16 条和 4MB 限制，超限项不缓存，淘汰后可按原 cursor 重新生成，配置版本变化时 cursor 仍会失效。
+- 共享 `bounded_cache` 统一执行条目数、总字节和 TTL 限制；状态快照、调试 readiness 与文件分页不再维护各自的淘汰循环。
 
 ## yt Keil
 
@@ -98,6 +100,7 @@ node .\extensions\tools\benchmark_snapshot.js --workspace E:\work\b_01_4 --basel
 - 输入摘要缓存跨扩展进程复用；扩展重载后未变文件不再重新读取，内容变化的文件会重新计算摘要。
 - 异步构建预检使用 `fs.promises`、目录批次和 16 个文件 worker，生成与同步扫描一致的摘要；后台 worker 不阻塞 MCP 任务号返回。
 - 可复用结果遇到未确认的 `force=true` 时返回 `reuse-available`，不会启动 UV4。
+- 实际构建复用 2 秒内的预检输入快照；后台任务 `detail=full` 可通过 `maxDiagnostics` 和 `logLines` 限制返回体积。
 - MCP 指标区分业务成功、业务失败、跳过、后台调用、分页调用和缓存类型。
 - `cacheHits` 只统计完整命中，旧部分复用信号进入 `legacyCacheHits`；取消的后台任务同样带业务 `outcome`。
 - 构建失败、超时、产物变化或源码变化时不会报告为可烧录产物。

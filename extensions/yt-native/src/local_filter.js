@@ -6,7 +6,7 @@
 
 const fs = require('fs');
 const path = require('path');
-const { slashRel, localKeepRoot, runDir, atomicWriteFile } = require('./paths');
+const { slashRel, localKeepRoot, runDir, atomicWriteFile, walkFiles } = require('./paths');
 const { git, gitConfigGet, indexOidMap } = require('./git_exec');
 
 const loadShared = require('./load_shared');
@@ -703,19 +703,7 @@ function stopLocalWatch(repoRoot) {
 /** 列出本地配置临时副本目录中的普通文件。 */
 function listLocalKeepFiles(repoRoot) {
   const root = path.resolve(localKeepRoot(repoRoot));
-  const out = [];
-  const walk = (dir) => {
-    let entries = [];
-    try { entries = fs.readdirSync(dir, { withFileTypes: true }); } catch (_) { return; }
-    for (const ent of entries) {
-      const abs = path.join(dir, ent.name);
-      if (ent.isDirectory()) walk(abs);
-      else if (ent.isFile()) out.push(slashRel(path.relative(root, abs)));
-    }
-  };
-  walk(root);
-  out.sort();
-  return out;
+  return walkFiles(root).sort();
 }
 
 /** 返回尚未恢复的本地配置快照和副本，不修改任何文件。 */

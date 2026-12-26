@@ -71,7 +71,7 @@
 | `yt_flash` | 校验后烧录 |
 | `yt_keil_job` | 查询、取消或列出 `yt-keil` 自己的后台任务 |
 
-`yt_build` 可传 `force=true` 和 `forceReason` 强制执行 UV4，或用 `file`、`files`、`overrides` 执行不生成固件的 ARMCC 校验。预计较慢或强制构建优先传 `background=true`；后台 worker 延迟到 MCP 响应发出后的下一轮事件循环启动，后台任务通过本服务的 `yt_keil_job` 查询或取消，完成和取消状态都带有业务 `outcome`。MCP 指标中的 `cacheHits` 只统计完整结果命中，旧的部分复用信号单列为 `legacyCacheHits`。`yt-keil` 不依赖 `yt-code` 查询任务。
+`yt_build` 可传 `force=true` 和 `forceReason` 强制执行 UV4，或用 `file`、`files`、`overrides` 执行不生成固件的 ARMCC 校验。预计较慢或强制构建优先传 `background=true`；后台 worker 延迟到 MCP 响应发出后的下一轮事件循环启动，后台任务通过本服务的 `yt_keil_job` 查询或取消，完成和取消状态都带有业务 `outcome`。`detail=full` 查询可用 `maxDiagnostics` 和 `logLines` 限制诊断及日志行数。2 秒内取得的预检输入快照会直接复用给实际构建，避免重复扫描。MCP 指标中的 `cacheHits` 只统计完整结果命中，旧的部分复用信号单列为 `legacyCacheHits`。`yt-keil` 不依赖 `yt-code` 查询任务。
 
 MCP 状态默认返回摘要，`detail=full` 才返回完整变化文件、诊断和依赖列表。`yt_keil_status` 与 `yt_debug_status` 的源码和产物时效快照最多复用 5 秒，工程锁、操作状态和调试会话始终实时读取；返回中的 `cache` 或 `artifactCache` 给出缓存年龄和有效时间。输入文件的 SHA-256 摘要还会写入 `.yt/run/keil-input-digest-cache.json`，扩展重载后只重新读取大小、时间戳或 inode 变化的文件；异步扫描使用目录批次和 16 个文件 worker，避免为大工程一次创建数万个并行任务。构建工具默认省略 `logTail`，传 `includeLog=true` 才附带。
 
