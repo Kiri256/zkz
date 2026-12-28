@@ -186,7 +186,7 @@ async function prepareBuildTree(pair, emit, operationToken) {
   emit('yt-native: sync keil-native from worktree');
   emit('yt-native.syncKeilTree');
   await vscode.commands.executeCommand('yt-native.syncKeilTree', { operationToken: operationToken });
-  return { native: true };
+  return { native: true, nativeRoot: path.join(pair.root, '.yt', 'keil-native') };
 }
 
 function resolveBuildLayout(root, native) {
@@ -864,5 +864,5 @@ function activate(context) {
 
 module.exports = {
   activate, runKeilAction, summarizeBuild, parseBuildDiagnostics, flashPreflight,
-  normalizeEmitText, takeCompleteGbk, buildPhaseTitles, nativeSyncCommandReady
+  normalizeEmitText, takeCompleteGbk, buildPhaseTitles, nativeSyncCommandReady, prepareBuildTree
 };

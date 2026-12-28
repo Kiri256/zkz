@@ -9,7 +9,7 @@
 | F429 | `Project/MDK-ARM(uV4)` | 只写应用区，不修改 Boot |
 | H750 | `H750/Projects/MDK-ARM/H750_N.uvprojx` | 外部 QSPI，使用 J-Link 和 W25Q32 FLM |
 
-启用 `yt-native` 时，编译前先同步 `.yt/keil-native/`，编译后把 HEX/AXF 复制回真源。未启用时直接编译真源。
+启用 `yt-native` 时，编译前先同步 `.yt/keil-native/`，编译后把 HEX/AXF 复制回真源。未启用时直接编译真源。ARMCC 单文件和子集校验也遵循同一规则：通过 `yt-native.syncKeilTree` 同步后，源码、`-I`/`-J` 头文件目录、preinclude 和版本头覆盖都使用编烧树中的原编码文件，诊断路径再还原到工作区真源；无法同步或编烧树缺少对应路径时拒绝校验，不对 UTF-8 工作区直接调用 ARMCC。
 
 输入快照和产物摘要没有变化时，增量构建直接复用上次成功结果，不启动 UV4。输入快照由工程文件、配置和目标源码的 SHA-256 内容摘要组成，不读取 Git 状态。活动调试会话期间仍可编译或重建；调试使用 `.yt/output.axf` 快照，新构建不会替换当前调试映像。烧录前会检查构建产物是否属于当前源码和配置；旧产物默认拒绝，调试会话存在时会先确认是否断开。
 
@@ -71,7 +71,7 @@
 | `yt_flash` | 校验后烧录 |
 | `yt_keil_job` | 查询、取消或列出 `yt-keil` 自己的后台任务 |
 
-`yt_build` 可传 `force=true` 和 `forceReason` 强制执行 UV4，或用 `file`、`files`、`overrides` 执行不生成固件的 ARMCC 校验。预计较慢或强制构建优先传 `background=true`；后台 worker 延迟到 MCP 响应发出后的下一轮事件循环启动，后台任务通过本服务的 `yt_keil_job` 查询或取消，完成和取消状态都带有业务 `outcome`。`detail=full` 查询可用 `maxDiagnostics` 和 `logLines` 限制诊断及日志行数。2 秒内取得的预检输入快照会直接复用给实际构建，避免重复扫描。MCP 指标中的 `cacheHits` 只统计完整结果命中，旧的部分复用信号单列为 `legacyCacheHits`。`yt-keil` 不依赖 `yt-code` 查询任务。
+`yt_build` 可传 `force=true` 和 `forceReason` 强制执行 UV4，或用 `file`、`files`、`overrides` 执行不生成固件的 ARMCC 校验。ARMCC 校验结果中的 `fidelity.sourceTree` 标明输入来自 `keil-native` 还是 `workspace`；启用文本过滤但同步命令不可用时返回 `native-sync-unavailable`，编烧树缺路径时返回 `native-tree-incomplete`，两种情况都不会生成源码编码诊断。预计较慢或强制构建优先传 `background=true`；后台 worker 延迟到 MCP 响应发出后的下一轮事件循环启动，后台任务通过本服务的 `yt_keil_job` 查询或取消，完成和取消状态都带有业务 `outcome`。`detail=full` 查询可用 `maxDiagnostics` 和 `logLines` 限制诊断及日志行数。2 秒内取得的预检输入快照会直接复用给实际构建，避免重复扫描。MCP 指标中的 `cacheHits` 只统计完整结果命中，旧的部分复用信号单列为 `legacyCacheHits`。`yt-keil` 不依赖 `yt-code` 查询任务。
 
 MCP 状态默认返回摘要，`detail=full` 才返回完整变化文件、诊断和依赖列表。`yt_keil_status` 与 `yt_debug_status` 的源码和产物时效快照最多复用 5 秒，工程锁、操作状态和调试会话始终实时读取；返回中的 `cache` 或 `artifactCache` 给出缓存年龄和有效时间。输入文件的 SHA-256 摘要还会写入 `.yt/run/keil-input-digest-cache.json`，扩展重载后只重新读取大小、时间戳或 inode 变化的文件；异步扫描使用目录批次和 16 个文件 worker，避免为大工程一次创建数万个并行任务。构建工具默认省略 `logTail`，传 `includeLog=true` 才附带。
 

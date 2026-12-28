@@ -43,7 +43,7 @@
 | `yt_job` / `yt_report_get` | 查询 `yt-code` 后台任务和完整分析报告 |
 | `yt_context_brief` | 生成会话交接摘要，可带调用方提供的改动集 |
 
-`yt_check_cpp` 默认用 clangd 检查，也可传 `files` 一次检查最多 50 个文件并返回逐文件结果与汇总。批量模式默认 `concurrency=2`，最多使用两个隔离的持久 clangd 会话；整批共享同一个 `timeoutMs` 总预算，因 `maxFiles` 截断时顶层返回 `verified=false` 和 `state=partial`。传入 `compiler=armcc` 或版本宏 `overrides` 时使用真实 ARMCC。检查期间源码或配置发生变化、结果超时或无法确认时，返回 `verified=false`。
+`yt_check_cpp` 默认用 clangd 检查，也可传 `files` 一次检查最多 50 个文件并返回逐文件结果与汇总。批量模式默认 `concurrency=2`，最多使用两个隔离的持久 clangd 会话；整批共享同一个 `timeoutMs` 总预算，因 `maxFiles` 截断时顶层返回 `verified=false` 和 `state=partial`。传入 `compiler=armcc` 或版本宏 `overrides` 时使用真实 ARMCC；启用 `yt-native` 时由 `yt-keil` 同步并编译 `.yt/keil-native` 中的原编码源码和头文件，不能同步时返回未验证错误。检查期间源码或配置发生变化、结果超时或无法确认时，返回 `verified=false`。
 
 `revision` 和 `revisionInfo` 描述的是 `yt-code` 自己的分析上下文，不是 Git 提交。配置范围的令牌格式为 `yt-context-v1:configuration:<sha1>`，文件范围的令牌格式为 `yt-context-v1:file:<sha1>`；令牌带有用途前缀，`revisionInfo.sourceControl=false`。配置令牌随工程文件、机型、Target、宏表和编译数据库变化；文件令牌还包含源码摘要、所选配置和宏表，所以修改文件内容也会使旧 cursor 失效。它不表示整个仓库的版本，也不是内容可重建的唯一源码标识；单文件校验同时返回 `source.digest`。
 

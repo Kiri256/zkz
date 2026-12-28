@@ -709,6 +709,110 @@ test('ARMCC subset check pre-includes the in-memory version header and remaps di
   }
 });
 
+test('ARMCC subset check compiles the synchronized native tree and restores workspace paths', async () => {
+  const { runArmccCheck } = require('../src/armcc_check');
+  const fs = require('fs');
+  const os = require('os');
+  const path = require('path');
+  const iconv = require('iconv-lite');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'yt-armcc-native-'));
+  const nativeRoot = path.join(dir, '.yt', 'keil-native');
+  const source = path.join(dir, 'app', 'main.c');
+  const nativeSource = path.join(nativeRoot, 'app', 'main.c');
+  const include = path.join(dir, 'inc');
+  const nativeInclude = path.join(nativeRoot, 'inc');
+  const version = path.join(dir, 'User', 'common', 'yt_version.h');
+  const nativeVersion = path.join(nativeRoot, 'User', 'common', 'yt_version.h');
+  for (const file of [source, nativeSource, path.join(include, 'a.h'), path.join(nativeInclude, 'a.h'),
+    version, nativeVersion]) {
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+  }
+  fs.writeFileSync(source, '// 工作区中文\nint main(void) { return 0; }\n', 'utf8');
+  fs.writeFileSync(nativeSource, iconv.encode('// 编烧树中文\nint main(void) { return 0; }\n', 'gbk'));
+  fs.writeFileSync(path.join(include, 'a.h'), '#define A 1\n', 'utf8');
+  fs.writeFileSync(path.join(nativeInclude, 'a.h'), iconv.encode('#define A 1\n', 'gbk'));
+  const versionText = '#ifndef V_H\n#define V_H\n#define MODE 0\n// 中文\n#endif\n';
+  fs.writeFileSync(version, versionText, 'utf8');
+  fs.writeFileSync(nativeVersion, iconv.encode(versionText, 'gbk'));
+  const plan = {
+    schema: 1, available: true, digest: 'native-plan',
+    configuration: { flavor: 'f429', target: 'Flash', projectFile: path.join(dir, 'b_01.uvproj'),
+      compiler: { family: 'armcc5', version: 'ARMCC 5.06' } },
+    files: [{ file: source, directory: dir, digest: 'source',
+      arguments: ['-I' + include, '-J', include, '--preinclude=' + version,
+        '--userlibpath=' + include, '-DFLAG=1'] }],
+    overrides: {
+      requested: { MODE: 1 }, applied: { MODE: 1 },
+      header: { file: version, guard: 'V_H', encoding: 'utf8', bom: false,
+        text: '#ifndef V_H\n#define V_H\n#define MODE 1\n// 中文\n#endif\n' }
+    }
+  };
+  try {
+    let seenArgs = [];
+    const result = await runArmccCheck(dir, { files: [source], overrides: { MODE: 1 } }, {
+      plan: plan, nativeRoot: nativeRoot, executable: 'fake-armcc.exe',
+      execute: async (_executable, args) => {
+        seenArgs = args.slice();
+        const option = args.filter((item) => item.startsWith('--preinclude=')).slice(-1)[0];
+        const tempHeader = option.slice('--preinclude='.length);
+        const bytes = fs.readFileSync(tempHeader);
+        assert.ok(iconv.decode(bytes, 'gbk').includes('// 中文'));
+        assert.throws(() => new TextDecoder('utf-8', { fatal: true }).decode(bytes));
+        return { code: 1, stdout: Buffer.from(nativeSource + '(1): error: #20: native error\n'), stderr: Buffer.alloc(0) };
+      }
+    });
+    assert.ok(seenArgs.includes(nativeSource));
+    assert.ok(seenArgs.includes('-I' + nativeInclude));
+    assert.ok(seenArgs.includes('-J'));
+    assert.strictEqual(seenArgs[seenArgs.indexOf('-J') + 1], nativeInclude);
+    assert.ok(seenArgs.includes('--preinclude=' + nativeVersion));
+    assert.ok(seenArgs.includes('--userlibpath=' + nativeInclude));
+    assert.ok(!seenArgs.includes(source));
+    assert.deepStrictEqual(result.files, [source]);
+    assert.deepStrictEqual(result.compiled, [{ file: source, exitCode: 1 }]);
+    assert.strictEqual(result.diagnostics[0].file, source);
+    assert.strictEqual(result.overrides.versionHeader, version);
+    assert.strictEqual(result.fidelity.sourceTree, 'keil-native');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('ARMCC subset check refuses an incomplete native tree', async () => {
+  const { runArmccCheck } = require('../src/armcc_check');
+  const fs = require('fs');
+  const os = require('os');
+  const path = require('path');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'yt-armcc-native-missing-'));
+  const nativeRoot = path.join(dir, '.yt', 'keil-native');
+  const source = path.join(dir, 'app', 'main.c');
+  fs.mkdirSync(path.dirname(source), { recursive: true });
+  fs.mkdirSync(nativeRoot, { recursive: true });
+  fs.writeFileSync(source, 'int main(void) { return 0; }\n', 'utf8');
+  const plan = {
+    schema: 1, available: true, digest: 'missing-plan',
+    configuration: { flavor: 'f429', target: 'Flash', compiler: { family: 'armcc5' } },
+    files: [{ file: source, directory: dir, arguments: [], digest: 'source' }],
+    overrides: { requested: {}, applied: {}, header: null }
+  };
+  try {
+    let executed = false;
+    const result = await runArmccCheck(dir, { files: [source] }, {
+      plan: plan, nativeRoot: nativeRoot, executable: 'fake-armcc.exe',
+      execute: async () => {
+        executed = true;
+        return { code: 0, stdout: Buffer.alloc(0), stderr: Buffer.alloc(0) };
+      }
+    });
+    assert.strictEqual(executed, false);
+    assert.strictEqual(result.verified, false);
+    assert.strictEqual(result.state, 'native-tree-incomplete');
+    assert.ok(/缺少本次 ARMCC 校验所需路径/.test(result.error));
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test('ARMCC subset deadline is shared across files and cancellation reaches the token', async () => {
   const { runArmccCheck } = require('../src/armcc_check');
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'yt-armcc-deadline-'));

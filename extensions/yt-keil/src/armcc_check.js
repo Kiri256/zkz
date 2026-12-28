@@ -5,7 +5,7 @@ const os = require('os');
 const path = require('path');
 const { spawn } = require('child_process');
 const vscode = require('vscode');
-const { parseBuildDiagnostics } = require('./keil');
+const { parseBuildDiagnostics, prepareBuildTree } = require('./keil');
 
 let iconv = null;
 try { iconv = require('iconv-lite'); } catch (_) { iconv = null; }
@@ -23,6 +23,93 @@ function decodeOutput(buffer) {
 function pathKey(file) {
   const resolved = path.resolve(String(file || ''));
   return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
+}
+
+/** 判断路径是否位于指定目录内。 */
+function within(root, file) {
+  const relative = path.relative(path.resolve(root), path.resolve(file));
+  return relative === '' || (relative !== '..' && !relative.startsWith('..' + path.sep) && !path.isAbsolute(relative));
+}
+
+/** 把工程内路径映射到原编码编烧树，外部路径保持原样。 */
+function nativeTreePath(root, nativeRoot, file) {
+  const original = path.isAbsolute(file) ? path.resolve(file) : path.resolve(root, file);
+  if (!nativeRoot) return original;
+  if (!within(root, original))
+    return original;
+  const relative = path.relative(path.resolve(root), original);
+  if (!relative || relative === '.yt' || relative.startsWith('.yt' + path.sep))
+    return original;
+  return path.join(path.resolve(nativeRoot), relative);
+}
+
+/** 把编烧树诊断路径还原成工作区真源路径。 */
+function workspacePath(root, nativeRoot, file) {
+  if (!nativeRoot || !file || !within(nativeRoot, file))
+    return file;
+  const relative = path.relative(path.resolve(nativeRoot), path.resolve(file));
+  return relative ? path.join(path.resolve(root), relative) : path.resolve(root);
+}
+
+/** 校验映射后的路径存在，返回缺失路径错误。 */
+function ensureMappedPath(original, mapped, nativeRoot) {
+  if (!nativeRoot || pathKey(original) === pathKey(mapped) || !fs.existsSync(original) || fs.existsSync(mapped))
+    return;
+  const error = new Error('编烧树缺少路径: ' + mapped);
+  error.code = 'YT_NATIVE_PATH_MISSING';
+  error.original = original;
+  error.mapped = mapped;
+  throw error;
+}
+
+/** 映射一个 ARMCC 路径参数，并返回编烧树路径。 */
+function mapArgumentPath(root, nativeRoot, value) {
+  const original = path.isAbsolute(value) ? path.resolve(value) : path.resolve(root, value);
+  const mapped = nativeTreePath(root, nativeRoot, original);
+  ensureMappedPath(original, mapped, nativeRoot);
+  return mapped;
+}
+
+/** 把 ARMCC 参数中的工程头文件路径映射到原编码编烧树，其他参数保持不变。 */
+function remapArmccArguments(args, root, nativeRoot) {
+  if (!nativeRoot) return args.slice();
+  const out = [];
+  const separate = new Set(['-I', '-J', '-include', '--preinclude', '--userlibpath']);
+  const joined = /^(?:-I|-J)(.+)$/;
+  const named = /^(--preinclude|--userlibpath)=(.+)$/;
+  for (let i = 0; i < args.length; i++) {
+    const token = String(args[i]);
+    if (separate.has(token)) {
+      out.push(token);
+      if (i + 1 < args.length) out.push(mapArgumentPath(root, nativeRoot, String(args[++i])));
+      continue;
+    }
+    const short = token.match(joined);
+    if (short && short[1]) {
+      out.push(token.slice(0, 2) + mapArgumentPath(root, nativeRoot, short[1]));
+      continue;
+    }
+    const option = token.match(named);
+    if (option) {
+      out.push(option[1] + '=' + mapArgumentPath(root, nativeRoot, option[2]));
+      continue;
+    }
+    out.push(token);
+  }
+  return out;
+}
+
+/** 探测原编码编烧树文件应在临时头中使用的编码和 BOM。 */
+function sourceEncoding(file) {
+  const buffer = fs.readFileSync(file);
+  const bom = !!(buffer.length >= 3 && buffer[0] === 0xEF && buffer[1] === 0xBB && buffer[2] === 0xBF);
+  const body = bom ? buffer.slice(3) : buffer;
+  try {
+    new TextDecoder('utf-8', { fatal: true }).decode(body);
+    return { encoding: 'utf8', bom: bom };
+  } catch (_) {
+    return { encoding: 'gb18030', bom: false };
+  }
 }
 
 /** 从配置和 UV4 安装目录查找 armcc.exe；找不到时返回空串。 */
@@ -205,41 +292,83 @@ async function runArmccCheck(root, args, options) {
       configuration: plan.configuration || null
     });
   }
+  const token = opts.token || cancellationToken(opts.control);
+  let nativeRoot = Object.prototype.hasOwnProperty.call(opts, 'nativeRoot') ? String(opts.nativeRoot || '') : '';
+  if (!Object.prototype.hasOwnProperty.call(opts, 'nativeRoot')) {
+    try {
+      const prepared = await prepareBuildTree({ root: root }, function () { }, token);
+      nativeRoot = prepared && prepared.nativeRoot || '';
+    } catch (error) {
+      return failedResult('native-sync-unavailable',
+        '无法同步 yt-native 编烧树，ARMCC 校验未执行: '
+        + String(error && error.message ? error.message : error), {
+          configuration: plan.configuration || null
+        });
+    }
+  }
   const timeoutMs = Math.max(1000, Number(input.timeoutMs) || Number(require('./keil_config').getNumber(root, 'buildTimeoutMs', 600000)) || 600000);
   const autoIncludeDirectories = armccBuiltinIncludeDirs(executable);
   const execute = opts.execute || runCompiler;
   const now = typeof opts.now === 'function' ? opts.now : Date.now;
   const deadline = now() + timeoutMs;
-  const token = opts.token || cancellationToken(opts.control);
   const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'yt-armcc-'));
-  const headerPath = plan.overrides && plan.overrides.header
+  let header = plan.overrides && plan.overrides.header ? Object.assign({}, plan.overrides.header) : null;
+  let overrideSourceFile = header ? header.file : '';
+  let invocations = [];
+  try {
+    if (header && nativeRoot) {
+      const original = path.resolve(header.file);
+      overrideSourceFile = nativeTreePath(root, nativeRoot, original);
+      ensureMappedPath(original, overrideSourceFile, nativeRoot);
+      Object.assign(header, sourceEncoding(overrideSourceFile));
+    }
+    invocations = plan.files.map((file) => {
+      const original = path.resolve(file.file);
+      const compiledFile = nativeTreePath(root, nativeRoot, original);
+      ensureMappedPath(original, compiledFile, nativeRoot);
+      return {
+        file: file,
+        compiledFile: compiledFile,
+        arguments: remapArmccArguments(file.arguments || [], root, nativeRoot)
+      };
+    });
+  } catch (error) {
+    try { fs.rmSync(temp, { recursive: true, force: true }); } catch (_) { /* 临时目录清理失败不影响结果 */ }
+    return failedResult('native-tree-incomplete',
+      'yt-native 编烧树缺少本次 ARMCC 校验所需路径: '
+      + String(error && error.message ? error.message : error), {
+        configuration: plan.configuration || null
+      });
+  }
+  const headerPath = header
     ? path.join(temp, 'yt_version.override.h') : '';
   const outputs = [];
   let aborted = false;
   let cancelled = !!(token && token.isCancellationRequested);
   try {
-    if (headerPath) writeOverrideHeader(headerPath, plan.overrides.header);
-    for (let i = 0; i < plan.files.length; i++) {
+    if (headerPath) writeOverrideHeader(headerPath, header);
+    for (let i = 0; i < invocations.length; i++) {
       if (aborted || cancelled || (token && token.isCancellationRequested)) {
         if (token && token.isCancellationRequested) cancelled = true;
         break;
       }
       const remaining = deadline - now();
+      const invocation = invocations[i];
       if (remaining <= 0) {
-        outputs.push({ file: plan.files[i].file, exitCode: null, timedOut: true, error: null, text: '' });
+        outputs.push({ file: invocation.file.file, exitCode: null, timedOut: true, error: null, text: '' });
         aborted = true;
         break;
       }
-      const file = plan.files[i];
+      const file = invocation.file;
       const object = path.join(temp, 'unit-' + i + '.o');
-      const compilerArgs = file.arguments.slice();
+      const compilerArgs = invocation.arguments.slice();
       for (const directory of autoIncludeDirectories) compilerArgs.push('-I' + directory);
       if (headerPath) {
         // 临时头可能相对包含同目录文件；把真实版本头目录保留在搜索路径中。
-        compilerArgs.push('-I' + path.dirname(plan.overrides.header.file));
+        compilerArgs.push('-I' + path.dirname(overrideSourceFile));
         compilerArgs.push('--preinclude=' + headerPath);
       }
-      compilerArgs.push('-c', file.file, '-o', object);
+      compilerArgs.push('-c', invocation.compiledFile, '-o', object);
       const ran = await execute(executable, compilerArgs, {
         // 所有输入路径均已转成绝对路径，临时目录可阻止编译器把列表、依赖等文件写回工程。
         cwd: temp,
@@ -259,10 +388,10 @@ async function runArmccCheck(root, args, options) {
   const timedOut = outputs.some((item) => item.timedOut);
   const executionError = outputs.find((item) => item.error && !item.timedOut) || null;
   const allText = outputs.map((item) => item.text).filter(Boolean).join('\n');
-  const overrideFile = plan.overrides && plan.overrides.header && plan.overrides.header.file || '';
+  const overrideFile = header && header.file || '';
   const diagnostics = parseBuildDiagnostics(allText, root).map((item) => {
     if (headerPath && pathKey(item.file) === pathKey(headerPath)) return Object.assign({}, item, { file: overrideFile });
-    return item;
+    return Object.assign({}, item, { file: workspacePath(root, nativeRoot, item.file) });
   });
   const summary = {
     errors: diagnostics.filter((item) => item.severity === 'error').length,
@@ -295,7 +424,10 @@ async function runArmccCheck(root, args, options) {
     state: state,
     writesWorkspace: false,
     configuration: plan.configuration,
-    fidelity: Object.assign({}, plan.fidelity || {}, { autoIncludeDirectories: autoIncludeDirectories }),
+    fidelity: Object.assign({}, plan.fidelity || {}, {
+      autoIncludeDirectories: autoIncludeDirectories,
+      sourceTree: nativeRoot ? 'keil-native' : 'workspace'
+    }),
     compiler: {
       family: plan.configuration && plan.configuration.compiler && plan.configuration.compiler.family || 'armcc5',
       name: 'ARMCC',
@@ -323,5 +455,9 @@ module.exports = {
   cancellationToken,
   runCompiler,
   runArmccCheck,
-  decodeOutput
+  decodeOutput,
+  nativeTreePath,
+  workspacePath,
+  remapArmccArguments,
+  sourceEncoding
 };
