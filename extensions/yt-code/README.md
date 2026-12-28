@@ -34,7 +34,7 @@
 
 | 工具 | 用途 |
 | --- | --- |
-| `yt_code_context` / `yt_file_context` | 查询工程或文件的机型、Target、宏、编译参数和版本；`action=configurations` 列出全部配置 |
+| `yt_code_context` / `yt_file_context` | 查询工程或文件的机型、Target、宏、编译参数和版本令牌；`action=configurations` 列出全部配置 |
 | `yt_explain_preprocessor` | 解释指定行的条件编译结果和宏依据 |
 | `yt_check_cpp` | 用 clangd 或真实 ARMCC 检查源文件 |
 | `yt_check_impact` | `action=file` 检查头文件影响的翻译单元；`action=symbols` 根据调用方提供的 `changes` 或 `diff` 分析改动函数 |
@@ -45,11 +45,15 @@
 
 `yt_check_cpp` 默认用 clangd 检查，也可传 `files` 一次检查最多 50 个文件并返回逐文件结果与汇总。批量模式默认 `concurrency=2`，最多使用两个隔离的持久 clangd 会话；整批共享同一个 `timeoutMs` 总预算，因 `maxFiles` 截断时顶层返回 `verified=false` 和 `state=partial`。传入 `compiler=armcc` 或版本宏 `overrides` 时使用真实 ARMCC。检查期间源码或配置发生变化、结果超时或无法确认时，返回 `verified=false`。
 
-`yt_file_context detail=full` 默认每页约 16KB，返回带 `path` 和 `value` 的 segment；对象键和数组项会按页面大小成批打包，减少段数，再用 `nextCursor` 读取下一页。分页计划在有界内存中复用 60 秒，最多保留 16 份且总段数据不超过 4MB，后续 cursor 只需核对当前 revision，不再重复构建完整上下文。用 `sections` 可只取编译参数或宏来源。文件内容、配置版本、分段或页大小变化后旧 cursor 会失效，避免混用不同版本的上下文。
+`revision` 和 `revisionInfo` 描述的是 `yt-code` 自己的分析上下文，不是 Git 提交。配置范围的令牌格式为 `yt-context-v1:configuration:<sha1>`，文件范围的令牌格式为 `yt-context-v1:file:<sha1>`；令牌带有用途前缀，`revisionInfo.sourceControl=false`。配置令牌随工程文件、机型、Target、宏表和编译数据库变化；文件令牌还包含源码摘要、所选配置和宏表，所以修改文件内容也会使旧 cursor 失效。它不表示整个仓库的版本，也不是内容可重建的唯一源码标识；单文件校验同时返回 `source.digest`。
+
+`yt_file_context detail=full` 默认每页约 16KB，返回带 `path` 和 `value` 的 segment；对象键和数组项会按页面大小成批打包，减少段数，再用 `nextCursor` 读取下一页。分页计划在有界内存中复用 60 秒，最多保留 16 份且总段数据不超过 4MB，后续 cursor 会重新核对当前配置、宏、目标、文件内容和请求参数，命中时直接复用缓存，不再重复构建完整上下文。用 `sections` 可只取编译参数或宏来源。文件内容、配置版本、分段或页大小变化后旧 cursor 会失效，避免混用不同版本的上下文。
+
+`yt_code_context`、`yt_file_context`、`yt_explain_preprocessor` 和 `yt_config_analysis` 属于静态查询或分析，返回的 `compileVerification.status` 为 `unverified`、`verified=false`，并明确表示没有调用编译器。配置分析还会返回 `compileCommands.status`（`current`、`stale` 或 `missing`）、`current` 和 `reasons`；标记为 `stale` 的结果必须按失效快照处理。只有 `yt_check_cpp` 或 `yt_check_impact` 的校验分支会调用 clangd 或真实 ARMCC 生成源码诊断；最终构建结论仍以对应 Keil 产品配置的实际构建为准。
 
 `yt_job` 只查询和取消 `yt-code` 自己启动的任务，不代理其他扩展的后台任务。
 
-`yt_config_analysis action=component-boundary` 按 `.yt-gitmodules.json` 组件配置和标准目录扫描源码 include 关系，列出组件依赖边，并检查 `platform` 不得依赖上层、`process_*` 只能依赖 `platform`、`product_common` 不得依赖具体产品等分层规则。可用 `from`、`to`、`files` 缩小到指定组件或改动文件。
+`yt_config_analysis action=component-boundary` 按 `.yt-gitmodules.json` 组件配置和标准目录扫描源码 include 关系，列出组件依赖边，并检查 `platform` 不得依赖上层、`process_*` 只能依赖 `platform`、`product_common` 不得依赖具体产品等分层规则。可用 `from`、`to`、`files` 缩小到指定组件或改动文件。`action=sandbox` 只比较宏、条件分支、任务、翻译单元和风险候选，不处理头文件包含、类型、链接或 Keil 构建，不能把“源码分析未发现差异”理解为“可编译”。
 
 ## 无 Git 工作流
 

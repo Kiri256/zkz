@@ -126,7 +126,8 @@ const fileContextPageCache = createBoundedCache({
   sizeOf: (item) => item.bytes
 });
 const FILE_CONTEXT_SECTIONS = [
-  'schema', 'readOnly', 'revision', 'file', 'configuration', 'compileCommand',
+  'schema', 'readOnly', 'revision', 'revisionInfo', 'compileVerification', 'compileCommands',
+  'file', 'source', 'configuration', 'compileCommand',
   'targetFlags', 'fileFlags', 'macroSources', 'macroConflicts', 'effectiveMacros',
   'selectedMacros', 'missingMacros'
 ];

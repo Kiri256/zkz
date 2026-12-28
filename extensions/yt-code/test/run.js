@@ -742,6 +742,12 @@ test('code context records macro origins and changes revision with compile_comma
     await refreshCompileCommands(dir, { force: true });
     const first = buildCodeContext(dir);
     assert.strictEqual(first.compileCommands.current, true);
+    assert.strictEqual(first.compileCommands.status, 'current');
+    assert.ok(/^yt-context-v1:configuration:[0-9a-f]{40}$/.test(first.revision));
+    assert.strictEqual(first.revisionInfo.sourceControl, false);
+    assert.strictEqual(first.revisionInfo.includesEditableSource, false);
+    assert.strictEqual(first.compileVerification.status, 'unverified');
+    assert.strictEqual(first.compileVerification.verified, false);
     assert.strictEqual(first.macros.values.FOO, '1');
     assert.strictEqual(first.macros.sources.FOO.kind, 'clangd');
     assert.strictEqual(first.macros.values.BAR, '2');
@@ -753,6 +759,7 @@ test('code context records macro origins and changes revision with compile_comma
     fs.writeFileSync(projectFile, '<Project><Changed /></Project>', 'utf8');
     const third = buildCodeContext(dir);
     assert.strictEqual(third.compileCommands.current, false);
+    assert.strictEqual(third.compileCommands.status, 'stale');
     assert.ok(third.compileCommands.reasons.indexOf('project-changed') >= 0);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
@@ -1907,7 +1914,7 @@ test('branch matrix compares changed lines across virtual scenarios and target m
   const vscode = Module._load.__ytVscode;
   const oldFolders = vscode.workspace.workspaceFolders;
   const { buildBranchMatrix } = require('../src/branch_matrix');
-  const { codeContextTool, configAnalysisTool } = require('../src/agent_tools');
+  const { codeContextTool, configAnalysisTool, fileContextTool } = require('../src/agent_tools');
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'yt-branch-matrix-'));
   const xml = '<Project><Targets><Target><TargetName>Flash</TargetName>' +
     '<TargetOption><Cads><VariousControls><MiscControls></MiscControls>' +
@@ -1969,6 +1976,21 @@ test('branch matrix compares changed lines across virtual scenarios and target m
       maxLines: 20
     });
     assert.strictEqual(unified.files[0].ranges[0].effectiveStates['mode-one'], 'active');
+    assert.ok(/^yt-context-v1:configuration:[0-9a-f]{40}$/.test(unified.revision));
+    assert.strictEqual(unified.revisionInfo.sourceControl, false);
+    assert.strictEqual(unified.compileVerification.status, 'unverified');
+    assert.strictEqual(unified.compileVerification.verified, false);
+    assert.strictEqual(unified.compileCommands.status, 'missing');
+    const firstFileContext = fileContextTool({ file: main, macroNames: ['FEATURE'] });
+    assert.ok(/^yt-context-v1:file:[0-9a-f]{40}$/.test(firstFileContext.revision));
+    assert.strictEqual(firstFileContext.revisionInfo.includesEditableSource, true);
+    assert.strictEqual(firstFileContext.compileVerification.status, 'unverified');
+    assert.strictEqual(firstFileContext.compileVerification.verified, false);
+    assert.strictEqual(firstFileContext.source.kind, 'disk');
+    fs.appendFileSync(main, '\nint changed_after_context;\n', 'utf8');
+    const secondFileContext = fileContextTool({ file: main, macroNames: ['FEATURE'] });
+    assert.notStrictEqual(secondFileContext.revision, firstFileContext.revision);
+    assert.notStrictEqual(secondFileContext.source.digest, firstFileContext.source.digest);
   } finally {
     vscode.workspace.workspaceFolders = oldFolders;
     fs.rmSync(dir, { recursive: true, force: true });
@@ -2113,6 +2135,10 @@ test('config sandbox compares macros, tasks, units and branch activation without
     assert.strictEqual(result.delta.branches.deactivatedCount, 0);
     assert.strictEqual(result.delta.branches.byFile['app/main.c'].activated, 2);
     assert.strictEqual(result.delta.risks.skipped, true);
+    assert.strictEqual(result.analysisKind, 'source-configuration-diff');
+    assert.strictEqual(result.compileVerification.status, 'unverified');
+    assert.strictEqual(result.compileVerification.compilerInvoked, false);
+    assert.ok(result.conclusion.includes('未执行编译验证'));
     assert.ok(result.conclusion.includes('新增任务 1 个'));
     assert.ok(result.conclusion.includes('激活分支 2 个'));
   } finally {

@@ -11,25 +11,16 @@ const {
 const { resolveKeilLayout } = require('./compile_commands');
 const { lastCompileRefresh } = require('./refresh_controller');
 const { bufferToText } = require('./encoding');
+const {
+  stableStringify,
+  contextRevision,
+  revisionInfo,
+  unverifiedCompileVerification
+} = require('./analysis_contract');
 
 /** 计算 UTF-8 文本的 SHA-1 摘要。 */
 function sha1(text) {
   return crypto.createHash('sha1').update(String(text), 'utf8').digest('hex');
-}
-
-/** 递归按键名排序，保证同内容得到同一序列化结果。 */
-function stableValue(value) {
-  if (Array.isArray(value)) return value.map(stableValue);
-  if (!value || typeof value !== 'object') return value;
-  const out = {};
-  const keys = Object.keys(value).sort();
-  for (let i = 0; i < keys.length; i++) out[keys[i]] = stableValue(value[keys[i]]);
-  return out;
-}
-
-/** 把对象序列化成稳定的 JSON 文本。 */
-function stableStringify(value) {
-  return JSON.stringify(stableValue(value));
 }
 
 /** 按生成编译数据库时的 UTF-8 读取方式计算工程 XML 摘要。 */
@@ -117,10 +108,12 @@ function compileCommandsInfo(root, layout, layoutStale, projectDigest) {
     }
   }
   if (parseError) reasons.push('invalid-json');
+  const current = info.exists && reasons.length === 0;
   return {
     path: file,
     exists: info.exists,
-    current: info.exists && reasons.length === 0,
+    status: !info.exists ? 'missing' : (current ? 'current' : 'stale'),
+    current: current,
     reasons: reasons,
     digest: info.digest || null,
     size: info.size,
@@ -176,9 +169,10 @@ function codeContextFrom(resolvedRoot, layout, layoutError) {
   const macros = macroContext(resolvedRoot);
   if (!projectExists && cc.current) {
     cc.current = false;
+    cc.status = 'stale';
     cc.reasons.push('missing-project');
   }
-  const revision = sha1(stableStringify({
+  const revision = contextRevision('configuration', {
     root: revisionRoot,
     flavor: layout && layout.flavor || '',
     target: layout && layout.defaultTarget || '',
@@ -186,11 +180,13 @@ function codeContextFrom(resolvedRoot, layout, layoutError) {
     projectDigest: digest,
     macros: { key: macros.key, values: macros.values },
     compileCommands: { digest: cc.digest, stamp: cc.stamp }
-  }));
+  });
   return {
     schema: 1,
     readOnly: true,
     revision: revision,
+    revisionInfo: revisionInfo('configuration'),
+    compileVerification: unverifiedCompileVerification('context'),
     workspace: {
       root: resolvedRoot
     },

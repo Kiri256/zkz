@@ -6,6 +6,7 @@ const loadShared = require('./load_shared');
 const { resolveKeilLayout } = require('./compile_commands');
 const { requestCompileCommands } = require('./refresh_controller');
 const { buildCodeContext } = require('./code_context');
+const { revisionInfo, unverifiedCompileVerification } = require('./analysis_contract');
 const { acquireProjectOperation } = loadShared('project_operation');
 
 let gSwitchTail = Promise.resolve();
@@ -48,6 +49,8 @@ function resultOf(root, changed, refresh, context) {
     flavor: context.configuration.flavor,
     label: flavorLabel(context.configuration.flavor),
     revision: context.revision,
+    revisionInfo: revisionInfo('configuration'),
+    compileVerification: unverifiedCompileVerification('context'),
     configuration: {
       flavor: context.configuration.flavor,
       target: context.configuration.target,
@@ -55,6 +58,7 @@ function resultOf(root, changed, refresh, context) {
     },
     compileCommandsRefreshed: !!refresh,
     compileCommands: {
+      status: context.compileCommands.status,
       current: context.compileCommands.current,
       reasons: context.compileCommands.reasons,
       entries: context.compileCommands.entries,

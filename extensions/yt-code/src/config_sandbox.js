@@ -9,6 +9,7 @@ const { bufferToText } = require('./encoding');
 const { collectTasks } = require('./feature_atlas');
 const { moduleOf } = require('./impact_plan');
 const { buildRtosStateMap } = require('./rtos_state_map');
+const { unverifiedCompileVerification } = require('./analysis_contract');
 
 /** 返回预处理分支在指定宏环境下的 active / inactive / unknown 状态。 */
 function branchState(branch) {
@@ -238,7 +239,7 @@ function diffRiskMaps(beforeMap, afterMap, maxItems, detail) {
   };
 }
 
-/** 根据沙盘差异生成一句中文结论，概括配置变化的主要影响。 */
+/** 根据沙盘差异生成中文静态分析结论，概括配置变化的主要影响。 */
 function sandboxConclusion(delta) {
   const parts = [];
   if (delta.macros.length) parts.push('宏变化 ' + delta.macros.length + ' 项');
@@ -252,7 +253,8 @@ function sandboxConclusion(delta) {
     if (delta.risks.addedCount) parts.push('新增风险候选 ' + delta.risks.addedCount + ' 条');
     if (delta.risks.changedCount) parts.push('风险等级或归属变化 ' + delta.risks.changedCount + ' 条');
   }
-  return parts.length ? parts.join('；') : '候选配置与基线分析结果一致';
+  const summary = parts.length ? parts.join('；') : '候选配置与基线在已支持的静态分析项上未发现差异';
+  return '源码配置差异：' + summary + '；未执行编译验证。';
 }
 
 /** 比较两个虚拟配置的宏、任务、编译单元、条件分支和并发风险候选。 */
@@ -309,6 +311,8 @@ function buildConfigSandbox(root, options) {
   return {
     schema: 1,
     readOnly: true,
+    analysisKind: 'source-configuration-diff',
+    compileVerification: unverifiedCompileVerification('config-sandbox'),
     root: baseRoot,
     baseline: scenarioView(before),
     candidate: scenarioView(after),
@@ -319,6 +323,7 @@ function buildConfigSandbox(root, options) {
     detectedRoot: baseRoot,
     limitations: [
       '配置沙盘只计算结果，不修改 yt_version.h、settings.jsonc、编译数据库或固件产物。',
+      '配置沙盘不调用编译器、类型检查器、链接器或 Keil 构建；compileVerification.status 始终为 unverified。',
       '任务入口只识别活动条件分支中的直接 xTaskCreate/xTaskCreateStatic 调用。',
       '分支状态由轻量预处理器解析器判断，未知宏保留为 unknown。',
       '并发风险候选依赖文本调用图近似，最终结论需要源码复核或运行态证据。'

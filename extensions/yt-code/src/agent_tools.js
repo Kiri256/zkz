@@ -14,6 +14,12 @@ const { createAnalysisTools } = require('./analysis_tools');
 const { record: recordPerf, startTimer, elapsedMs } = loadShared('perf');
 const { resolveMacroRoot } = require('./macros');
 const { buildCodeContext, buildCodeContextAsync, readSource, compileCommandCovers } = require('./code_context');
+const {
+  contextRevision,
+  revisionInfo,
+  compileCommandsSummary,
+  unverifiedCompileVerification
+} = require('./analysis_contract');
 const { explainPreprocessor } = require('./preprocessor');
 const { requestCompileCommands } = require('./refresh_controller');
 const { runClangdCheckReusable, runClangdChecks } = require('./clangd_check');
@@ -169,6 +175,9 @@ function listConfigurationsTool() {
     schema: 1,
     readOnly: true,
     revision: context.revision,
+    revisionInfo: revisionInfo('configuration'),
+    compileVerification: unverifiedCompileVerification('context'),
+    compileCommands: compileCommandsSummary(context.compileCommands),
     currentFlavor: context.configuration.flavor,
     currentTarget: context.configuration.target
   }, listConfigurations(root));
@@ -181,15 +190,22 @@ function fileContextTool(args) {
   if (!fs.existsSync(file)) throw new Error('文件不存在: ' + file);
   const root = rootForFile(file);
   const context = buildCodeContext(root);
-  if (args && args.cursor) {
-    const cached = cachedFileContextPage(args.cursor, file, context.revision, args);
-    if (cached) return cached;
-  }
-  if (!readSource(file).exists) throw new Error('文件不存在: ' + file);
+  const source = readSource(file);
+  if (!source.exists) throw new Error('文件不存在: ' + file);
   const variant = buildVariantContext(root, file, {
     flavor: args && args.flavor,
     target: args && args.target
   });
+  const revision = contextRevision('file', {
+    configuration: context.revision,
+    file: path.resolve(file),
+    sourceDigest: source.digest,
+    variant: variantSignature(variant)
+  });
+  if (args && args.cursor) {
+    const cached = cachedFileContextPage(args.cursor, file, revision, args);
+    if (cached) return cached;
+  }
   const values = {};
   const origins = {};
   for (const name of Object.keys(variant.table.macros).sort()) {
@@ -199,8 +215,12 @@ function fileContextTool(args) {
   return fileContextView({
     schema: 1,
     readOnly: true,
-    revision: context.revision,
+    revision: revision,
+    revisionInfo: revisionInfo('file'),
+    compileVerification: unverifiedCompileVerification('file-context'),
+    compileCommands: compileCommandsSummary(context.compileCommands),
     file: file,
+    source: { kind: source.source, digest: source.digest, version: source.version },
     configuration: {
       flavor: variant.flavor,
       target: variant.target,
@@ -247,10 +267,21 @@ function explainPreprocessorTool(args) {
     endLine: Math.min(endLine, lineCount)
   });
   const extra = preprocessorHints(explained);
+  const range = explained.range;
+  const revision = contextRevision('file', {
+    configuration: context.revision,
+    file: path.resolve(file),
+    sourceDigest: source.digest,
+    variant: variantSignature(variant),
+    range: range
+  });
   return {
     schema: 1,
     readOnly: true,
-    revision: context.revision,
+    revision: revision,
+    revisionInfo: revisionInfo('file'),
+    compileVerification: unverifiedCompileVerification('preprocessor'),
+    compileCommands: compileCommandsSummary(context.compileCommands),
     file: file,
     source: { kind: source.source, digest: source.digest },
     configuration: briefConfig(context),
@@ -281,9 +312,12 @@ async function refreshCompileCommandsTool() {
     schema: 1,
     refreshed: true,
     revision: context.revision,
+    revisionInfo: revisionInfo('configuration'),
+    compileVerification: unverifiedCompileVerification('context'),
     configuration: briefConfig(context),
     compileCommands: {
       path: context.compileCommands.path,
+      status: context.compileCommands.status,
       current: context.compileCommands.current,
       reasons: context.compileCommands.reasons,
       entries: context.compileCommands.entries,

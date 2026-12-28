@@ -16,6 +16,22 @@ function createAnalysisTools(deps) {
   const { buildConfigSandbox } = require('./config_sandbox');
   const { buildRtosStateMap } = require('./rtos_state_map');
   const { buildComponentBoundary } = require('./component_boundary');
+  const {
+    revisionInfo,
+    compileCommandsSummary,
+    unverifiedCompileVerification
+  } = require('./analysis_contract');
+
+  /** 给静态配置分析补充版本令牌、编译验证状态和数据库新鲜度。 */
+  function analysisEnvelope(context, result, scope) {
+    return Object.assign({
+      revision: context.revision,
+      revisionInfo: revisionInfo('configuration'),
+      compileVerification: unverifiedCompileVerification(scope),
+      configuration: briefConfig(context),
+      compileCommands: compileCommandsSummary(context.compileCommands)
+    }, result || {});
+  }
 
 function macroImpactTool(args) {
   const macro = String(args && args.macro != null ? args.macro : '').trim();
@@ -47,7 +63,8 @@ function macroImpactTool(args) {
     scanTops: lists.scanTops, libraryDirs: lists.libraryDirNames,
     modules: args.modules, maxBranches: args.maxBranches
   });
-  return Object.assign({
+  const context = buildCodeContext(root);
+  return analysisEnvelope(context, Object.assign({
     schema: 1,
     readOnly: true,
     macro: macro,
@@ -57,7 +74,7 @@ function macroImpactTool(args) {
       flavor: config.flavor, target: config.target, project: config.projectFile,
       virtual: config.virtual, ytVersion: ytFile
     }
-  }, scan);
+  }, scan), 'macro-impact');
 }
 
 /** 计算改动行在多个虚拟机型配置下的条件编译覆盖矩阵。扩展宿主调用。 */
@@ -84,11 +101,9 @@ function branchMatrixTool(args) {
     detail: input.detail
   });
   const context = buildCodeContext(root);
-  return Object.assign({
-    revision: context.revision,
-    configuration: briefConfig(context),
+  return analysisEnvelope(context, Object.assign({
     scenarioSource: resolved.source
-  }, result);
+  }, result), 'branch-matrix');
 }
 
 /** 扫描整个工程生成配置功能、条件分支和任务激活地图。扩展宿主调用。 */
@@ -113,11 +128,9 @@ function featureAtlasTool(args) {
     maxBranchesPerFile: input.maxBranchesPerFile
   });
   const context = buildCodeContext(root);
-  return Object.assign({
-    revision: context.revision,
-    configuration: briefConfig(context),
+  return analysisEnvelope(context, Object.assign({
     scenarioSource: resolved.source
-  }, result);
+  }, result), 'feature-atlas');
 }
 
 /** 比较两个虚拟配置的宏、任务、编译单元、分支和并发风险差异。扩展宿主调用。 */
@@ -159,10 +172,7 @@ function configSandboxTool(args) {
     detail: input.detail
   });
   const context = buildCodeContext(root);
-  return Object.assign({
-    revision: context.revision,
-    configuration: briefConfig(context)
-  }, result);
+  return analysisEnvelope(context, result, 'config-sandbox');
 }
 
 /** 读取落盘报告索引或指定数组字段的一页内容。扩展宿主调用。 */
@@ -197,10 +207,7 @@ function rtosStateMapTool(args) {
     stateConfig: stateConfig
   });
   const context = buildCodeContext(root);
-  return Object.assign({
-    revision: context.revision,
-    configuration: briefConfig(context)
-  }, result);
+  return analysisEnvelope(context, result, 'rtos-state-map');
 }
 
 /** 扫描组件间 include 方向和分层违规，返回带当前代码 revision 的只读结果。扩展宿主调用。 */
@@ -208,15 +215,12 @@ function componentBoundaryTool(args) {
   const input = args || {};
   const root = activeRoot();
   const context = buildCodeContext(root);
-  return Object.assign({
-    revision: context.revision,
-    configuration: briefConfig(context)
-  }, buildComponentBoundary(root, {
+  return analysisEnvelope(context, buildComponentBoundary(root, {
     files: input.files,
     from: input.from,
     to: input.to,
     maxViolations: input.maxViolations || 20
-  }));
+  }), 'component-boundary');
 }
 
 /** 按 action 分派配置分析工具，返回对应只读分析结果。扩展宿主调用。 */

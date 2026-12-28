@@ -71,7 +71,7 @@ function activate(context) {
     tools: [
       {
         name: 'yt_code_context',
-        description: '只读查询当前工程上下文或全部配置。action=context 返回机型、Target、编译数据库和宏摘要；action=configurations 列出 F429、H750 的工程与 Target。默认摘要包含 lists.macroKeys 常用宏，detail=full 返回完整内容。不改文件。',
+        description: '只读查询当前工程上下文或全部配置。action=context 返回机型、Target、编译数据库和宏摘要；action=configurations 列出 F429、H750 的工程与 Target。revision 是 yt-context-v1 分析上下文令牌，不是 Git 提交；compileVerification.status=unverified 表示只读查询没有执行编译。默认摘要包含 lists.macroKeys 常用宏，detail=full 返回完整内容。不改文件。',
         inputSchema: {
           type: 'object',
           properties: {
@@ -84,7 +84,7 @@ function activate(context) {
       },
       {
         name: 'yt_file_context',
-        description: '只读返回指定 C/C++ 文件在某个机型或 Target 下的编译上下文。默认返回摘要；可用 macroNames 取指定宏。detail=full 默认按 16KB 分段，返回 path/value 段和 nextCursor，使用 sections 可只取所需部分。不切换配置。',
+        description: '只读返回指定 C/C++ 文件在某个机型或 Target 下的编译上下文。默认返回摘要；可用 macroNames 取指定宏。revision 同时包含当前配置、目标、文件内容摘要和宏表，发生变化后旧 cursor 失效；compileVerification.status=unverified 表示没有执行编译。detail=full 默认按 16KB 分段，返回 path/value 段和 nextCursor，使用 sections 可只取所需部分。不切换配置。',
         inputSchema: {
           type: 'object',
           properties: {
@@ -95,7 +95,8 @@ function activate(context) {
             macroNames: { type: 'array', items: { type: 'string' }, description: '只返回这些宏的值、来源和冲突' },
             sections: {
               type: 'array', items: { type: 'string', enum: [
-                'schema', 'readOnly', 'revision', 'file', 'configuration', 'compileCommand',
+                'schema', 'readOnly', 'revision', 'revisionInfo', 'compileVerification', 'compileCommands',
+                'file', 'source', 'configuration', 'compileCommand',
                 'targetFlags', 'fileFlags', 'macroSources', 'macroConflicts', 'effectiveMacros'
               ] }, description: 'detail=full 时只返回这些顶层分段' },
             maxBytes: { type: 'integer', minimum: 1024, maximum: 65536, description: '每页 segment 的目标字节数，默认 16000' },
@@ -107,7 +108,7 @@ function activate(context) {
       },
       {
         name: 'yt_explain_preprocessor',
-        description: '只读解释 C/C++ 文件指定行范围经过的条件编译。可指定其他机型和 Target，在内存中合入对应目标的宏和文件级宏。返回 active、inactive、unknown、来源、未知原因和使用提示；不把未收录的宏当成 0。',
+        description: '只读解释 C/C++ 文件指定行范围经过的条件编译。可指定其他机型和 Target，在内存中合入对应目标的宏和文件级宏。返回 active、inactive、unknown、来源、未知原因和使用提示；不把未收录的宏当成 0。该工具只解析源码条件，compileVerification.status=unverified，不代表可编译。',
         inputSchema: {
           type: 'object',
           properties: {
@@ -123,7 +124,7 @@ function activate(context) {
       },
       {
         name: 'yt_refresh_compile_commands',
-        description: '按当前机型和工程重新生成 compile_commands.json，并返回实际结果和 revision。多个刷新会串行合并。会写工作区文件；不编译，不烧录。',
+        description: '按当前机型和工程重新生成 compile_commands.json，并返回实际结果和 yt-context-v1 分析上下文令牌。多个刷新会串行合并。会写工作区文件；不编译，不烧录。',
         inputSchema: { type: 'object', properties: {} },
         annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true }
       },
@@ -268,7 +269,7 @@ function activate(context) {
       },
       {
         name: 'yt_config_analysis',
-        description: '只读配置分析统一入口。action=macro-impact 模拟版本宏变化；action=branch-matrix 根据调用方 changes/diff 计算改动行覆盖；action=feature-atlas 生成功能地图；action=sandbox 比较两套配置；action=rtos-state-map 分析任务、中断和共享状态风险；action=component-boundary 按工程目录检查跨组件 include 和分层违规。',
+        description: '只读静态配置分析统一入口。action=macro-impact 模拟版本宏变化；action=branch-matrix 根据调用方 changes/diff 计算改动行覆盖；action=feature-atlas 生成功能地图；action=sandbox 比较两套配置；action=rtos-state-map 分析任务、中断和共享状态风险；action=component-boundary 按工程目录检查跨组件 include 和分层违规。所有结果都返回 compileVerification.status=unverified 且不调用编译器，不能据此判断可编译；需要源码诊断请调用 yt_check_cpp。',
         inputSchema: {
           type: 'object',
           properties: {
