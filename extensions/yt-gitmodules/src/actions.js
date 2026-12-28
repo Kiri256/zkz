@@ -134,29 +134,95 @@ async function startDevelopment(options) {
   };
 }
 
-/** 从固定提交或其他本地分支切回已有开发分支，不获取、不推送、不修改上游。 */
+/** 列出本地符合组件规则的开发分支，返回排序后的分支名数组。动作层调用。 */
+async function listLocalDevelopmentBranches(submoduleRoot, component) {
+  const result = await runGit(submoduleRoot, ['for-each-ref', '--format=%(refname)', 'refs/heads']);
+  return Array.from(new Set(result.stdout.split(/\r?\n/).filter(Boolean)
+    .map((ref) => ref.slice('refs/heads/'.length))
+    .filter((name) => matchesBranch(name, component)))).sort();
+}
+
+/** 列出 origin 上符合组件规则的远端分支，返回排序后的分支名数组。动作层调用。 */
+async function listRemoteDevelopmentBranches(submoduleRoot, component) {
+  const result = await runGit(submoduleRoot, ['for-each-ref', '--format=%(refname)%00%(symref)', 'refs/remotes/origin']);
+  const names = [];
+  for (const line of result.stdout.split(/\r?\n/).filter(Boolean)) {
+    const [ref, symref] = line.split('\0');
+    if (!ref || symref || ref.endsWith('/HEAD')) continue;
+    const name = ref.slice('refs/remotes/origin/'.length);
+    if (name && matchesBranch(name, component)) names.push(name);
+  }
+  return Array.from(new Set(names)).sort();
+}
+
+/** 为恢复开发获取 origin 并列出本地与远端候选分支；扩展宿主和命令层异步调用。 */
+async function prepareResume(repoRoot, componentName) {
+  const context = await resolveContext(repoRoot, componentName);
+  const submoduleRoot = await ensureSubmodule(context.productRoot, context.component);
+  await assertClean(submoduleRoot);
+  await fetchOrigin(submoduleRoot);
+  const [localBranches, remoteBranches] = await Promise.all([
+    listLocalDevelopmentBranches(submoduleRoot, context.component),
+    listRemoteDevelopmentBranches(submoduleRoot, context.component)
+  ]);
+  const localSet = new Set(localBranches);
+  return {
+    productRoot: context.productRoot,
+    component: context.component,
+    submoduleRoot,
+    fetched: true,
+    localBranches,
+    remoteBranches: remoteBranches.filter((name) => !localSet.has(name))
+  };
+}
+
+/** 从本地切回开发分支；本地不存在时获取 origin 并从同名远端分支创建本地跟踪分支，不推送。 */
 async function resumeDevelopment(options) {
   const opts = options || {};
   if (!opts.repoRoot || !opts.componentName || !opts.branchName) {
     throw new Error('恢复开发分支需要产品仓、组件和分支名');
   }
-  const context = await resolveContext(opts.repoRoot, opts.componentName);
-  const submoduleRoot = await ensureSubmodule(context.productRoot, context.component);
+  let context;
+  let submoduleRoot;
+  if (opts.prepared) {
+    context = { productRoot: opts.prepared.productRoot, component: opts.prepared.component };
+    submoduleRoot = opts.prepared.submoduleRoot;
+  } else {
+    context = await resolveContext(opts.repoRoot, opts.componentName);
+    submoduleRoot = await ensureSubmodule(context.productRoot, context.component);
+  }
   await assertClean(submoduleRoot);
   const branchName = String(opts.branchName).trim();
   if (!matchesBranch(branchName, context.component)) {
     throw new Error('分支 ' + branchName + ' 不符合组件分支规则 ' + (context.component.branchPattern || context.component.branchPrefix));
   }
-  const localExists = await tryGit(submoduleRoot, ['show-ref', '--verify', '--quiet', 'refs/heads/' + branchName]);
-  if (!localExists.ok) throw new Error('本地开发分支不存在: ' + branchName);
   const currentBranchResult = await tryGit(submoduleRoot, ['symbolic-ref', '--quiet', '--short', 'HEAD']);
   const previousBranch = currentBranchResult.ok ? currentBranchResult.stdout.trim() : null;
   const previousCommit = (await runGit(submoduleRoot, ['rev-parse', '--verify', 'HEAD'])).stdout.trim();
-  const commit = (await runGit(submoduleRoot, ['rev-parse', '--verify', 'refs/heads/' + branchName])).stdout.trim();
-  if (previousBranch !== branchName) {
-    const switched = await tryGit(submoduleRoot, ['switch', branchName]);
-    if (!switched.ok) throw new Error('恢复开发分支失败: ' + switched.stderr.trim());
+  let fetched = !!(opts.prepared && opts.prepared.fetched);
+  let createdFromRemote = false;
+  let remoteRef = null;
+  const localExists = await tryGit(submoduleRoot, ['show-ref', '--verify', '--quiet', 'refs/heads/' + branchName]);
+  if (localExists.ok) {
+    if (previousBranch !== branchName) {
+      const switched = await tryGit(submoduleRoot, ['switch', branchName]);
+      if (!switched.ok) throw new Error('恢复开发分支失败: ' + switched.stderr.trim());
+    }
+  } else {
+    if (!fetched) {
+      await fetchOrigin(submoduleRoot);
+      fetched = true;
+    }
+    remoteRef = 'origin/' + branchName;
+    const remoteExists = await tryGit(submoduleRoot, ['show-ref', '--verify', '--quiet', 'refs/remotes/' + remoteRef]);
+    if (!remoteExists.ok) throw new Error('本地开发分支不存在，origin 上也没有同名分支: ' + branchName);
+    const created = await tryGit(submoduleRoot, ['switch', '--track', '-c', branchName, 'refs/remotes/' + remoteRef]);
+    if (!created.ok) throw new Error('从远端自动创建开发分支失败: ' + created.stderr.trim());
+    createdFromRemote = true;
   }
+  const commit = (await runGit(submoduleRoot, ['rev-parse', '--verify', 'refs/heads/' + branchName])).stdout.trim();
+  const upstreamResult = await tryGit(submoduleRoot, ['rev-parse', '--abbrev-ref', '--symbolic-full-name', '@{u}']);
+  const upstream = upstreamResult.ok ? upstreamResult.stdout.trim() : null;
   return {
     component: context.component.name,
     path: context.component.path,
@@ -165,7 +231,10 @@ async function resumeDevelopment(options) {
     previousBranch,
     previousCommit,
     changed: previousBranch !== branchName,
-    fetched: false,
+    fetched: fetched,
+    createdFromRemote: createdFromRemote,
+    remoteRef: createdFromRemote ? remoteRef : null,
+    upstream: upstream,
     pushed: false
   };
 }
@@ -212,6 +281,7 @@ async function preparePin(repoRoot, componentName) {
     productRoot: context.productRoot,
     component: context.component,
     submoduleRoot,
+    fetched: true,
     remoteRefs,
     tags: await listRemoteTags(submoduleRoot, context.component, remoteRefs)
   };
@@ -275,7 +345,7 @@ async function pinVersion(options) {
   if (!opts.repoRoot || !opts.componentName) throw new Error('固定版本需要产品仓和组件');
   const prepared = opts.prepared || await preparePin(opts.repoRoot, opts.componentName);
   await assertClean(prepared.submoduleRoot);
-  await fetchOrigin(prepared.submoduleRoot);
+  if (!prepared.fetched) await fetchOrigin(prepared.submoduleRoot);
   const remoteRefs = await readRemoteRefs(prepared.submoduleRoot);
   const target = await resolvePinTarget(prepared.submoduleRoot, prepared.component, opts.target, remoteRefs);
   const previous = await tryGit(prepared.submoduleRoot, ['rev-parse', '--verify', 'HEAD']);
@@ -302,4 +372,4 @@ async function pinVersion(options) {
   };
 }
 
-module.exports = { prepareDevelopment, startDevelopment, resumeDevelopment, preparePin, pinVersion, parseLsRemote, resolvePinTarget };
+module.exports = { prepareDevelopment, startDevelopment, prepareResume, resumeDevelopment, preparePin, pinVersion, parseLsRemote, resolvePinTarget };

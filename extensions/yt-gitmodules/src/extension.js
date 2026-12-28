@@ -6,12 +6,15 @@ const vscode = require('vscode');
 const { findGitRoot } = require('./git');
 const { CONFIG_FILE, GITMODULES_FILE, matchesBranch, looksLikeToolboxRoot } = require('./config');
 const { buildStatus } = require('./status');
-const { prepareDevelopment, startDevelopment, resumeDevelopment, preparePin, pinVersion } = require('./actions');
+const { prepareDevelopment, startDevelopment, prepareResume, resumeDevelopment, preparePin, pinVersion } = require('./actions');
 const { checkFromStatus } = require('./reports');
 const { formatEnvironment } = require('./format');
 const { StatusTreeProvider } = require('./view');
 const loadShared = require('./load_shared');
 const { MCP_TOOLS, invokeMcpTool } = require('./mcp');
+const { startGitRefreshBridge, ensureGitFsCacheDisabled } = require('./git_refresh_bridge');
+const { startHeadWatch } = require('./head_watch');
+const { reconcileSubmodules } = require('./reconcile');
 
 const MCP_NAME = 'yt-gitmodules';
 
@@ -67,9 +70,16 @@ async function resolveProductRoot(interactive) {
   return root;
 }
 
-/** 弹出组件选择器，返回用户确认的组件名称；扩展宿主线程调用。 */
-async function pickComponent(repoRoot, placeHolder) {
-  const status = await buildStatus(repoRoot);
+/** 返回与产品仓匹配的现有状态快照，没有时返回 null。扩展宿主线程调用。 */
+function currentStatus(provider, repoRoot) {
+  return provider && provider.status && provider.status.productRoot
+    && provider.status.productRoot.toLowerCase() === String(repoRoot || '').toLowerCase()
+    ? provider.status : null;
+}
+
+/** 弹出组件选择器，优先复用现有状态快照并返回用户确认的组件名称；扩展宿主线程调用。 */
+async function pickComponent(repoRoot, placeHolder, provider) {
+  const status = currentStatus(provider, repoRoot) || await buildStatus(repoRoot);
   const picked = await vscode.window.showQuickPick(status.components.map((item) => ({
     label: item.name,
     description: item.path,
@@ -84,8 +94,23 @@ function withProgress(title, task) {
   return vscode.window.withProgress({ location: vscode.ProgressLocation.Notification, title, cancellable: false }, task);
 }
 
-/** 运行状态刷新，只读读取本地 Git 信息并更新原生 TreeView；扩展宿主线程调用。 */
-async function refreshStatus(provider, interactive, checkModeName) {
+/** 显示不需要用户操作的信息提示并在数秒后自动关闭。扩展宿主线程调用。 */
+function showAutoNotice(message) {
+  void loadShared('notice').showNotice(message, undefined, vscode);
+}
+
+let statusRefreshQueue = Promise.resolve();
+
+/** 串行执行状态刷新，避免界面、MCP 和自动刷新并发争用 Git；扩展宿主线程异步调用。 */
+function refreshStatus(provider, interactive, checkModeName) {
+  const task = () => runStatusRefresh(provider, interactive, checkModeName);
+  const run = statusRefreshQueue.then(task, task);
+  statusRefreshQueue = run.then(() => undefined, () => undefined);
+  return run;
+}
+
+/** 执行一次状态重建并更新原生 TreeView，返回状态与检查报告或 null；扩展宿主线程异步调用。 */
+async function runStatusRefresh(provider, interactive, checkModeName) {
   try {
     const repoRoot = await resolveProductRoot(!!interactive);
     if (!repoRoot) return null;
@@ -102,8 +127,7 @@ async function refreshStatus(provider, interactive, checkModeName) {
 
 /** 从状态快照读取组件绝对路径，避免在命令里重复解析配置。 */
 async function componentContext(repoRoot, componentName, provider) {
-  const status = provider.status && provider.status.productRoot.toLowerCase() === repoRoot.toLowerCase()
-    ? provider.status : await buildStatus(repoRoot);
+  const status = currentStatus(provider, repoRoot) || await buildStatus(repoRoot);
   const component = status.components.find((item) => item.name === componentName);
   if (!component) throw new Error('未知子模块: ' + componentName);
   return { status, component };
@@ -113,7 +137,7 @@ async function componentContext(repoRoot, componentName, provider) {
 async function startDevelopmentFlow(provider) {
   const repoRoot = await resolveProductRoot(true);
   if (!repoRoot) return null;
-  const componentName = await pickComponent(repoRoot, '选择要开始开发的子模块');
+  const componentName = await pickComponent(repoRoot, '选择要开始开发的子模块', provider);
   if (!componentName) return null;
   const prepared = await withProgress('获取 ' + componentName + ' 的远程分支和标签', () => prepareDevelopment(repoRoot, componentName));
   if (!prepared.bases.length) throw new Error('没有找到符合组件规则的远程分支或标签');
@@ -144,29 +168,58 @@ async function startDevelopmentFlow(provider) {
     repoRoot, componentName, prepared, baseRef: base.base.ref, branchName: branchName.trim()
   }));
   await refreshStatus(provider, false);
-  vscode.window.showInformationMessage('已建立分支 ' + result.branch + '，基于 ' + result.base.name + '；尚未推送或提交。');
+  showAutoNotice('已建立分支 ' + result.branch + '，基于 ' + result.base.name + '；尚未推送或提交。');
   return result;
 }
 
-/** 选择已有本地分支并从固定提交恢复开发，不获取或修改上游；扩展宿主线程调用。 */
+/** 选择本地或远端分支恢复开发，本地不存在时从远端自动创建本地跟踪分支；扩展宿主线程调用。 */
 async function resumeBranchFlow(provider, arg) {
   const repoRoot = await resolveProductRoot(true);
   if (!repoRoot) return null;
-  const componentName = componentNameFrom(arg) || await pickComponent(repoRoot, '选择要恢复开发分支的子模块');
+  const componentName = componentNameFrom(arg) || await pickComponent(repoRoot, '选择要恢复开发分支的子模块', provider);
   if (!componentName) return null;
   const { component } = await componentContext(repoRoot, componentName, provider);
   if (!component.initialized) throw new Error('子模块缺少或尚未初始化: ' + component.path);
-  const branches = component.repository.allBranches.filter((name) => matchesBranch(name, component));
-  if (!branches.length) throw new Error('没有找到符合组件规则的本地开发分支');
-  const picked = await vscode.window.showQuickPick(branches.map((name) => ({
+  const localBranches = component.repository.allBranches.filter((name) => matchesBranch(name, component));
+  let prepared = null;
+  let choices = localBranches.map((name) => ({
     label: name,
     description: component.repository.branch && component.repository.branch.name === name ? '当前分支' : '本地分支',
-    branch: name
-  })), { placeHolder: '选择要恢复的本地开发分支' });
+    branch: name,
+    remote: false
+  }));
+  if (!choices.length) {
+    prepared = await withProgress('获取 ' + componentName + ' 的远端开发分支', () => prepareResume(repoRoot, componentName));
+    choices = prepared.localBranches.map((name) => ({
+      label: name,
+      description: component.repository.branch && component.repository.branch.name === name ? '当前分支' : '本地分支',
+      branch: name,
+      remote: false
+    }));
+    for (const name of prepared.remoteBranches) {
+      choices.push({
+        label: 'origin/' + name,
+        description: '远端分支，选择后自动创建本地跟踪分支',
+        branch: name,
+        remote: true
+      });
+    }
+    if (!choices.length) throw new Error('没有找到符合组件规则的本地或远端开发分支');
+  }
+  const hasRemoteChoices = choices.some((item) => item.remote);
+  const picked = await vscode.window.showQuickPick(choices, {
+    placeHolder: hasRemoteChoices ? '选择本地或远端开发分支（远端会自动创建本地分支）' : '选择要恢复的本地开发分支'
+  });
   if (!picked) return null;
-  const result = await resumeDevelopment({ repoRoot, componentName, branchName: picked.branch });
+  const result = await resumeDevelopment({
+    repoRoot, componentName, branchName: picked.branch,
+    prepared: prepared || undefined
+  });
   await refreshStatus(provider, false);
-  vscode.window.showInformationMessage(result.changed ? '已恢复到分支 ' + result.branch + '。' : '当前已经位于分支 ' + result.branch + '。');
+  const message = result.createdFromRemote
+    ? '已从 ' + result.remoteRef + ' 创建并切换到本地分支 ' + result.branch + '。'
+    : (result.changed ? '已恢复到分支 ' + result.branch + '。' : '当前已经位于分支 ' + result.branch + '。');
+  showAutoNotice(message);
   return result;
 }
 
@@ -174,7 +227,7 @@ async function resumeBranchFlow(provider, arg) {
 async function pinVersionFlow(provider) {
   const repoRoot = await resolveProductRoot(true);
   if (!repoRoot) return null;
-  const componentName = await pickComponent(repoRoot, '选择要固定版本的子模块');
+  const componentName = await pickComponent(repoRoot, '选择要固定版本的子模块', provider);
   if (!componentName) return null;
   const prepared = await withProgress('获取 ' + componentName + ' 的远程标签和提交引用', () => preparePin(repoRoot, componentName));
   const items = [
@@ -198,7 +251,7 @@ async function pinVersionFlow(provider) {
     repoRoot, componentName, prepared, target
   }));
   await refreshStatus(provider, false);
-  vscode.window.showInformationMessage('已固定 ' + result.component + ' 到 ' + result.commit.slice(0, 8) + '，并暂存产品仓 gitlink；尚未提交或推送。');
+  showAutoNotice('已固定 ' + result.component + ' 到 ' + result.commit.slice(0, 8) + '，并暂存产品仓 gitlink；尚未提交或推送。');
   return result;
 }
 
@@ -220,7 +273,7 @@ async function checkEnvironmentFlow(provider, output) {
   const text = '检查完成：' + report.counts.error + ' 错误，' + report.counts.warning + ' 警告，' + report.counts.info + ' 提示。';
   if (report.counts.error) vscode.window.showErrorMessage(text);
   else if (report.counts.warning) vscode.window.showWarningMessage(text);
-  else vscode.window.showInformationMessage(text);
+  else showAutoNotice(text);
   return report;
 }
 
@@ -228,7 +281,7 @@ async function checkEnvironmentFlow(provider, output) {
 async function openDirectory(arg, provider) {
   const repoRoot = await resolveProductRoot(true);
   if (!repoRoot) return;
-  const name = componentNameFrom(arg) || await pickComponent(repoRoot, '选择要打开的子模块目录');
+  const name = componentNameFrom(arg) || await pickComponent(repoRoot, '选择要打开的子模块目录', provider);
   if (!name) return;
   const { component } = await componentContext(repoRoot, name, provider);
   if (!component.directoryExists) throw new Error('子模块目录不存在: ' + component.path);
@@ -239,7 +292,7 @@ async function openDirectory(arg, provider) {
 async function openTerminal(arg, provider) {
   const repoRoot = await resolveProductRoot(true);
   if (!repoRoot) return;
-  const name = componentNameFrom(arg) || await pickComponent(repoRoot, '选择要打开终端的子模块');
+  const name = componentNameFrom(arg) || await pickComponent(repoRoot, '选择要打开终端的子模块', provider);
   if (!name) return;
   const { component } = await componentContext(repoRoot, name, provider);
   if (!component.initialized) throw new Error('子模块缺少或尚未初始化: ' + component.path);
@@ -251,7 +304,7 @@ async function openTerminal(arg, provider) {
 async function openChanges(arg, provider) {
   const repoRoot = await resolveProductRoot(true);
   if (!repoRoot) return;
-  const name = componentNameFrom(arg) || await pickComponent(repoRoot, '选择要查看差异的子模块');
+  const name = componentNameFrom(arg) || await pickComponent(repoRoot, '选择要查看差异的子模块', provider);
   if (!name) return;
   const freshStatus = await buildStatus(repoRoot);
   const component = freshStatus.components.find((item) => item.name === name);
@@ -259,7 +312,7 @@ async function openChanges(arg, provider) {
   if (!component.initialized) throw new Error('子模块缺少或尚未初始化: ' + component.path);
   const files = component.repository.changes.files;
   if (!files.length) {
-    vscode.window.showInformationMessage(component.name + ' 工作区没有未提交修改。');
+    showAutoNotice(component.name + ' 工作区没有未提交修改。');
     return null;
   }
   let picked;
@@ -310,7 +363,8 @@ async function startGitmodulesMcp(context, provider) {
     const result = await invokeMcpTool(name, args, currentRoot);
     let skipped = false;
     try { skipped = !!JSON.parse(result).skipped; } catch (_) { /* 非结构化结果按未跳过处理 */ }
-    if (!skipped && (name === 'yt_gitmodules_start_development' || name === 'yt_gitmodules_pin_version')) {
+    if (!skipped && (name === 'yt_gitmodules_start_development' || name === 'yt_gitmodules_pin_version'
+      || name === 'yt_gitmodules_resume_branch')) {
       await refreshStatus(provider, false);
     }
     return result;
@@ -325,14 +379,137 @@ async function startGitmodulesMcp(context, provider) {
 
 /** 激活子模块扩展，注册状态视图、流程命令和刷新事件；扩展宿主线程调用。 */
 function activate(context) {
+  ensureGitFsCacheDisabled();
   const provider = new StatusTreeProvider();
   const output = vscode.window.createOutputChannel('yt Gitmodules');
   const tree = vscode.window.createTreeView('ytGitmodules.status', { treeDataProvider: provider, showCollapseAll: true });
   context.subscriptions.push(provider, output, tree);
+  let gitRefreshBridge = null;
+  let gitRefreshGeneration = 0;
+  /** 把内置 Git 刷新异常写入输出通道，不打断状态视图刷新。扩展宿主线程调用。 */
+  const logRefreshError = (error) => {
+    const message = error && error.message ? error.message : String(error);
+    output.appendLine('[内置 Git 刷新] ' + message);
+  };
+  /** 根据当前产品仓创建或替换内置 Git 自动刷新桥，不阻塞扩展激活。扩展宿主线程异步调用。 */
+  const syncGitRefreshBridge = async () => {
+    const generation = ++gitRefreshGeneration;
+    let repoRoot = '';
+    try { repoRoot = await resolveProductRoot(false); }
+    catch (_) { repoRoot = ''; }
+    if (generation !== gitRefreshGeneration) return;
+    if (gitRefreshBridge) {
+      gitRefreshBridge.dispose();
+      gitRefreshBridge = null;
+    }
+    if (!repoRoot || generation !== gitRefreshGeneration) return;
+    try {
+      const bridge = startGitRefreshBridge({
+        vscode: vscode,
+        productRoot: repoRoot,
+        onRefresh: () => refreshStatus(provider, false),
+        onError: logRefreshError
+      });
+      gitRefreshBridge = bridge;
+      void bridge.ready.then(() => {
+        if (gitRefreshBridge !== bridge) return null;
+        return bridge.refreshNow(undefined, { skipState: true });
+      }).catch(logRefreshError);
+    } catch (error) {
+      logRefreshError(error);
+    }
+  };
+  /** 扩展停用时释放内置 Git 刷新桥和全部监视器。扩展宿主线程调用。 */
+  const disposeGitRefreshBridge = () => {
+    gitRefreshGeneration += 1;
+    if (gitRefreshBridge) {
+      gitRefreshBridge.dispose();
+      gitRefreshBridge = null;
+    }
+  };
+  context.subscriptions.push({ dispose: disposeGitRefreshBridge });
+  let headWatch = null;
+  let headWatchGeneration = 0;
+  let reconcileQueue = Promise.resolve();
+  /** 串行执行子模块对账，避免连续 HEAD 事件重复清理。扩展宿主线程异步调用。 */
+  const runReconcile = (repoRoot, options) => {
+    const task = () => reconcileSubmodules(Object.assign({ repoRoot: repoRoot }, options || {}));
+    const run = reconcileQueue.then(task, task);
+    reconcileQueue = run.then(() => undefined, () => undefined);
+    return run;
+  };
+  /** 执行子模块对账并刷新状态树和内置 Git，返回对账结果；扩展宿主线程异步调用。 */
+  const handleReconcile = async (repoRoot, options, manual) => {
+    let result = null;
+    try { result = await runReconcile(repoRoot, options); }
+    catch (error) {
+      if (manual) throw error;
+      logRefreshError(error);
+      return null;
+    }
+    if (!result) return null;
+    const removedCount = result.removed.filter((item) => item.status === 'removed').length;
+    const updatedCount = result.updated.filter((item) => item.status === 'updated').length;
+    const issues = result.errors.length + result.preserved.length;
+    if (issues) {
+      output.appendLine('[子模块同步] 清理 ' + removedCount + '，恢复 ' + updatedCount + '，保留/失败 ' + issues);
+      for (const item of result.preserved) output.appendLine('  保留 ' + item.path + '：' + item.reason);
+      for (const item of result.errors) output.appendLine('  失败 ' + (item.path || '') + '：' + (item.message || item.reason));
+      if (manual || (options && options.reason !== 'startup') || result.changed) {
+        vscode.window.showWarningMessage('子模块同步有 ' + issues + ' 项需要处理，详情见“yt Gitmodules”输出。');
+      }
+    } else if (manual || result.changed) {
+      showAutoNotice(manual && !result.changed ? '子模块无需同步。' : '子模块同步完成：清理 ' + removedCount + '，恢复 ' + updatedCount + '。');
+    }
+    if (manual || result.changed || issues) {
+      await refreshStatus(provider, false);
+      if (gitRefreshBridge) await gitRefreshBridge.refreshNow(undefined, { skipState: true });
+    }
+    return result;
+  };
+  /** 根据当前产品仓创建或替换 HEAD 监视器，并在启动时执行一次子模块对账。扩展宿主线程异步调用。 */
+  const syncHeadWatch = async () => {
+    const generation = ++headWatchGeneration;
+    let repoRoot = '';
+    try { repoRoot = await resolveProductRoot(false); }
+    catch (_) { repoRoot = ''; }
+    if (generation !== headWatchGeneration) return;
+    if (headWatch) {
+      headWatch.dispose();
+      headWatch = null;
+    }
+    if (!repoRoot) return;
+    let watch = null;
+    watch = startHeadWatch(vscode, repoRoot, (change) => {
+      if (headWatch !== watch) return;
+      void handleReconcile(repoRoot, {
+        fromCommit: change.from,
+        toCommit: change.to,
+        reason: 'head'
+      }, false);
+    }, { onError: logRefreshError });
+    headWatch = watch;
+    void handleReconcile(repoRoot, { reason: 'startup' }, false);
+  };
+  /** 扩展停用时释放主仓 HEAD 监视器。扩展宿主线程调用。 */
+  const disposeHeadWatch = () => {
+    headWatchGeneration += 1;
+    if (headWatch) {
+      headWatch.dispose();
+      headWatch = null;
+    }
+  };
+  context.subscriptions.push({ dispose: disposeHeadWatch });
   context.subscriptions.push(vscode.commands.registerCommand('yt-gitmodules.refresh', guarded(async () => {
     const result = await refreshStatus(provider, true);
-    if (result) vscode.window.showInformationMessage('子模块状态已刷新。');
+    if (result && gitRefreshBridge) await gitRefreshBridge.refreshNow(undefined, { skipState: true });
+    if (result) showAutoNotice('子模块状态已刷新。');
     return result;
+  })));
+  context.subscriptions.push(vscode.commands.registerCommand('yt-gitmodules.syncSubmodules', guarded(async () => {
+    const repoRoot = await resolveProductRoot(true);
+    if (!repoRoot) return null;
+    return withProgress('同步/修复子模块', () => handleReconcile(repoRoot, { reason: 'manual' }, true));
   })));
   context.subscriptions.push(vscode.commands.registerCommand('yt-gitmodules.startDevelopment', guarded(() => startDevelopmentFlow(provider))));
   context.subscriptions.push(vscode.commands.registerCommand('yt-gitmodules.resumeBranch', guarded((arg) => resumeBranchFlow(provider, arg))));
@@ -341,13 +518,21 @@ function activate(context) {
   context.subscriptions.push(vscode.commands.registerCommand('yt-gitmodules.openDirectory', guarded((arg) => openDirectory(arg, provider))));
   context.subscriptions.push(vscode.commands.registerCommand('yt-gitmodules.openChanges', guarded((arg) => openChanges(arg, provider))));
   context.subscriptions.push(vscode.commands.registerCommand('yt-gitmodules.openTerminal', guarded((arg) => openTerminal(arg, provider))));
-  context.subscriptions.push(vscode.workspace.onDidChangeWorkspaceFolders(() => { void refreshStatus(provider, false); }));
+  context.subscriptions.push(vscode.workspace.onDidChangeWorkspaceFolders(() => {
+    void refreshStatus(provider, false);
+    void syncGitRefreshBridge();
+    void syncHeadWatch();
+  }));
   context.subscriptions.push(vscode.workspace.onDidChangeConfiguration((event) => {
     if (event.affectsConfiguration('ytGitmodules.productRepository')) {
       void refreshStatus(provider, false);
+      void syncGitRefreshBridge();
+      void syncHeadWatch();
     }
   }));
   void refreshStatus(provider, false);
+  void syncGitRefreshBridge();
+  void syncHeadWatch();
   void startGitmodulesMcp(context, provider).catch(() => { /* MCP 不可用时仍保留命令、状态视图和独立 CLI */ });
 }
 

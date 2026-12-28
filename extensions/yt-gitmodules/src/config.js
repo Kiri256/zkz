@@ -28,7 +28,7 @@ function componentsFromGitmodules(repoRoot) {
   const byPath = new Map();
   for (const entry of gitWorkspace.readGitmodules(repoRoot)) {
     const rel = normalizeSubmodulePath(entry.path);
-    byPath.set(rel, gitWorkspace.defaultComponent(rel));
+    byPath.set(rel, gitWorkspace.defaultComponent(rel, entry.branch));
   }
   const components = Array.from(byPath.values()).sort((a, b) => a.path.localeCompare(b.path));
   return { exists: true, file, components };
@@ -50,7 +50,8 @@ function fileSignature(file) {
 /** 返回组件配置缓存键，文件内容状态变化时自然失效。配置缓存调用。 */
 function componentCacheKey(repoRoot) {
   const root = path.resolve(repoRoot);
-  return root + '\0' + fileSignature(path.join(root, GITMODULES_FILE)) + '\0' +
+  const branch = gitWorkspace.gitText(root, ['symbolic-ref', '--quiet', '--short', 'HEAD'], true).trim();
+  return root + '\0' + branch + '\0' + fileSignature(path.join(root, GITMODULES_FILE)) + '\0' +
     fileSignature(path.join(root, CONFIG_FILE));
 }
 

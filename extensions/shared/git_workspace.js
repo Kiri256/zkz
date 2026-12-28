@@ -6,6 +6,7 @@ const { execFileSync, execFile } = require('child_process');
 
 const GIT_TIMEOUT_MS = 5000;
 const GIT_MAX_BUFFER = 64 * 1024 * 1024;
+const GIT_STATUS_CONFIG = process.platform === 'win32' ? ['-c', 'core.fscache=false'] : [];
 
 /** 返回可用 Git 可执行文件；native 替身通过 YT_REAL_GIT 指定真实 Git。 */
 function gitBin() {
@@ -187,6 +188,20 @@ function gitlinkFacts(root, paths) {
   return out;
 }
 
+/** 异步返回指定路径的已提交和已暂存 Gitlink；路径省略时返回仓库内全部 Gitlink。扩展宿主线程异步调用。 */
+async function gitlinkFactsAsync(root, paths) {
+  const [committed, staged] = await Promise.all([committedGitlinkMapAsync(root), gitlinkMapAsync(root)]);
+  const names = Array.isArray(paths) && paths.length
+    ? paths.map((item) => String(item || '').replace(/\\/g, '/')).filter(Boolean)
+    : Array.from(new Set(Array.from(committed.keys()).concat(Array.from(staged.keys()))));
+  const out = new Map();
+  for (const rel of names) out.set(rel, {
+    committedGitlink: committed.get(rel) || '',
+    stagedGitlink: staged.get(rel) || ''
+  });
+  return out;
+}
+
 /** 用一次 porcelain v2 状态读取子模块分支、HEAD 和脏状态。 */
 function parseRepositoryState(raw) {
   const records = raw.split('\0');
@@ -208,12 +223,12 @@ function parseRepositoryState(raw) {
 
 /** 读取一个仓库的分支、HEAD 和脏状态；返回稳定对象。 */
 function repositoryState(root) {
-  return parseRepositoryState(gitText(root, ['status', '--porcelain=v2', '--branch', '-z', '--untracked-files=normal', '--no-renames'], true));
+  return parseRepositoryState(gitText(root, GIT_STATUS_CONFIG.concat(['status', '--porcelain=v2', '--branch', '-z', '--untracked-files=normal', '--no-renames']), true));
 }
 
 /** 异步读取一个仓库的分支、HEAD 和脏状态；返回稳定对象。 */
 async function repositoryStateAsync(root) {
-  return parseRepositoryState(await gitTextAsync(root, ['status', '--porcelain=v2', '--branch', '-z', '--untracked-files=normal', '--no-renames'], true));
+  return parseRepositoryState(await gitTextAsync(root, GIT_STATUS_CONFIG.concat(['status', '--porcelain=v2', '--branch', '-z', '--untracked-files=normal', '--no-renames']), true));
 }
 
 /** 收集子模块声明、Gitlink 和初始化标记；只读文件系统，不启动 Git。 */
@@ -360,16 +375,18 @@ function normalizeComponentPath(value) {
   return rel;
 }
 
-/** 按完整路径生成默认组件规则；process_<name> 使用同名分支和 -v 标签前缀。 */
-function defaultComponent(rel) {
+/** 按路径和 .gitmodules 声明分支生成默认组件规则；未声明分支时沿用 process_ 约定。 */
+function defaultComponent(rel, declaredBranch) {
   const base = rel.split('/').pop();
   const conventional = /^process_[A-Za-z0-9_-]+$/.test(base);
+  const declared = String(declaredBranch || '').trim().replace(/^refs\/heads\//, '').replace(/^origin\//, '');
+  const branchPrefix = declared && declared !== '.' ? declared : (conventional ? rel : '');
   return {
     name: rel,
     path: rel,
-    branchPrefix: conventional ? rel : '',
-    tagPrefix: conventional ? rel + '-v' : '',
-    required: false
+    branchPrefix: branchPrefix,
+    tagPrefix: branchPrefix ? branchPrefix + '-v' : '',
+    required: true
   };
 }
 
@@ -420,6 +437,8 @@ function readProductManifest(root) {
     || Object.keys(parsed).some((key) => !allowed.has(key))) {
     throw new Error('.yt-gitmodules.json 只能包含 components 或 products 字段');
   }
+  const componentFields = Array.isArray(parsed.components)
+    ? parsed.components.map((item) => item && typeof item === 'object' && !Array.isArray(item) ? Object.keys(item) : []) : [];
   const components = parsed.components === undefined ? [] : validateComponentList(parsed.components);
   const products = [];
   const names = new Set();
@@ -436,7 +455,7 @@ function readProductManifest(root) {
     names.add(name);
     products.push({ name: name, branch: branch, components: required });
   }
-  return { file: file, components: components, products: products };
+  return { file: file, components: components, componentFields: componentFields, products: products };
 }
 
 /** 合并 .gitmodules 自动发现和产品清单，返回四个扩展共用的组件与产品组合模型。 */
@@ -445,12 +464,26 @@ function componentModel(root) {
   const gitmodulesFile = path.join(resolved, '.gitmodules');
   const discovered = readGitmodules(resolved);
   const manifest = readProductManifest(resolved);
-  const merged = discovered.map((item) => defaultComponent(normalizeComponentPath(item.path)));
+  const merged = discovered.map((item) => defaultComponent(normalizeComponentPath(item.path), item.branch));
   const overrides = [];
   const added = [];
-  for (const component of manifest.components) {
+  for (let manifestIndex = 0; manifestIndex < manifest.components.length; manifestIndex++) {
+    const component = manifest.components[manifestIndex];
+    const fields = new Set(manifest.componentFields[manifestIndex] || []);
     const index = merged.findIndex((item) => item.path.toLowerCase() === component.path.toLowerCase());
-    if (index >= 0) { merged[index] = component; overrides.push(component.path); }
+    if (index >= 0) {
+      const base = merged[index];
+      const value = Object.assign({}, base, component);
+      if (!fields.has('branchPrefix')) value.branchPrefix = base.branchPrefix;
+      if (!fields.has('tagPrefix')) value.tagPrefix = base.tagPrefix;
+      if (!fields.has('branchPattern')) value.branchPattern = base.branchPattern;
+      if (!fields.has('tagPattern')) value.tagPattern = base.tagPattern;
+      if (!fields.has('required')) value.required = base.required;
+      if (value.branchPattern === undefined) delete value.branchPattern;
+      if (value.tagPattern === undefined) delete value.tagPattern;
+      merged[index] = value;
+      overrides.push(component.path);
+    }
     else { merged.push(component); added.push(component.path); }
   }
   merged.sort((left, right) => left.path.localeCompare(right.path));
@@ -458,10 +491,16 @@ function componentModel(root) {
   const hasManifest = !!manifest.file;
   const source = hasManifest && hasGitmodules ? 'product+gitmodules'
     : hasManifest ? 'product' : hasGitmodules ? 'gitmodules' : 'none';
+  const branch = gitText(resolved, ['symbolic-ref', '--quiet', '--short', 'HEAD'], true).trim();
+  const products = manifest.products.length ? manifest.products : (merged.length ? [{
+    name: branch || 'current',
+    branch: branch || 'current',
+    components: merged.map((item) => item.path)
+  }] : []);
   return {
     root: resolved,
     components: merged,
-    products: manifest.products,
+    products: products,
     source: source,
     file: hasManifest ? manifest.file : (hasGitmodules ? gitmodulesFile : ''),
     files: [hasGitmodules ? gitmodulesFile : '', hasManifest ? manifest.file : ''].filter(Boolean),
@@ -483,6 +522,7 @@ module.exports = {
   submoduleSnapshotAsync,
   repositoryStateAsync,
   gitlinkFacts,
+  gitlinkFactsAsync,
   normalizeComponentPath,
   defaultComponent,
   validateComponentList,

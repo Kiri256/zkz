@@ -63,12 +63,12 @@ const MCP_TOOLS = Object.freeze([
   }),
   Object.freeze({
     name: 'yt_gitmodules_resume_branch',
-    description: '在子模块工作区干净时切回已有本地开发分支，用于从固定版本的 detached HEAD 恢复开发。不获取、不推送、不修改上游。',
+    description: '在子模块工作区干净时恢复开发分支：本地存在时直接切回；本地不存在时获取 origin，并从同名远端分支自动创建本地跟踪分支。不推送。',
     inputSchema: {
       type: 'object',
       properties: {
         component: { type: 'string', description: '子模块在 .gitmodules 中的完整相对路径' },
-        branch: { type: 'string', description: '已存在且符合组件分支规则的本地分支名' }
+        branch: { type: 'string', description: '符合组件分支规则的本地分支名或 origin 远端分支名' }
       },
       required: ['component', 'branch'],
       additionalProperties: false

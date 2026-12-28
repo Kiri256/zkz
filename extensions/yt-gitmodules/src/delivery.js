@@ -15,9 +15,16 @@ function declaredBranches(root) {
   return map;
 }
 
+/** 规范化 .gitmodules 中声明的远端分支名，返回短分支名或空串。 */
+function declaredBranchName(value) {
+  const branch = String(value || '').trim().replace(/^refs\/heads\//, '').replace(/^origin\//, '');
+  return branch && branch !== '.' ? branch : '';
+}
+
 /** 读取 Git 工作区中的已跟踪改动路径。 */
 async function trackedChanges(root) {
-  const result = await runGit(root, ['status', '--porcelain=v1', '-z', '--untracked-files=no', '--no-renames']);
+  const statusConfig = process.platform === 'win32' ? ['-c', 'core.fscache=false'] : [];
+  const result = await runGit(root, statusConfig.concat(['status', '--porcelain=v1', '-z', '--untracked-files=no', '--no-renames']));
   const out = [];
   for (const rec of result.stdout.split('\0')) {
     if (rec.length >= 4) out.push(rec.slice(3).replace(/\\/g, '/'));
@@ -26,11 +33,17 @@ async function trackedChanges(root) {
 }
 
 /** 获取产品仓和子模块 origin；任一失败交给 CI 报告。 */
-async function fetchWorkspace(root, submodules) {
+async function fetchWorkspace(root, submodules, branches) {
   const errors = [];
-  for (const repo of [root].concat(submodules)) {
-    const result = await tryGit(repo, ['fetch', '--prune', '--tags', 'origin']);
-    if (!result.ok) errors.push('获取 origin 失败: ' + repo + ': ' + String(result.stderr || '').trim());
+  const items = [{ root: root, branch: '' }].concat((submodules || []).map((item) => ({
+    root: item.absolutePath || item,
+    branch: declaredBranchName((branches && branches.get(item.path)) || '')
+  })));
+  for (const item of items) {
+    const args = ['fetch', '--prune', '--tags', 'origin'];
+    if (item.branch) args.push('+refs/heads/' + item.branch + ':refs/remotes/origin/' + item.branch);
+    const result = await tryGit(item.root, args);
+    if (!result.ok) errors.push('获取 origin 失败: ' + item.root + ': ' + String(result.stderr || '').trim());
   }
   return errors;
 }
@@ -40,6 +53,7 @@ async function verifyRemoteMembership(component, branch) {
   const root = component.absolutePath;
   const commit = component.repository && component.repository.commit;
   if (!commit) return { ok: false, code: 'missing-commit', message: component.path + ' 没有可验证的子模块提交' };
+  branch = declaredBranchName(branch);
   if (!branch) return { ok: true, code: 'no-declared-branch', message: '' };
   const ref = 'refs/remotes/origin/' + branch;
   const resolved = await tryGit(root, ['rev-parse', '--verify', ref + '^{commit}']);
@@ -117,8 +131,9 @@ async function deliveryCheck(options) {
   let status = await buildStatus(root);
   const errors = [];
   const warnings = [];
+  const branches = declaredBranches(root);
   if (opts.fetch) {
-    const fetched = await fetchWorkspace(root, status.components.filter((item) => item.initialized).map((item) => item.absolutePath));
+    const fetched = await fetchWorkspace(root, status.components.filter((item) => item.initialized), branches);
     errors.push.apply(errors, fetched);
     status = await buildStatus(root);
   }
@@ -129,7 +144,6 @@ async function deliveryCheck(options) {
   }
   const productChanges = await trackedChanges(root);
   if (productChanges.length) errors.push('产品仓存在未提交修改: ' + productChanges.join('、'));
-  const branches = declaredBranches(root);
   const remote = [];
   for (const component of status.components.filter((item) => item.initialized)) {
     const check = await verifyRemoteMembership(component, branches.get(component.path) || '');

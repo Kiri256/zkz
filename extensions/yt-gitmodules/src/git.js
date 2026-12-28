@@ -7,13 +7,16 @@ const path = require('path');
 /** 执行一条 Git 命令并返回标准输出和标准错误；异步调用，不阻塞扩展宿主线程。 */
 function runGit(cwd, args, options) {
   const opts = options || {};
+  const execOptions = {
+    cwd: cwd,
+    encoding: 'utf8',
+    windowsHide: true,
+    maxBuffer: 32 * 1024 * 1024
+  };
+  if (Number.isFinite(opts.timeout) && opts.timeout > 0) execOptions.timeout = opts.timeout;
+  if (opts.env && typeof opts.env === 'object') execOptions.env = Object.assign({}, process.env, opts.env);
   return new Promise((resolve, reject) => {
-    execFile('git', ['-C', cwd].concat(args), {
-      cwd: cwd,
-      encoding: 'utf8',
-      windowsHide: true,
-      maxBuffer: 32 * 1024 * 1024
-    }, (error, stdout, stderr) => {
+    execFile('git', ['-C', cwd].concat(args), execOptions, (error, stdout, stderr) => {
       if (!error) {
         resolve({ ok: true, stdout: String(stdout || ''), stderr: String(stderr || '') });
         return;
@@ -36,8 +39,8 @@ async function gitText(cwd, args) {
 }
 
 /** 允许失败地执行 Git 命令并返回是否成功及输出；异步调用，不阻塞扩展宿主线程。 */
-async function tryGit(cwd, args) {
-  return runGit(cwd, args, { allowFailure: true });
+async function tryGit(cwd, args, options) {
+  return runGit(cwd, args, Object.assign({ allowFailure: true }, options || {}));
 }
 
 /** 把目录解析成 Git 仓库顶层目录，失败返回空值；异步调用，不阻塞扩展宿主线程。 */

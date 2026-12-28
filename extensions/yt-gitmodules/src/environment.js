@@ -81,7 +81,8 @@ function inspectStatus(status, options) {
   for (const product of status.products || []) {
     for (const rel of product.components || []) {
       const component = status.components.find((item) => item.path === rel);
-      const usable = component && component.initialized && component.relation && component.relation.expectedMatches;
+      const usable = component && component.initialized
+        && (mode === 'development' || component.relation && component.relation.expectedMatches);
       if (usable) continue;
       issues.push({
         component: product.name,

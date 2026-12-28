@@ -2,7 +2,7 @@
   "name": "yt-gitmodules",
   "displayName": "yt Gitmodules",
   "description": "yt 子模块流程入口：维护组件分支、固定产品 Gitlink，并把同一依赖模型提供给代码、编译和编码工具。",
-  "version": "0.2.25",
+  "version": "0.2.39",
   "publisher": "yt",
   "icon": "media/yt-gitmodules.png",
   "engines": {
@@ -22,6 +22,11 @@
         "command": "yt-gitmodules.refresh",
         "title": "子模块：刷新状态",
         "icon": "$(refresh)"
+      },
+      {
+        "command": "yt-gitmodules.syncSubmodules",
+        "title": "子模块：同步/修复子模块",
+        "icon": "$(sync)"
       },
       {
         "command": "yt-gitmodules.startDevelopment",
@@ -80,6 +85,11 @@
     },
     "menus": {
       "view/title": [
+        {
+          "command": "yt-gitmodules.syncSubmodules",
+          "when": "view == ytGitmodules.status",
+          "group": "navigation@0"
+        },
         {
           "command": "yt-gitmodules.startDevelopment",
           "when": "view == ytGitmodules.status",

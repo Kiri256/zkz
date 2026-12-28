@@ -8,6 +8,7 @@ const gitWorkspace = require('./git_workspace');
 const ytSettings = require('./yt_settings');
 
 const REVISION_PREFIX = 'ws1-';
+const GIT_STATUS_CONFIG = process.platform === 'win32' ? ['-c', 'core.fscache=false'] : [];
 const snapshots = new Map();
 const results = new Map();
 
@@ -19,9 +20,12 @@ function stable(value) {
     .map((key) => JSON.stringify(key) + ':' + stable(value[key])).join(',') + '}';
 }
 
-/** 计算内容摘要；相同事实得到相同值。扩展宿主和测试线程调用。 */
+/** 计算内容摘要；Buffer 直接按原始字节哈希，相同事实得到相同值。扩展宿主和测试线程调用。 */
 function digest(value) {
-  return crypto.createHash('sha256').update(typeof value === 'string' ? value : stable(value), 'utf8').digest('hex');
+  const input = Buffer.isBuffer(value) ? value
+    : (value instanceof Uint8Array ? Buffer.from(value)
+      : (typeof value === 'string' ? value : stable(value)));
+  return crypto.createHash('sha256').update(input).digest('hex');
 }
 
 /** 返回带版本前缀的稳定修订号。扩展宿主和测试线程调用。 */
@@ -267,7 +271,7 @@ async function collectWorkspaceSnapshot(root, options) {
   const changed = changedFileFacts(productRoot, dirty);
   const submodules = submoduleFacts.submodules.map((item) => {
     if (!item.initialized) return Object.assign({}, item, { remote: '' });
-    const subDirty = parsePorcelainPaths(gitText(item.absolutePath, ['status', '--porcelain=v2', '-z', '--untracked-files=all', '--no-renames']));
+    const subDirty = parsePorcelainPaths(gitText(item.absolutePath, GIT_STATUS_CONFIG.concat(['status', '--porcelain=v2', '-z', '--untracked-files=all', '--no-renames'])));
     return Object.assign({}, item, {
       remote: remoteOf(item.absolutePath), dirtyFiles: changedFileFacts(item.absolutePath, subDirty)
     });

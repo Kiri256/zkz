@@ -49,8 +49,17 @@ node .\extensions\tools\benchmark_snapshot.js --workspace E:\work\b_01_4 --basel
 - 开始开发基于指定远端分支或标签创建本地分支，不推送。
 - 固定版本核对 `origin`，切换子模块并只暂存产品仓 gitlink。
 - 固定版本进入 detached HEAD 后，可以切回已有本地开发分支。
+- 本地没有符合规则的开发分支时，恢复开发会获取 `origin`，从同名远端分支自动创建本地跟踪分支。
 - 子模块不干净时写操作直接停止。
 - 产品仓没有 `.gitmodules` 和 `.yt-gitmodules.json` 时，MCP 工具直接返回跳过结果。
+- 子模块 `HEAD`、`refs`、`packed-refs` 或 Gitlink 变化后，VS Code 内置 Git 多仓库页面和 `yt-gitmodules` 状态树自动刷新，连续事件合并为一次刷新；`index` 变化不会触发自刷新循环。
+- 状态树和流程命令使用轻量 Git 状态路径，不构建跨扩展完整快照；Windows 下脏状态检测关闭 `core.fscache`，避免刚修改文件时被误判为干净。
+- Windows 下刷新桥为扩展宿主内置 Git 子进程注入 `core.fscache=false`，避免子模块切换后源代码管理页面读到陈旧状态；未初始化仓库自动重试刷新。
+- 分支建立、恢复、固定版本、刷新完成和检查通过等无需操作的信息提示自动消失，错误和警告保留。
+- 主仓 HEAD/ref 变化后自动对账：移除旧树中的干净子模块、保留 `.git/modules`、恢复新增/变更的 Gitlink；仅当符合组件规则的本地分支或 `origin` 真实最新分支提交与 Gitlink 完全相等时自动切换，缺少匹配、存在歧义、远端更新不一致、本地同名冲突或脏模块均保留目标提交并报告。
+- 不安装 Git hook；VS Code 关闭期间的分支变化在下次激活或执行“同步/修复子模块”命令时补齐。
+- `.gitmodules` 的 `branch` 自动推导组件分支和标签前缀，自动发现组件默认必需；无 JSON 时按当前产品分支动态生成产品组合。
+- `delivery --fetch` 显式抓取每个子模块声明的远端分支，不依赖子模块默认 fetch refspec。
 - `delivery` 命令可作为 CI 入口，核对清洁状态、Gitlink、提交所属远端分支、产品必需组件并输出受影响产品矩阵；`--require-build` 同时核对 Keil 构建状态。
 
 ## yt Native

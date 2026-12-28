@@ -14,6 +14,9 @@ function git(root, args) {
 
 (async () => {
   const summary = { workspaceRevision: 'r1', generatedAt: '2026-01-02T03:04:05.000Z', cached: false, partial: false };
+  assert.strictEqual(model.digest(Buffer.from('abc')), model.digest('abc'));
+  assert.strictEqual(model.digest(Buffer.from('abc')), model.digest(Buffer.from('abc')));
+  assert.notStrictEqual(model.digest(Buffer.from('abc')), model.digest(Buffer.from('abd')));
   assert.strictEqual(hasWorkspaceMetadata(summary, false), true);
   assert.strictEqual(hasWorkspaceMetadata(summary, true), false);
   assert.strictEqual(hasWorkspaceMetadata(Object.assign({}, summary, {

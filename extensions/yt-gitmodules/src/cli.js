@@ -47,11 +47,12 @@ function usage() {
     '  yt-gitmodules check --repo <产品仓> [--mode development|delivery] [--json]',
     '  yt-gitmodules config --repo <产品仓> [--json]',
     '  yt-gitmodules start --repo <产品仓> --component <完整路径> --base <分支或标签> --branch <新分支> [--json]',
-    '  yt-gitmodules resume --repo <产品仓> --component <完整路径> --branch <已有分支> [--json]',
+    '  yt-gitmodules resume --repo <产品仓> --component <完整路径> --branch <本地或远端分支> [--json]',
     '  yt-gitmodules pin --repo <产品仓> --component <完整路径> (--tag <标签> | --commit <提交号>) [--json]',
     '  yt-gitmodules delivery --repo <产品仓> [--base <基准提交>] [--fetch] [--require-build] [--json]',
     '',
     'start 会先获取 origin，再建立本地分支，不推送。',
+    'resume 本地不存在时会获取 origin，从同名远端分支自动创建本地跟踪分支，不推送。',
     'pin 会更新子模块并只暂存产品仓 gitlink，不提交、不推送、不移动标签。'
   ].join('\n');
 }
