@@ -325,16 +325,13 @@ function summarizeBuild(logFile, projectDir, keilCode, emit) {
     warningLines.forEach((l) => emit(l));
     emit('------------------------------');
   }
-  let exitCode = 0;
-  if (keilCode === 2 || keilCode === 3) exitCode = 1;
-  else if ((keilCode == null || keilCode > 3) && hasErrors) exitCode = 1;
+  const exitCode = keilCode === 0 || keilCode === 1 ? 0 : 1;
   if (keilCode === 0) emit(' 编译成功（无警告）');
   else if (keilCode === 1) emit(' 编译成功（有警告）');
   else if (keilCode === 2) emit(' 编译失败（有错误）');
   else if (keilCode === 3) emit(' 编译失败（致命错误）');
   else if (hasErrors) emit(' 编译失败（日志里有错误）');
-  else if (hasWarnings) emit(' 编译成功（有警告）');
-  else emit(' 编译结束，退出码 ' + keilCode);
+  else emit(' 编译失败（UV4 退出码 ' + keilCode + '）');
   return exitCode;
 }
 

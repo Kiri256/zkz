@@ -578,8 +578,11 @@ test('summarizeBuild maps keil exit codes', () => {
     assert.strictEqual(clog.exitCode, 1);
     assert.ok(/编译失败（日志里有错误）/.test(clog.text), clog.text);
     const cwarn = run(4, 'main.c(2): warning: note\n');
-    assert.strictEqual(cwarn.exitCode, 0);
-    assert.ok(/编译成功（有警告）/.test(cwarn.text), cwarn.text);
+    assert.strictEqual(cwarn.exitCode, 1);
+    assert.ok(/编译失败（UV4 退出码 4）/.test(cwarn.text), cwarn.text);
+    const c15 = run(15, '');
+    assert.strictEqual(c15.exitCode, 1);
+    assert.ok(/编译失败（UV4 退出码 15）/.test(c15.text), c15.text);
     assert.ok(c2.text.indexOf('---------- 编译摘要 ----------') >= 0, c2.text);
     assert.ok(c2.text.indexOf('main.c(1): error: boom') >= 0, c2.text);
     assert.ok(c2.text.indexOf('[错误]') < 0, c2.text);
