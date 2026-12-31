@@ -196,6 +196,22 @@ test('uvproj target becomes compile_commands', () => {
   ]);
 });
 
+test('ARMCC target arguments use the accepted FPv5-D16 spelling', () => {
+  const path = require('path');
+  const { buildCompileCommands } = require('../src/compile_commands');
+  const mdk = path.resolve('m7-project');
+  const xml = '<Project><Targets><Target><TargetName>Flash</TargetName>' +
+    '<pCCUsed>5060750::V5.06 update 6::ARMCC</pCCUsed><uAC6>0</uAC6>' +
+    '<TargetOption><TargetArmAds><ArmAdsMisc><AdsCpuType>"Cortex-M7"</AdsCpuType>' +
+    '<RvdsVP>3</RvdsVP></ArmAdsMisc></TargetArmAds></TargetOption><Groups><Group><Files>' +
+    '<File><FileType>1</FileType><FilePath>main.c</FilePath></File>' +
+    '</Files></Group></Groups></Target></Targets></Project>';
+  const built = buildCompileCommands(xml, mdk, 'Flash');
+  const args = built.details[0].armccArguments;
+  assert.ok(args.includes('--fpu=fpv5_d16'));
+  assert.ok(!args.includes('--fpu=fpv5-d16'));
+});
+
 test('Keil misc controls keep mapped flags and report unsupported options', () => {
   const path = require('path');
   const { buildCompileCommands } = require('../src/compile_commands');

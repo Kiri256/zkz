@@ -296,7 +296,7 @@ function armccTargetArguments(targetXml, flags, mdk, omitted) {
   const cpu = tagText(misc, 'AdsCpuType').replace(/^"|"$/g, '');
   if (cpu) out.push('--cpu=' + cpu);
   const vector = tagText(misc, 'RvdsVP');
-  if (/cortex-m7/i.test(cpu) && vector === '3') out.push('--fpu=fpv5-d16');
+  if (/cortex-m7/i.test(cpu) && vector === '3') out.push('--fpu=fpv5_d16');
   else if (/cortex-m7/i.test(cpu) && vector !== '' && vector !== '0') out.push('--fpu=fpv5-sp');
   else if (/cortex-m4/i.test(cpu) && vector !== '' && vector !== '0') out.push('--fpu=fpv4-sp');
   if (tagText(misc, 'BigEnd') === '1') out.push('--bigend');
