@@ -1033,6 +1033,34 @@ test('normal build action skips UV4 when verified input and artifacts are unchan
   }
 });
 
+test('native build keeps the input snapshot captured after synchronization', () => {
+  const state = require('../src/build_state');
+  const { selectBuildInputSnapshot } = require('../src/keil');
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'yt-native-build-baseline-'));
+  try {
+    const layout = resolveKeilLayout(root);
+    const source = path.join(root, 'main.c');
+    fs.writeFileSync(source, 'const char *text = "one";\n', 'utf8');
+    const beforeSync = state.inputSnapshot(root, {
+      layout: layout, flavor: layout.flavor, target: layout.defaultTarget, nativeOn: true
+    });
+    fs.writeFileSync(source, 'const char *text = "normalized";\n', 'utf8');
+    const afterSync = state.inputSnapshot(root, {
+      layout: layout, flavor: layout.flavor, target: layout.defaultTarget, nativeOn: true
+    });
+    const afterBuild = state.inputSnapshot(root, {
+      layout: layout, flavor: layout.flavor, target: layout.defaultTarget, nativeOn: true
+    });
+    assert.notStrictEqual(beforeSync.digest, afterSync.digest);
+    const compiledInput = selectBuildInputSnapshot(true, beforeSync, afterSync);
+    assert.strictEqual(compiledInput, afterSync);
+    assert.strictEqual(state.compareSnapshots(compiledInput, afterBuild).same, true);
+    assert.strictEqual(selectBuildInputSnapshot(false, beforeSync, afterSync), beforeSync);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test('removed files affect build reuse only when they are inside the current Target scope', () => {
   const state = require('../src/build_state');
   const root = path.resolve('scope-project');

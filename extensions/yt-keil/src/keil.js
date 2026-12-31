@@ -45,6 +45,11 @@ function buildTimeoutMs(root) {
   return Number.isFinite(n) && n > 0 ? Math.floor(n) : 600000;
 }
 
+/** 返回实际编译对应的输入快照；扩展宿主在编烧树同步完成后选用此基线。 */
+function selectBuildInputSnapshot(native, beforeSync, afterSync) {
+  return native && afterSync ? afterSync : beforeSync;
+}
+
 function resolveTarget(layout) {
   if (layout.flavor === 'h750') return layout.defaultTarget || 'H750_N';
   return layout.defaultTarget || '';
@@ -569,6 +574,7 @@ async function runBuild(pair, mode, token, emit, cancel, options) {
     startedAt: startedAt, pid: process.pid, input: before, baselineDiagnostics: baseline
   });
   let prep = { native: false };
+  let compiledInput = before;
   try {
     mark = startTimer();
     try {
@@ -584,6 +590,12 @@ async function runBuild(pair, mode, token, emit, cancel, options) {
       timings.prepareMs = elapsedMs(mark);
     }
     throwIfCancelled(token);
+    mark = startTimer();
+    const afterPrepare = buildState.inputSnapshot(pair.root, {
+      layout: initialLayout, flavor: initialLayout.flavor, target: initialLayout.defaultTarget, nativeOn: nativeOn
+    });
+    compiledInput = selectBuildInputSnapshot(!!(prep && prep.native), before, afterPrepare);
+    timings.postPrepareSnapshotMs = elapsedMs(mark);
     return await withPhase(titles[titles.length - 1], token, cancel, async (progress) => {
       const layout = resolveBuildLayout(pair.root, !!(prep && prep.native));
       if (!fs.existsSync(layout.projectFile)) throw new Error('找不到 Keil 工程：' + layout.projectFile);
@@ -621,7 +633,7 @@ async function runBuild(pair, mode, token, emit, cancel, options) {
       const after = buildState.inputSnapshot(pair.root, {
         layout: trueLayout, flavor: trueLayout.flavor, target: trueLayout.defaultTarget, nativeOn: nativeOn
       });
-      const inputCompare = buildState.compareSnapshots(before, after);
+      const inputCompare = buildState.compareSnapshots(compiledInput, after);
       const logText = readBuildLog(logFile, layout.projectDir);
       const diagnostics = parseBuildDiagnostics(logText, layout.projectDir);
       const activity = buildState.summarizeBuildActivity(logText);
@@ -638,7 +650,7 @@ async function runBuild(pair, mode, token, emit, cancel, options) {
         startedAt: startedAt, finishedAt: finishedAt, durationMs: Date.now() - startMs, pid: process.pid,
         timings: Object.assign({}, timings),
         preBuild: preBuild,
-        input: before, baselineDiagnostics: baseline,
+        input: compiledInput, baselineDiagnostics: baseline,
         result: {
           exitCode: exitCode, diagnostics: diagnostics, summary: counts,
           deltaSummary: delta.summary, delta: delta, verified: inputCompare.same,
@@ -864,5 +876,6 @@ function activate(context) {
 
 module.exports = {
   activate, runKeilAction, summarizeBuild, parseBuildDiagnostics, flashPreflight,
-  normalizeEmitText, takeCompleteGbk, buildPhaseTitles, nativeSyncCommandReady, prepareBuildTree
+  normalizeEmitText, takeCompleteGbk, buildPhaseTitles, nativeSyncCommandReady, prepareBuildTree,
+  selectBuildInputSnapshot
 };
